@@ -38,6 +38,7 @@ struct VOut {
     @location(4) @interpolate(flat) fade0: f32,
     @location(5) @interpolate(flat) fade1: f32,
     @location(6) @interpolate(flat) color: vec4<f32>,
+    @location(7) @interpolate(flat) has_prev: f32,
 };
 
 fn world_to_px(p: vec2<f32>) -> vec2<f32> {
@@ -95,9 +96,14 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     out.b = b;
     out.r0_px = r0;
     out.r1_px = r1;
-    out.fade0 = clamp(true_r0 / u.min_radius_px, 0.3, 1.0);
-    out.fade1 = clamp(true_r1 / u.min_radius_px, 0.3, 1.0);
+    out.fade0 = clamp(true_r0 / u.min_radius_px, 0.08, 1.0);
+    out.fade1 = clamp(true_r1 / u.min_radius_px, 0.08, 1.0);
     out.color = unpack4x8unorm(p0.color);
+    var has_prev = 0.0;
+    if (ii > 0u && pts[ii - 1u].radius > 0.0) {
+        has_prev = 1.0;
+    }
+    out.has_prev = has_prev;
     return out;
 }
 
@@ -112,7 +118,18 @@ fn coverage(in: VOut) -> f32 {
     let dist = length(p - (in.a + ab * t));
     let r_t = mix(in.r0_px, in.r1_px, t);
     let fade_t = mix(in.fade0, in.fade1, t);
-    return clamp(r_t - dist + 0.5, 0.0, 1.0) * fade_t;
+    var cov = clamp(r_t - dist + 0.5, 0.0, 1.0);
+
+    // When zoomed out to sub-pixel strokes (fade < 1.0), subtract the start-cap disk
+    // already painted by the previous segment so dense curved letters don't stack alpha
+    // 15x into bright blobs. At 100% zoom (fade == 1.0), this blend factor is 0 (zero seam).
+    if (in.has_prev > 0.5 && fade_t < 0.99) {
+        let subpixel_strength = 1.0 - smoothstep(0.65, 0.99, fade_t);
+        let prev_cap = clamp(in.r0_px - length(p - in.a) + 0.5, 0.0, 1.0);
+        cov = max(cov - prev_cap * subpixel_strength, 0.0);
+    }
+
+    return cov * fade_t;
 }
 
 // Normal ink: straight alpha, standard "over" blending onto the canvas.

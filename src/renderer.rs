@@ -728,7 +728,9 @@ impl Renderer {
             center_rel: [center_rel.x as f32, center_rel.y as f32],
             viewport: [cam.viewport.x as f32, cam.viewport.y as f32],
             zoom: cam.zoom as f32,
-            min_radius_px: (0.6 * scene.scale_factor.max(1.0)) as f32,
+            // True physical sub-pixel floor (not scaled by Windows DPI) so zoomed-out
+            // handwriting stays razor-thin and letter loops stay open instead of blobbing.
+            min_radius_px: 0.35,
             _pad: [0.0; 2],
         };
         self.queue.write_buffer(

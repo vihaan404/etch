@@ -10,22 +10,31 @@ pub const PEN_WIDTH_PRESETS: [f32; 6] = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
 pub const HIGHLIGHTER_WIDTH_PRESETS: [f32; 6] = [12.0, 20.0, 28.0, 36.0, 42.0, 56.0];
 pub const ERASER_WIDTH_PRESETS: [f32; 6] = [8.0, 14.0, 20.0, 28.0, 40.0, 56.0];
 
-/// Ahmni-inspired primary 5 vivid colors (Row 1) + 5 secondary vivid colors (Row 2).
-/// All 100% luminous sRGB tuned to pop cleanly on Pitch Black, Ahmni Slate, and Justin Charcoal.
+/// 16 curated dark-mode study colors (Row 1: 5 primary, Row 2: 6 rich accents, Row 3: 5 soft tones).
+/// Every slot is customizable via right-click or clicking an active slot again.
 pub const AHMNI_PRIMARY_COLORS: [[u8; 4]; 5] = [
     [255, 79, 139, 255],  // Hot Pink
     [255, 212, 0, 255],   // Bright Yellow
-    [56, 229, 27, 255],   // Neon Green
-    [0, 136, 255, 255],   // Electric Blue
+    [74, 222, 128, 255],  // Mint Green
+    [56, 189, 248, 255],  // Bright Cyan
     [255, 255, 255, 255], // Pure White
 ];
 
-pub const AHMNI_SECONDARY_COLORS: [[u8; 4]; 5] = [
-    [56, 189, 248, 255],  // Cyan
-    [251, 146, 60, 255],  // Orange
-    [192, 132, 252, 255], // Violet
-    [248, 113, 113, 255], // Crimson Red
+pub const AHMNI_SECONDARY_COLORS: [[u8; 4]; 6] = [
+    [0, 136, 255, 255],   // Electric Blue
+    [251, 146, 60, 255],  // Warm Orange
+    [192, 132, 252, 255], // Vivid Violet
+    [248, 113, 113, 255], // Coral Red
     [45, 212, 191, 255],  // Teal
+    [163, 230, 53, 255],  // Lime
+];
+
+pub const AHMNI_TERTIARY_COLORS: [[u8; 4]; 5] = [
+    [253, 230, 138, 255], // Soft Cream Gold
+    [251, 182, 206, 255], // Pastel Rose
+    [147, 197, 253, 255], // Ice Blue
+    [167, 243, 208, 255], // Soft Seafoam
+    [148, 163, 184, 255], // Cool Slate Gray
 ];
 
 /// Full 12-color palette (used by lasso recolor bar and presets).

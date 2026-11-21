@@ -16,27 +16,33 @@ use crate::selection::LassoMode;
 use crate::shapes::ShapeKind;
 
 use self::presets::{
-    AHMNI_PRIMARY_COLORS, AHMNI_SECONDARY_COLORS, ToolPreset, default_presets,
+    AHMNI_PRIMARY_COLORS, AHMNI_SECONDARY_COLORS, AHMNI_TERTIARY_COLORS, ToolPreset,
+    default_presets,
 };
 
-pub fn default_palette_colors() -> [[u8; 3]; 10] {
-    let mut out = [[255u8; 3]; 10];
+pub const PALETTE_SLOT_COUNT: usize = 16;
+
+pub fn default_palette_colors() -> [[u8; 3]; PALETTE_SLOT_COUNT] {
+    let mut out = [[255u8; 3]; PALETTE_SLOT_COUNT];
     for (i, c) in AHMNI_PRIMARY_COLORS.iter().enumerate() {
         out[i] = [c[0], c[1], c[2]];
     }
     for (i, c) in AHMNI_SECONDARY_COLORS.iter().enumerate() {
         out[5 + i] = [c[0], c[1], c[2]];
     }
+    for (i, c) in AHMNI_TERTIARY_COLORS.iter().enumerate() {
+        out[11 + i] = [c[0], c[1], c[2]];
+    }
     out
 }
 
-pub fn load_palette_colors(library_root: &std::path::Path) -> [[u8; 3]; 10] {
+pub fn load_palette_colors(library_root: &std::path::Path) -> [[u8; 3]; PALETTE_SLOT_COUNT] {
     let mut colors = default_palette_colors();
     let path = library_root.join(".etch_palette.txt");
     let Ok(text) = std::fs::read_to_string(path) else {
         return colors;
     };
-    for (i, line) in text.lines().take(10).enumerate() {
+    for (i, line) in text.lines().take(PALETTE_SLOT_COUNT).enumerate() {
         let s = line.trim().trim_start_matches('#');
         if s.len() == 6
             && let (Ok(r), Ok(g), Ok(b)) = (
@@ -51,10 +57,10 @@ pub fn load_palette_colors(library_root: &std::path::Path) -> [[u8; 3]; 10] {
     colors
 }
 
-pub fn save_palette_colors(library_root: &std::path::Path, colors: &[[u8; 3]; 10]) {
+pub fn save_palette_colors(library_root: &std::path::Path, colors: &[[u8; 3]; PALETTE_SLOT_COUNT]) {
     let _ = std::fs::create_dir_all(library_root);
     let path = library_root.join(".etch_palette.txt");
-    let mut out = String::with_capacity(80);
+    let mut out = String::with_capacity(128);
     for c in colors {
         out.push_str(&format!("#{:02X}{:02X}{:02X}\n", c[0], c[1], c[2]));
     }
@@ -139,7 +145,7 @@ pub struct UiState {
     pub active_preset: usize,
     pub last_pen_preset: usize,
     pub last_hl_preset: usize,
-    pub palette_colors: [[u8; 3]; 10],
+    pub palette_colors: [[u8; 3]; PALETTE_SLOT_COUNT],
     pub active_palette_slot: Option<usize>,
     pub palette_collapsed: bool,
     pub tools_expanded: bool,

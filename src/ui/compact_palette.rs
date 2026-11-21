@@ -22,7 +22,7 @@ use super::icons::{ToolIcon, draw_icon};
 use super::presets::{
     ERASER_WIDTH_PRESETS, HIGHLIGHTER_WIDTH_PRESETS, PEN_WIDTH_PRESETS, ToolPreset,
 };
-use super::{ActiveToolKind, CanvasBg, ColorPickerAnchor, UiAction};
+use super::{ActiveToolKind, CanvasBg, ColorPickerAnchor, PALETTE_SLOT_COUNT, UiAction};
 
 pub const COMPACT_PALETTE_WIDTH: f32 = 228.0;
 
@@ -81,7 +81,7 @@ pub struct CompactPaletteView<'a> {
     pub color_picker_open: bool,
     pub can_undo: bool,
     pub can_redo: bool,
-    pub palette_colors: &'a [[u8; 3]; 10],
+    pub palette_colors: &'a [[u8; 3]; PALETTE_SLOT_COUNT],
     pub active_palette_slot: Option<usize>,
     pub active_preset: &'a ToolPreset,
     pub eraser_width_pt: f32,
@@ -453,15 +453,15 @@ pub fn show_compact_palette(
                 action = Some(a);
             }
 
-            // ── Row 4: Flush Ahmni Vivid Color Tiles ─────────────────────────
+            // ── Row 4: Flush Ahmni Vivid Color Tiles (1 row collapsed, 3 rows expanded = 16 slots!)
             let active_rgb = [
                 view.active_preset.color[0],
                 view.active_preset.color[1],
                 view.active_preset.color[2],
             ];
-            let rows = if view.colors_expanded { 2 } else { 1 };
+            let rows = if view.colors_expanded { 3 } else { 1 };
             let tile_w = w / 6.0;
-            let tile_h = 32.0;
+            let tile_h = 30.0;
             let (grid_rect, _) =
                 ui.allocate_exact_size(Vec2::new(w, tile_h * rows as f32), Sense::hover());
             let painter = ui.painter();
@@ -563,26 +563,70 @@ pub fn show_compact_palette(
                 }
             }
 
-            // Optional Row 1 (when expanded): 5 secondary customizable color boxes + Copic Color Wheel button
+            // Optional Row 1 (6 rich accents, slots 5..11) & Row 2 (5 soft tones, slots 11..16 + Color Wheel)
             if view.colors_expanded {
-                for idx in 0..5 {
-                    let slot = 5 + idx;
+                for col in 0..6 {
+                    let slot = 5 + col;
                     let rgb = view.palette_colors[slot];
                     let rect = Rect::from_min_size(
-                        Pos2::new(grid_rect.min.x + idx as f32 * tile_w, grid_rect.min.y + tile_h),
+                        Pos2::new(grid_rect.min.x + col as f32 * tile_w, grid_rect.min.y + tile_h),
                         Vec2::new(tile_w, tile_h),
                     );
                     let resp = ui
                         .interact(
                             rect,
-                            egui::Id::unique(("etch_color_secondary", idx)),
+                            egui::Id::unique(("etch_color_secondary", col)),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Click to use · Click again or right-click to customize");
+                    let cr = CornerRadius::ZERO;
+                    painter.rect_filled(rect, cr, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                    let is_selected = view.active_palette_slot == Some(slot)
+                        || (view.active_palette_slot.is_none() && rgb == active_rgb);
+                    if is_selected {
+                        selected_rect = Some(rect);
+                    } else if resp.hovered() {
+                        painter.rect_stroke(
+                            rect.shrink(0.5),
+                            cr,
+                            Stroke::new(1.5, Color32::WHITE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if resp.secondary_clicked() {
+                        action = Some(UiAction::EditPaletteSlot(slot));
+                        resp.surrender_focus();
+                    } else if resp.clicked() {
+                        action = Some(if is_selected {
+                            UiAction::EditPaletteSlot(slot)
+                        } else {
+                            UiAction::SelectPaletteSlot(slot)
+                        });
+                        resp.surrender_focus();
+                    }
+                }
+
+                for col in 0..5 {
+                    let slot = 11 + col;
+                    let rgb = view.palette_colors[slot];
+                    let rect = Rect::from_min_size(
+                        Pos2::new(
+                            grid_rect.min.x + col as f32 * tile_w,
+                            grid_rect.min.y + 2.0 * tile_h,
+                        ),
+                        Vec2::new(tile_w, tile_h),
+                    );
+                    let resp = ui
+                        .interact(
+                            rect,
+                            egui::Id::unique(("etch_color_tertiary", col)),
                             Sense::click(),
                         )
                         .on_hover_text("Click to use · Click again or right-click to customize");
                     let cr = CornerRadius {
                         nw: 0,
                         ne: 0,
-                        sw: if idx == 0 { r } else { 0 },
+                        sw: if col == 0 { r } else { 0 },
                         se: 0,
                     };
                     painter.rect_filled(rect, cr, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
@@ -611,9 +655,12 @@ pub fn show_compact_palette(
                     }
                 }
 
-                // Cell (1, 5): Custom Copic / OKLCH Color Wheel button
+                // Cell (2, 5): Custom Copic / OKLCH Color Wheel button
                 let wheel_rect = Rect::from_min_size(
-                    Pos2::new(grid_rect.min.x + 5.0 * tile_w, grid_rect.min.y + tile_h),
+                    Pos2::new(
+                        grid_rect.min.x + 5.0 * tile_w,
+                        grid_rect.min.y + 2.0 * tile_h,
+                    ),
                     Vec2::new(tile_w, tile_h),
                 );
                 let wheel_resp = ui
