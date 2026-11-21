@@ -418,7 +418,7 @@ pub fn show_compact_palette(
                 }
             }
 
-            // ── Row 3: Stroke Width Presets [1.5 | 2 | 3 | 4 | 6 | 8] ──────
+            // ── Row 3: Stroke Width Presets [1 | 1.5 | 2 | 2.5 | 3 | 4] ────
             let (widths, current_w): (&[f32; 6], f32) = match view.tool {
                 ActiveToolKind::Eraser => (&ERASER_WIDTH_PRESETS, view.eraser_width_pt),
                 ActiveToolKind::Highlighter => (&HIGHLIGHTER_WIDTH_PRESETS, view.active_preset.width_pt),
