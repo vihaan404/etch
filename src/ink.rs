@@ -73,15 +73,22 @@ pub struct Stroke {
     pub color: [u8; 4],
     /// Full stroke width in world units.
     pub width: f64,
-    pub points: Vec<StrokePoint>,
+    pub points: std::sync::Arc<[StrokePoint]>,
     /// World-space bounds including the stroke radius.
     pub bounds: Aabb,
 }
 
 impl Stroke {
-    pub fn new(id: u64, kind: InkKind, color: [u8; 4], width: f64, points: Vec<StrokePoint>) -> Self {
+    pub fn new(
+        id: u64,
+        kind: InkKind,
+        color: [u8; 4],
+        width: f64,
+        points: impl Into<std::sync::Arc<[StrokePoint]>>,
+    ) -> Self {
+        let points = points.into();
         let mut bounds = Aabb::EMPTY;
-        for p in &points {
+        for p in points.iter() {
             bounds.include(p.pos);
         }
         let bounds = bounds.expand(width * 0.5);
@@ -102,7 +109,7 @@ impl Stroke {
         width: f64,
         positions: &[DVec2],
     ) -> Self {
-        let points = positions
+        let points: Vec<StrokePoint> = positions
             .iter()
             .map(|&pos| StrokePoint { pos, pressure: 1.0 })
             .collect();

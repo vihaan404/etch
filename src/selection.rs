@@ -669,7 +669,7 @@ pub fn image_hits_box(img: &CanvasImage, rect: Aabb) -> bool {
 
 pub fn stroke_near_point(stroke: &Stroke, p: DVec2, hit_radius: f64) -> bool {
     let thresh = hit_radius + stroke.width * 0.5;
-    match stroke.points.as_slice() {
+    match stroke.points.as_ref() {
         [] => false,
         [only] => only.pos.distance(p) <= thresh,
         pts => pts

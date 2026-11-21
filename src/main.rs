@@ -1,8 +1,11 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod camera;
 mod document;
 mod eraser;
 mod gallery;
+mod icon;
 mod images;
 mod ink;
 mod raw_touchpad;
@@ -41,6 +44,12 @@ fn main() {
             "--fit" => opts.fit = true,
             "--bg" => opts.bg = args.next(),
             "--stress" => opts.stress = args.next().and_then(|n| n.parse().ok()).unwrap_or(50_000),
+            "--stress-images" => {
+                opts.stress_images = args.next().and_then(|n| n.parse().ok()).unwrap_or(50);
+            }
+            "--telemetry" => opts.show_telemetry = true,
+            "--benchmark-stress" => opts.benchmark_stress = true,
+            "--bench-out" => opts.bench_out = args.next().map(std::path::PathBuf::from),
             "--zoom" => opts.zoom_percent = args.next().and_then(|z| z.parse().ok()),
             "--library" => opts.library_root = args.next().map(std::path::PathBuf::from),
             "--gallery" => opts.start_in_gallery = true,

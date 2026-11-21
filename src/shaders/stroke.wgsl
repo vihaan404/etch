@@ -60,6 +60,13 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     let r = max(true_r, u.min_radius_px);
     let ext = r + 1.5;
 
+    let min_p = min(a, b) - vec2<f32>(ext);
+    let max_p = max(a, b) + vec2<f32>(ext);
+    if (max_p.x < 0.0 || max_p.y < 0.0 || min_p.x > u.viewport.x || min_p.y > u.viewport.y) {
+        out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+
     let d = b - a;
     let len = length(d);
     var dir = vec2<f32>(1.0, 0.0);

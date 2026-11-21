@@ -2,15 +2,15 @@ use glam::DVec2;
 
 use crate::ink::Aabb;
 
-/// Minimum zoom level (2% — lets you inspect huge GATE mindmaps at a glance).
-pub const MIN_ZOOM: f64 = 0.02;
-/// Maximum zoom level (2000% — crisp detail for tiny subscripts & formulas).
-pub const MAX_ZOOM: f64 = 20.0;
+/// Minimum zoom level (15% — lets you inspect large GATE mindmaps at a glance).
+pub const MIN_ZOOM: f64 = 0.15;
+/// Maximum zoom level (500% — crisp detail for subscripts & formulas).
+pub const MAX_ZOOM: f64 = 5.0;
 
 /// 64-bit world-space camera for an infinite 2D canvas.
 ///
 /// Using `f64` on the CPU ensures zero floating-point jitter even when panning
-/// millions of world units away from the origin or zooming to 2000%.
+/// millions of world units away from the origin or zooming to 500%.
 #[derive(Debug, Clone, Copy)]
 pub struct Camera {
     /// World-space coordinates currently at the center of the viewport.
@@ -109,7 +109,7 @@ mod tests {
         let mut cam = Camera::new(1920, 1080);
         cam.center = DVec2::new(12_345_678.25, -9_876_543.75);
 
-        for &zoom in &[MIN_ZOOM, 0.12, 1.0, 5.5, MAX_ZOOM] {
+        for &zoom in &[MIN_ZOOM, 0.25, 1.0, 2.5, MAX_ZOOM] {
             cam.zoom = zoom;
             let screen_pt = DVec2::new(413.5, 822.25);
             let world_pt = cam.screen_to_world(screen_pt);
@@ -209,6 +209,6 @@ mod tests {
         let dot = Aabb::from_corners(DVec2::new(10.0, 20.0), DVec2::new(10.0, 20.0));
         cam.fit_bounds(dot, 0.1);
         assert_eq!(cam.center, DVec2::new(10.0, 20.0));
-        assert!(cam.zoom <= MAX_ZOOM && (cam.zoom - 18.0).abs() < 1e-6);
+        assert!(cam.zoom <= MAX_ZOOM && (cam.zoom - MAX_ZOOM).abs() < 1e-6);
     }
 }

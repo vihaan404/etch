@@ -19,7 +19,8 @@ use crate::document::Document;
 use crate::eraser::{EraserMode, EraserSession};
 use crate::gallery::{GalleryAction, GalleryState, show_gallery};
 use crate::images::{
-    CanvasImage, ImageData, generate_demo_textbook_card, load_from_clipboard, load_from_path,
+    CanvasImage, IMAGE_VRAM_BUDGET_BYTES, ImageData, generate_demo_textbook_card,
+    load_from_clipboard, load_from_path,
 };
 use crate::ink::{Aabb, InkKind, Stroke as InkStroke, StrokeBuilder};
 use crate::raw_touchpad::RawTouchpad;
@@ -67,6 +68,10 @@ pub struct StartupOptions {
     pub fit: bool,
     pub bg: Option<String>,
     pub stress: usize,
+    pub stress_images: usize,
+    pub show_telemetry: bool,
+    pub benchmark_stress: bool,
+    pub bench_out: Option<PathBuf>,
     pub zoom_percent: Option<f64>,
     pub library_root: Option<PathBuf>,
     pub start_in_gallery: bool,
@@ -184,6 +189,7 @@ pub struct EtchApp {
     zoom_locked: bool,
     canvas_bg: CanvasBg,
     show_hints: bool,
+    show_telemetry: bool,
 
     // Pointer tracking (physical pixels)
     cursor_pos: Option<DVec2>,
@@ -268,6 +274,7 @@ impl EtchApp {
             zoom_locked: false,
             canvas_bg: CanvasBg::PitchBlack,
             show_hints: true,
+            show_telemetry: startup.show_telemetry,
             cursor_pos: None,
             last_cursor_pos: None,
             drag_action: DragAction::None,
@@ -1552,81 +1559,103 @@ impl EtchApp {
             }
         }
 
-        // ── Top-right: zoom %, perf, ink stats ────────────────────────────────
-        egui::Area::new(egui::Id::unique("etch_top_right_hud"))
-            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-14.0, 14.0))
-            .show(&ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(16, 16, 20, 225))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 42, 52)))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+        // ── Top-right: hideable Dev Telemetry HUD (F3) ─────────────────────────
+        if self.show_telemetry {
+            let rss_mb = process_working_set_bytes() as f64 / (1024.0 * 1024.0);
+            let ink_vram_mb = stats.ink_vram_bytes as f64 / (1024.0 * 1024.0);
+            let img_vram_mb = stats.image_vram_bytes as f64 / (1024.0 * 1024.0);
+            let budget_mb = IMAGE_VRAM_BUDGET_BYTES as f64 / (1024.0 * 1024.0);
+            let doc_ram_mb = self.doc.estimated_ram_bytes() as f64 / (1024.0 * 1024.0);
 
-                            let zoom_text = if zoom_pct < 10.0 {
-                                format!("{zoom_pct:.1}%")
-                            } else {
-                                format!("{zoom_pct:.0}%")
-                            };
-                            let zoom_btn = egui::Button::new(
-                                egui::RichText::new(zoom_text)
-                                    .font(FontId::monospace(12.5))
-                                    .strong()
-                                    .color(Color32::from_rgb(236, 240, 248)),
-                            )
-                            .fill(Color32::from_rgb(28, 28, 36))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(52, 52, 64)))
-                            .corner_radius(CornerRadius::same(6));
-                            let zoom_resp = ui
-                                .add(zoom_btn)
-                                .on_hover_text("Click or press 0 to reset view to 100% at origin");
-                            if zoom_resp.clicked() {
-                                self.camera.reset();
-                                zoom_resp.surrender_focus();
-                            }
+            egui::Area::new(egui::Id::unique("etch_dev_telemetry_hud"))
+                .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-14.0, 14.0))
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(14, 14, 18, 230))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(44, 44, 56)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
 
-                            ui.separator();
-                            let doc_stats_text = if self.doc.image_count() > 0 {
-                                format!(
-                                    "{} strokes · {} imgs · {} visible · {} draws",
-                                    group_thousands(self.doc.len()),
-                                    self.doc.image_count(),
-                                    group_thousands(stats.visible_strokes + stats.visible_images),
-                                    stats.draw_calls
-                                )
-                            } else {
-                                format!(
-                                    "{} strokes · {} visible · {} draws",
-                                    group_thousands(self.doc.len()),
-                                    group_thousands(stats.visible_strokes),
-                                    stats.draw_calls
-                                )
-                            };
-                            ui.label(
-                                egui::RichText::new(doc_stats_text)
-                                    .font(FontId::monospace(11.5))
-                                    .color(Color32::from_rgb(138, 150, 168)),
-                            )
-                            .on_hover_text(format!(
-                                "{} GPU ink points · F9 adds 50k stress strokes",
-                                group_thousands(stats.gpu_points)
-                            ));
+                                // Line 1: clickable Zoom % badge (0 resets 100%) · FPS & frame ms · GPU backend
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
 
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{:.0} fps · {:.1} ms",
-                                    fps, self.smoothed_frame_ms
-                                ))
-                                .font(FontId::monospace(11.5))
-                                .color(Color32::from_rgb(138, 150, 168)),
-                            )
-                            .on_hover_text(gpu_label);
+                                    let zoom_text = if zoom_pct < 10.0 {
+                                        format!("{zoom_pct:.1}%")
+                                    } else {
+                                        format!("{zoom_pct:.0}%")
+                                    };
+                                    let zoom_btn = egui::Button::new(
+                                        egui::RichText::new(zoom_text)
+                                            .font(FontId::monospace(12.0))
+                                            .strong()
+                                            .color(Color32::from_rgb(236, 240, 248)),
+                                    )
+                                    .fill(Color32::from_rgb(28, 28, 36))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(52, 52, 64)))
+                                    .corner_radius(CornerRadius::same(6));
+                                    let zoom_resp = ui.add(zoom_btn).on_hover_text(
+                                        "Click or press 0 to reset view to 100% at origin",
+                                    );
+                                    if zoom_resp.clicked() {
+                                        self.camera.reset();
+                                        zoom_resp.surrender_focus();
+                                    }
+
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{:.0} fps · {:.1} ms",
+                                            fps, self.smoothed_frame_ms
+                                        ))
+                                        .font(FontId::monospace(11.5))
+                                        .color(Color32::from_rgb(168, 214, 182)),
+                                    );
+
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new(gpu_label)
+                                            .font(FontId::monospace(11.0))
+                                            .color(Color32::from_rgb(138, 150, 168)),
+                                    );
+                                });
+
+                                // Line 2: total/visible strokes · total/visible images · draw calls · GPU ink points
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}/{} strokes · {}/{} imgs · {} draws · {} GPU pts",
+                                        group_thousands(stats.visible_strokes),
+                                        group_thousands(self.doc.len()),
+                                        stats.visible_images,
+                                        self.doc.image_count(),
+                                        stats.draw_calls,
+                                        group_thousands(stats.gpu_points),
+                                    ))
+                                    .font(FontId::monospace(11.0))
+                                    .color(Color32::from_rgb(166, 176, 194)),
+                                );
+
+                                // Line 3: Ink VRAM · Image textures & VRAM (/ 256 MB) · Doc RAM · Process RSS
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Ink VRAM {:.1} MB · {} tex {:.1}/{:.0} MB · Doc {:.1} MB · RAM {:.1} MB",
+                                        ink_vram_mb,
+                                        stats.cached_textures,
+                                        img_vram_mb,
+                                        budget_mb,
+                                        doc_ram_mb,
+                                        rss_mb,
+                                    ))
+                                    .font(FontId::monospace(10.5))
+                                    .color(Color32::from_rgb(128, 140, 158)),
+                                );
+                            });
                         });
-                    });
-            });
+                });
+        }
 
         // ── Bottom-right: shortcut strip + live world coordinates ─────────────
         if self.show_hints {
@@ -1643,7 +1672,7 @@ impl EtchApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "1-8 Presets · Q/W Wheel · C Colors · Tab Palette · Space/H Pan · E Eraser · L Lasso · F Fit · G Grid · F1 Hints  ·  {coords}"
+                                "1-8 Presets · Q/W Wheel · C Colors · Tab Palette · Space/H Pan · E Eraser · L Lasso · F Fit · G Grid · F1 Hints · F3 Stats  ·  {coords}"
                             ))
                             .font(FontId::monospace(11.0))
                             .color(Color32::from_rgb(105, 112, 126)),
@@ -2280,6 +2309,149 @@ impl EtchApp {
             Err(err) => eprintln!("surface error: {err:?}"),
         }
     }
+
+    fn run_stress_benchmark(&mut self, stress_strokes: usize, stress_images: usize) {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "Etch M6 Stress Benchmark ({} strokes + {} 800x500 images)",
+            group_thousands(stress_strokes),
+            stress_images
+        ));
+        lines.push("=".repeat(68));
+
+        // 1. Measure stroke + image generation & R-tree build time.
+        let gen_t0 = Instant::now();
+        self.doc.generate_stress(DVec2::ZERO, stress_strokes);
+        let side = ((stress_strokes.max(10_000)) as f64).sqrt() * 40.0;
+        self.doc
+            .generate_stress_images(DVec2::ZERO, stress_images, side);
+        let gen_ms = gen_t0.elapsed().as_secs_f64() * 1000.0;
+        let doc_ram_mb = self.doc.estimated_ram_bytes() as f64 / (1024.0 * 1024.0);
+        lines.push(format!(
+            "Generation + R-tree build: {gen_ms:.1} ms | Doc RAM: {doc_ram_mb:.1} MB"
+        ));
+
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+
+        let mut measure_zoom = |zoom: f64, label: &str| {
+            self.camera.zoom = zoom;
+            self.camera.center = DVec2::ZERO;
+            let sync_t0 = Instant::now();
+            renderer.sync_document(&mut self.doc, &self.camera);
+            let sync_ms = sync_t0.elapsed().as_secs_f64() * 1000.0;
+
+            let scene = Scene {
+                camera: &self.camera,
+                scale_factor: self.scale_factor,
+                grid_enabled: self.grid_enabled,
+                bg_rgb: self.canvas_bg.rgb(),
+                doc: &self.doc,
+                live: None,
+                hidden_ids: &self.empty_hidden,
+                preview_strokes: &[],
+                preview_images: &[],
+            };
+
+            // Warmup frames
+            for _ in 0..2 {
+                let _ = renderer.benchmark_frame(&scene);
+            }
+
+            let mut samples_ms = Vec::with_capacity(30);
+            for _ in 0..30 {
+                let dt = renderer.benchmark_frame(&scene);
+                samples_ms.push(dt.as_secs_f64() * 1000.0);
+            }
+            samples_ms.sort_by(|a, b| a.total_cmp(b));
+            let avg_ms = samples_ms.iter().sum::<f64>() / samples_ms.len() as f64;
+            let p50_ms = samples_ms[samples_ms.len() / 2];
+            let p95_idx = ((samples_ms.len() as f64 * 0.95).ceil() as usize).saturating_sub(1);
+            let p95_ms = samples_ms[p95_idx.min(samples_ms.len() - 1)];
+
+            let stats = renderer.stats();
+            let rss_mb = process_working_set_bytes() as f64 / (1024.0 * 1024.0);
+            let ink_vram_mb = stats.ink_vram_bytes as f64 / (1024.0 * 1024.0);
+            let img_vram_mb = stats.image_vram_bytes as f64 / (1024.0 * 1024.0);
+
+            lines.push(format!(
+                "[{label}] sync {sync_ms:.1} ms | avg {avg_ms:.2} ms | p50 {p50_ms:.2} ms | p95 {p95_ms:.2} ms"
+            ));
+            lines.push(format!(
+                "  visible: {}/{} strokes, {}/{} imgs | draws: {} | GPU pts: {}",
+                group_thousands(stats.visible_strokes),
+                group_thousands(self.doc.len()),
+                stats.visible_images,
+                self.doc.image_count(),
+                stats.draw_calls,
+                group_thousands(stats.gpu_points),
+            ));
+            lines.push(format!(
+                "  VRAM: ink {ink_vram_mb:.1} MB, {} img tex ({img_vram_mb:.1} MB) | Process RSS: {rss_mb:.1} MB",
+                stats.cached_textures
+            ));
+        };
+
+        // 2. 100% zoom
+        measure_zoom(1.0, "100% zoom");
+        // 3. 15% zoom
+        measure_zoom(0.15, "15% zoom");
+
+        // 4. .etch v2 cold save, warm save, full load
+        let tmp_path =
+            std::env::temp_dir().join(format!("etch_m6_bench_{}.etch", std::process::id()));
+        let snap = EtchSnapshot::capture(
+            &self.doc,
+            &self.camera,
+            self.canvas_bg,
+            self.grid_enabled,
+            unix_now_secs(),
+        );
+        let t_cold = Instant::now();
+        let cold_res = save_etch_atomic(&tmp_path, &snap);
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        let file_mb = std::fs::metadata(&tmp_path)
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+
+        let t_warm = Instant::now();
+        let warm_res = save_etch_atomic(&tmp_path, &snap);
+        let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+
+        let t_load = Instant::now();
+        let load_res = load_etch(&tmp_path);
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+        let _ = std::fs::remove_file(&tmp_path);
+
+        match (cold_res, warm_res, load_res) {
+            (Ok(()), Ok(()), Ok(loaded)) => {
+                lines.push(format!(
+                    ".etch v2: cold save {cold_ms:.1} ms | warm save {warm_ms:.1} ms | load {load_ms:.1} ms | size {file_mb:.2} MB ({} strokes, {} imgs)",
+                    group_thousands(loaded.doc.len()),
+                    loaded.doc.image_count()
+                ));
+            }
+            (c, w, l) => {
+                lines.push(format!(
+                    ".etch v2 error: cold={c:?} warm={w:?} load={}",
+                    l.err().unwrap_or_default()
+                ));
+            }
+        }
+
+        let report = lines.join("\n");
+        eprintln!("{report}");
+        if let Some(out_path) = &self.startup.bench_out {
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(err) = std::fs::write(out_path, &report) {
+                eprintln!("Failed to write benchmark output to {}: {err}", out_path.display());
+            }
+        }
+    }
 }
 
 impl ApplicationHandler<PenEvent> for EtchApp {
@@ -2445,8 +2617,17 @@ impl ApplicationHandler<PenEvent> for EtchApp {
             .with_title("Etch")
             .with_inner_size(LogicalSize::new(1440.0, 900.0))
             .with_min_inner_size(LogicalSize::new(640.0, 400.0));
-        if self.startup.screenshot_path.is_some() {
-            // Keep verification window invisible so automated screenshots never disrupt the desktop.
+        if let Some(icon) = crate::icon::window_icon() {
+            attrs = attrs.with_window_icon(Some(icon.clone()));
+            #[cfg(windows)]
+            {
+                use winit::platform::windows::WindowAttributesExtWindows;
+                attrs = attrs.with_taskbar_icon(Some(icon));
+            }
+        }
+        let headless = self.startup.screenshot_path.is_some() || self.startup.benchmark_stress;
+        if headless {
+            // Keep verification/benchmark window invisible so automated runs never disrupt the desktop.
             attrs = attrs.with_visible(false);
         }
 
@@ -2471,7 +2652,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
 
         let renderer = Renderer::new(window.clone());
 
-        if self.startup.screenshot_path.is_none() {
+        if !headless {
             win_pen::install(&window, self.pen_proxy.clone());
             self.raw_touchpad = Some(RawTouchpad::new(&window));
             self.touchpad = TouchpadController::new(&window);
@@ -2481,10 +2662,27 @@ impl ApplicationHandler<PenEvent> for EtchApp {
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
 
+        if self.startup.benchmark_stress {
+            let stress_strokes = if self.startup.stress > 0 {
+                self.startup.stress
+            } else {
+                100_000
+            };
+            let stress_images = if self.startup.stress_images > 0 {
+                self.startup.stress_images
+            } else {
+                50
+            };
+            self.run_stress_benchmark(stress_strokes, stress_images);
+            event_loop.exit();
+            return;
+        }
+
         let is_transient_demo = self.startup.demo
             || self.startup.demo_m2
             || self.startup.demo_m3
-            || self.startup.stress > 0;
+            || self.startup.stress > 0
+            || self.startup.stress_images > 0;
 
         if self.startup.demo_gallery {
             let root = self.startup.library_root.clone().unwrap_or_else(|| {
@@ -2529,6 +2727,11 @@ impl ApplicationHandler<PenEvent> for EtchApp {
             }
             if self.startup.stress > 0 {
                 self.doc.generate_stress(DVec2::ZERO, self.startup.stress);
+            }
+            if self.startup.stress_images > 0 {
+                let side = ((self.startup.stress.max(10_000)) as f64).sqrt() * 40.0;
+                self.doc
+                    .generate_stress_images(DVec2::ZERO, self.startup.stress_images, side);
             }
         } else {
             // Normal local-first library startup
@@ -3062,6 +3265,10 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                             self.show_hints = !self.show_hints;
                             self.request_redraw();
                         }
+                        KeyCode::F3 if pressed && !event.repeat => {
+                            self.show_telemetry = !self.show_telemetry;
+                            self.request_redraw();
+                        }
                         KeyCode::F9 if pressed && !event.repeat && !self.is_busy_editing() => {
                             // Stress test: 50k handwriting-like strokes (undoable as one step).
                             let t = Instant::now();
@@ -3416,6 +3623,9 @@ fn resolve_key_code(event: &KeyEvent) -> Option<KeyCode> {
     match &event.logical_key {
         Key::Named(NamedKey::Tab) => Some(KeyCode::Tab),
         Key::Named(NamedKey::Escape) => Some(KeyCode::Escape),
+        Key::Named(NamedKey::F1) => Some(KeyCode::F1),
+        Key::Named(NamedKey::F3) => Some(KeyCode::F3),
+        Key::Named(NamedKey::F9) => Some(KeyCode::F9),
         Key::Character(s) => match s.to_ascii_lowercase().as_str() {
             "1" => Some(KeyCode::Digit1),
             "2" => Some(KeyCode::Digit2),
@@ -3444,6 +3654,30 @@ fn resolve_key_code(event: &KeyEvent) -> Option<KeyCode> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+fn process_working_set_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
+        };
+        if ok != 0 {
+            counters.WorkingSetSize as u64
+        } else {
+            0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
     }
 }
 

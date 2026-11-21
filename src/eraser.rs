@@ -167,7 +167,7 @@ impl EraserSession {
 /// of the eraser segment `e0..e1`.
 pub fn stroke_hits_capsule(stroke: &Stroke, e0: DVec2, e1: DVec2, radius: f64) -> bool {
     let r = radius + stroke.width * 0.5;
-    match stroke.points.as_slice() {
+    match stroke.points.as_ref() {
         [] => false,
         [only] => point_segment_distance(only.pos, e0, e1) <= r,
         pts => pts
@@ -184,7 +184,7 @@ pub fn slice_stroke(stroke: &Stroke, e0: DVec2, e1: DVec2, radius: f64) -> Optio
     // while keeping thin pen cuts tightly matched to the visible eraser ring.
     let eff_r = radius.max(stroke.width * 0.35);
 
-    match stroke.points.as_slice() {
+    match stroke.points.as_ref() {
         [] => None,
         [only] => {
             if point_segment_distance(only.pos, e0, e1) <= radius + stroke.width * 0.5 {

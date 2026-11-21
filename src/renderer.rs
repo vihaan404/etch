@@ -12,7 +12,7 @@ use crate::camera::Camera;
 use crate::document::{DocChange, Document};
 use crate::images::{CanvasImage, ImageGpuCache, ImageVertex};
 use crate::ink::{Aabb, InkKind, Stroke};
-use crate::stroke_gpu::{InkBuffer, merge_ranges};
+use crate::stroke_gpu::{InkBuffer, merge_ranges_into};
 
 /// When the camera drifts this far (world units) from the GPU render origin, all ink buffers are
 /// re-encoded relative to a new origin so f32 vertex precision never degrades.
@@ -144,11 +144,15 @@ pub struct Scene<'a> {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
+#[allow(dead_code)]
 pub struct InkStats {
     pub visible_strokes: usize,
     pub visible_images: usize,
     pub draw_calls: usize,
     pub gpu_points: usize,
+    pub ink_vram_bytes: u64,
+    pub image_vram_bytes: u64,
+    pub cached_textures: usize,
 }
 
 #[derive(Default)]
@@ -185,6 +189,8 @@ pub struct Renderer {
     ink_live_highlight: InkBuffer,
     render_origin: DVec2,
     visible_scratch: Vec<u64>,
+    pen_ranges_scratch: Vec<Range<u32>>,
+    hl_ranges_scratch: Vec<Range<u32>>,
     stats: InkStats,
 
     // Pasted images (mipmapped quads drawn above grid, behind highlighter & ink)
@@ -196,6 +202,11 @@ pub struct Renderer {
     image_vertex_buffer: wgpu::Buffer,
     image_vertex_cap: usize,
     visible_images_scratch: Vec<u64>,
+    img_verts_scratch: Vec<ImageVertex>,
+
+    // Offscreen benchmark target (reused across benchmark_frame calls)
+    #[allow(dead_code)]
+    bench_target: Option<(u32, u32, wgpu::TextureView)>,
 
     // Highlighter layer (MAX-blended offscreen target, composited behind ink)
     composite_layout: wgpu::BindGroupLayout,
@@ -557,6 +568,8 @@ impl Renderer {
             ink_live_highlight,
             render_origin: DVec2::ZERO,
             visible_scratch: Vec::new(),
+            pen_ranges_scratch: Vec::new(),
+            hl_ranges_scratch: Vec::new(),
             stats: InkStats::default(),
             image_pipeline,
             image_uniform_buffer,
@@ -566,6 +579,8 @@ impl Renderer {
             image_vertex_buffer,
             image_vertex_cap,
             visible_images_scratch: Vec::new(),
+            img_verts_scratch: Vec::new(),
+            bench_target: None,
             composite_layout,
             composite_pipeline,
             highlight_view,
@@ -582,12 +597,14 @@ impl Renderer {
         self.stats
     }
 
-    /// Clears all cached GPU ink buffers so a newly loaded document uploads cleanly from scratch.
+    /// Clears all cached GPU ink buffers and image textures so a newly loaded document uploads cleanly from scratch.
     pub fn reset_document(&mut self) {
-        self.ink_pen.clear();
-        self.ink_highlight.clear();
+        self.ink_pen.reset_and_shrink(&self.device, &self.points_layout);
+        self.ink_highlight
+            .reset_and_shrink(&self.device, &self.points_layout);
         self.ink_live_pen.clear();
         self.ink_live_highlight.clear();
+        self.image_cache.clear();
         self.render_origin = DVec2::ZERO;
     }
 
@@ -612,29 +629,68 @@ impl Renderer {
         }
     }
 
-    /// Applies document changes to the GPU ink caches & image textures.
+    /// Applies document changes to the GPU ink caches (images upload lazily in `prepare`).
     pub fn sync_document(&mut self, doc: &mut Document, camera: &Camera) {
         let drift = (camera.center - self.render_origin).abs().max_element();
         if drift > REBASE_DISTANCE {
             self.render_origin = camera.center.round();
             self.ink_pen.clear();
             self.ink_highlight.clear();
+            if doc.len() > 1024 {
+                let mut pen_strokes = 0usize;
+                let mut pen_pts = 0usize;
+                let mut hl_strokes = 0usize;
+                let mut hl_pts = 0usize;
+                for stroke in doc.strokes() {
+                    let pts = stroke.points.len().max(2);
+                    match stroke.kind {
+                        InkKind::Pen => {
+                            pen_strokes += 1;
+                            pen_pts += pts;
+                        }
+                        InkKind::Highlighter => {
+                            hl_strokes += 1;
+                            hl_pts += pts;
+                        }
+                    }
+                }
+                self.ink_pen.reserve(pen_strokes, pen_pts);
+                self.ink_highlight.reserve(hl_strokes, hl_pts);
+            }
             let origin = self.render_origin;
             for stroke in doc.strokes() {
                 self.buffer_for(stroke.kind).push_stroke(stroke, origin);
             }
-            for img in doc.images() {
-                self.image_cache.ensure_uploaded(
-                    &self.device,
-                    &self.queue,
-                    &self.image_tex_layout,
-                    &img.data,
-                );
-            }
             doc.clear_changes();
         } else {
             let origin = self.render_origin;
-            for change in doc.take_changes() {
+            let changes = doc.take_changes();
+            if changes.len() > 1024 {
+                let mut pen_strokes = 0usize;
+                let mut pen_pts = 0usize;
+                let mut hl_strokes = 0usize;
+                let mut hl_pts = 0usize;
+                for change in &changes {
+                    if let DocChange::Added(id) = *change
+                        && let Some(stroke) = doc.stroke(id)
+                    {
+                        let pts = stroke.points.len().max(2);
+                        match stroke.kind {
+                            InkKind::Pen => {
+                                pen_strokes += 1;
+                                pen_pts += pts;
+                            }
+                            InkKind::Highlighter => {
+                                hl_strokes += 1;
+                                hl_pts += pts;
+                            }
+                        }
+                    }
+                }
+                self.ink_pen.reserve(pen_strokes, pen_pts);
+                self.ink_highlight.reserve(hl_strokes, hl_pts);
+            }
+            for change in changes {
                 match change {
                     DocChange::Added(id) => {
                         if let Some(stroke) = doc.stroke(id) {
@@ -646,18 +702,8 @@ impl Renderer {
                             self.ink_highlight.remove(id);
                         }
                     }
-                    DocChange::ImageAdded(id) => {
-                        if let Some(img) = doc.image(id) {
-                            self.image_cache.ensure_uploaded(
-                                &self.device,
-                                &self.queue,
-                                &self.image_tex_layout,
-                                &img.data,
-                            );
-                        }
-                    }
-                    DocChange::ImageRemoved(_) => {
-                        // Keep GPU texture cached for instant undo/redo.
+                    DocChange::ImageAdded(_) | DocChange::ImageRemoved(_) => {
+                        // Images upload lazily in prepare() only when visible.
                     }
                 }
             }
@@ -670,6 +716,7 @@ impl Renderer {
     /// Uploads per-frame uniforms + live stroke and computes culled draw ranges.
     fn prepare(&mut self, scene: &Scene) -> DrawLists {
         let cam = scene.camera;
+        self.image_cache.begin_frame();
 
         let grid =
             GridUniforms::from_camera(cam, scene.scale_factor, scene.grid_enabled, scene.bg_rgb);
@@ -719,22 +766,22 @@ impl Renderer {
             let mut ids = std::mem::take(&mut self.visible_scratch);
             scene.doc.query_visible(view, &mut ids);
             let mut count = 0usize;
-            let mut pen = Vec::with_capacity(ids.len());
-            let mut hl = Vec::new();
+            self.pen_ranges_scratch.clear();
+            self.hl_ranges_scratch.clear();
             for &id in &ids {
                 if scene.hidden_ids.contains(&id) {
                     continue;
                 }
                 count += 1;
                 if let Some(r) = self.ink_pen.segment_range(id) {
-                    pen.push(r);
+                    self.pen_ranges_scratch.push(r);
                 } else if let Some(r) = self.ink_highlight.segment_range(id) {
-                    hl.push(r);
+                    self.hl_ranges_scratch.push(r);
                 }
             }
             visible_strokes = count + scene.preview_strokes.len();
-            lists.pen = merge_ranges(pen);
-            lists.highlight = merge_ranges(hl);
+            merge_ranges_into(&mut self.pen_ranges_scratch, &mut lists.pen);
+            merge_ranges_into(&mut self.hl_ranges_scratch, &mut lists.highlight);
             self.visible_scratch = ids;
         }
 
@@ -762,8 +809,7 @@ impl Renderer {
         // Visible pasted images + live transform preview images.
         let mut img_ids = std::mem::take(&mut self.visible_images_scratch);
         scene.doc.query_visible_images(view, &mut img_ids);
-        let mut img_verts: Vec<ImageVertex> =
-            Vec::with_capacity((img_ids.len() + scene.preview_images.len()) * 6);
+        self.img_verts_scratch.clear();
         let push_image = |img: &CanvasImage,
                           verts: &mut Vec<ImageVertex>,
                           draws: &mut Vec<(u64, Range<u32>)>| {
@@ -791,7 +837,7 @@ impl Renderer {
                     &self.image_tex_layout,
                     &img.data,
                 );
-                push_image(img, &mut img_verts, &mut lists.images);
+                push_image(img, &mut self.img_verts_scratch, &mut lists.images);
             }
         }
         for img in scene.preview_images {
@@ -801,13 +847,14 @@ impl Renderer {
                 &self.image_tex_layout,
                 &img.data,
             );
-            push_image(img, &mut img_verts, &mut lists.images);
+            push_image(img, &mut self.img_verts_scratch, &mut lists.images);
         }
         self.visible_images_scratch = img_ids;
+        self.image_cache.evict_to_budget();
 
-        if !img_verts.is_empty() {
-            if img_verts.len() > self.image_vertex_cap {
-                self.image_vertex_cap = img_verts.len().next_power_of_two();
+        if !self.img_verts_scratch.is_empty() {
+            if self.img_verts_scratch.len() > self.image_vertex_cap {
+                self.image_vertex_cap = self.img_verts_scratch.len().next_power_of_two();
                 self.image_vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("etch_image_vertices"),
                     size: (self.image_vertex_cap * std::mem::size_of::<ImageVertex>()) as u64,
@@ -818,11 +865,16 @@ impl Renderer {
             self.queue.write_buffer(
                 &self.image_vertex_buffer,
                 0,
-                bytemuck::cast_slice(&img_verts),
+                bytemuck::cast_slice(&self.img_verts_scratch),
             );
         }
 
         let visible_images = lists.images.len();
+        let (cached_textures, image_vram_bytes) = self.image_cache.stats();
+        let ink_vram_bytes = self.ink_pen.vram_bytes()
+            + self.ink_highlight.vram_bytes()
+            + self.ink_live_pen.vram_bytes()
+            + self.ink_live_highlight.vram_bytes();
         self.stats = InkStats {
             visible_strokes,
             visible_images,
@@ -832,6 +884,9 @@ impl Renderer {
                 + usize::from(lists.live_pen.is_some())
                 + usize::from(lists.live_highlight.is_some()),
             gpu_points: self.ink_pen.point_count() + self.ink_highlight.point_count(),
+            ink_vram_bytes,
+            image_vram_bytes,
+            cached_textures,
         };
         lists
     }
@@ -1030,6 +1085,55 @@ impl Renderer {
 
         free_all(self);
         Ok(())
+    }
+
+    /// Renders one HUD-free frame to a reused offscreen target and waits for GPU completion,
+    /// measuring pure CPU+GPU frame time without VSync or swapchain overhead.
+    #[allow(dead_code)]
+    pub fn benchmark_frame(&mut self, scene: &Scene) -> std::time::Duration {
+        let width = self.config.width.max(1);
+        let height = self.config.height.max(1);
+        let needs_alloc = !matches!(self.bench_target, Some((w, h, _)) if w == width && h == height);
+        if needs_alloc {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("etch_bench_tex"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.bench_target = Some((width, height, view));
+        }
+        let view = self
+            .bench_target
+            .as_ref()
+            .expect("bench_target initialized")
+            .2
+            .clone();
+
+        let start = std::time::Instant::now();
+        let lists = self.prepare(scene);
+        let screen_descriptor = ScreenDescriptor {
+            size_in_pixels: [width, height],
+            pixels_per_point: scene.scale_factor.max(1.0) as f32,
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("etch_bench_encoder"),
+            });
+        self.encode(&mut encoder, &view, &lists, &[], &screen_descriptor);
+        self.queue.submit(std::iter::once(encoder.finish()));
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        start.elapsed()
     }
 
     /// Renders the exact current frame to an offscreen GPU texture and saves it as a PNG.

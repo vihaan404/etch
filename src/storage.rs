@@ -38,7 +38,8 @@ use crate::ink::{Aabb, InkKind, Stroke, StrokePoint};
 use crate::ui::CanvasBg;
 
 pub const ETCH_MAGIC: &[u8; 4] = b"ETCH";
-pub const ETCH_VERSION: u32 = 1;
+const ETCH_VERSION_V1: u32 = 1;
+pub const ETCH_VERSION: u32 = 2;
 const CODEC_RAW: u8 = 0;
 const CODEC_ZLIB: u8 = 1;
 
@@ -284,7 +285,174 @@ fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((w, h, rgba.into_raw()))
 }
 
-fn encode_payload(snapshot: &EtchSnapshot) -> Result<Vec<u8>, String> {
+fn collect_unique_assets(snapshot: &EtchSnapshot) -> (HashMap<u64, u32>, Vec<&Arc<ImageData>>) {
+    let mut asset_map: HashMap<u64, u32> = HashMap::new();
+    let mut unique_assets: Vec<&Arc<ImageData>> = Vec::new();
+    for img in &snapshot.images {
+        let aid = img.data.asset_id;
+        if !asset_map.contains_key(&aid) {
+            let idx = unique_assets.len() as u32;
+            asset_map.insert(aid, idx);
+            unique_assets.push(&img.data);
+        }
+    }
+    (asset_map, unique_assets)
+}
+
+fn warm_png_caches_parallel(assets: &[&Arc<ImageData>]) -> Result<(), String> {
+    if assets.is_empty() {
+        return Ok(());
+    }
+    let workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(assets.len());
+    if workers <= 1 {
+        for asset in assets {
+            let _ = asset.png_bytes()?;
+        }
+        return Ok(());
+    }
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<Result<(), String>> = thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| -> Result<(), String> {
+                loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= assets.len() {
+                        break;
+                    }
+                    let _ = assets[i].png_bytes()?;
+                }
+                Ok(())
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("PNG encode worker panicked".to_owned())))
+            .collect()
+    });
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
+fn write_doc_placements_and_strokes(
+    w: &mut impl Write,
+    snapshot: &EtchSnapshot,
+    asset_map: &HashMap<u64, u32>,
+) -> Result<(), String> {
+    let io_err = |e: std::io::Error| format!("Payload encode error: {e}");
+    write_u32(w, snapshot.images.len() as u32).map_err(io_err)?;
+    for img in &snapshot.images {
+        let asset_idx = asset_map[&img.data.asset_id];
+        write_u64(w, img.id).map_err(io_err)?;
+        write_u32(w, asset_idx).map_err(io_err)?;
+        write_f64(w, img.center.x).map_err(io_err)?;
+        write_f64(w, img.center.y).map_err(io_err)?;
+        write_f64(w, img.half_u.x).map_err(io_err)?;
+        write_f64(w, img.half_u.y).map_err(io_err)?;
+        write_f64(w, img.half_v.x).map_err(io_err)?;
+        write_f64(w, img.half_v.y).map_err(io_err)?;
+    }
+
+    write_u32(w, snapshot.strokes.len() as u32).map_err(io_err)?;
+    for stroke in &snapshot.strokes {
+        write_u64(w, stroke.id).map_err(io_err)?;
+        w.write_all(&[match stroke.kind {
+            InkKind::Pen => 0,
+            InkKind::Highlighter => 1,
+        }])
+        .map_err(io_err)?;
+        w.write_all(&stroke.color).map_err(io_err)?;
+        write_f64(w, stroke.width).map_err(io_err)?;
+        write_u32(w, stroke.points.len() as u32).map_err(io_err)?;
+        for pt in stroke.points.iter() {
+            write_f64(w, pt.pos.x).map_err(io_err)?;
+            write_f64(w, pt.pos.y).map_err(io_err)?;
+            write_f32(w, pt.pressure).map_err(io_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_v2_doc_payload(
+    snapshot: &EtchSnapshot,
+    asset_map: &HashMap<u64, u32>,
+) -> Result<Vec<u8>, String> {
+    let encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let mut bw = BufWriter::with_capacity(64 * 1024, encoder);
+    write_doc_placements_and_strokes(&mut bw, snapshot, asset_map)?;
+    let encoder = bw
+        .into_inner()
+        .map_err(|e| format!("Compression buffer flush error: {e}"))?;
+    encoder
+        .finish()
+        .map_err(|e| format!("Compression finish error: {e}"))
+}
+
+fn decode_doc_placements_and_strokes(
+    r: &mut impl Read,
+    assets: &[Arc<ImageData>],
+) -> Result<(Vec<Stroke>, Vec<CanvasImage>), String> {
+    let err = |e: std::io::Error| format!("Corrupt .etch payload: {e}");
+    let image_count = read_u32(r).map_err(err)? as usize;
+    let mut images = Vec::with_capacity(image_count);
+    for _ in 0..image_count {
+        let id = read_u64(r).map_err(err)?;
+        let asset_idx = read_u32(r).map_err(err)? as usize;
+        let cx = read_f64(r).map_err(err)?;
+        let cy = read_f64(r).map_err(err)?;
+        let ux = read_f64(r).map_err(err)?;
+        let uy = read_f64(r).map_err(err)?;
+        let vx = read_f64(r).map_err(err)?;
+        let vy = read_f64(r).map_err(err)?;
+        let data = assets
+            .get(asset_idx)
+            .ok_or_else(|| format!("Invalid image asset index {asset_idx}"))?
+            .clone();
+        images.push(CanvasImage::new(
+            id,
+            data,
+            DVec2::new(cx, cy),
+            DVec2::new(ux, uy),
+            DVec2::new(vx, vy),
+        ));
+    }
+
+    let stroke_count = read_u32(r).map_err(err)? as usize;
+    let mut strokes = Vec::with_capacity(stroke_count);
+    for _ in 0..stroke_count {
+        let id = read_u64(r).map_err(err)?;
+        let kind = match read_u8(r).map_err(err)? {
+            1 => InkKind::Highlighter,
+            _ => InkKind::Pen,
+        };
+        let mut color = [0u8; 4];
+        r.read_exact(&mut color).map_err(err)?;
+        let width = read_f64(r).map_err(err)?;
+        let pt_count = read_u32(r).map_err(err)? as usize;
+        let mut pts = Vec::with_capacity(pt_count);
+        for _ in 0..pt_count {
+            let x = read_f64(r).map_err(err)?;
+            let y = read_f64(r).map_err(err)?;
+            let pressure = read_f32(r).map_err(err)?;
+            pts.push(StrokePoint {
+                pos: DVec2::new(x, y),
+                pressure,
+            });
+        }
+        strokes.push(Stroke::new(id, kind, color, width, pts));
+    }
+
+    Ok((strokes, images))
+}
+
+#[cfg(test)]
+fn encode_payload_v1(snapshot: &EtchSnapshot) -> Result<Vec<u8>, String> {
     let mut raw = Vec::with_capacity(snapshot.strokes.len() * 64 + 1024);
 
     // Deduplicate embedded images by asset_id so duplicated screenshots are stored once.
@@ -332,7 +500,7 @@ fn encode_payload(snapshot: &EtchSnapshot) -> Result<Vec<u8>, String> {
         raw.write_all(&stroke.color).map_err(io_err)?;
         write_f64(&mut raw, stroke.width).map_err(io_err)?;
         write_u32(&mut raw, stroke.points.len() as u32).map_err(io_err)?;
-        for pt in &stroke.points {
+        for pt in stroke.points.iter() {
             write_f64(&mut raw, pt.pos.x).map_err(io_err)?;
             write_f64(&mut raw, pt.pos.y).map_err(io_err)?;
             write_f32(&mut raw, pt.pressure).map_err(io_err)?;
@@ -429,7 +597,9 @@ pub fn save_etch_atomic(path: &Path, snapshot: &EtchSnapshot) -> Result<(), Stri
 
     let meta_bytes = encode_meta(&snapshot.meta);
     let thumb_png = render_thumbnail_png(snapshot, THUMB_WIDTH, THUMB_HEIGHT)?;
-    let compressed_payload = encode_payload(snapshot)?;
+    let (asset_map, unique_assets) = collect_unique_assets(snapshot);
+    warm_png_caches_parallel(&unique_assets)?;
+    let compressed_payload = encode_v2_doc_payload(snapshot, &asset_map)?;
 
     // Write to a sibling temp file in the same directory so rename stays on the same volume.
     let tmp_name = format!(
@@ -443,7 +613,7 @@ pub fn save_etch_atomic(path: &Path, snapshot: &EtchSnapshot) -> Result<(), Stri
 
     let write_res = (|| -> Result<(), String> {
         let file = fs::File::create(&tmp_path).map_err(|e| format!("Create temp file: {e}"))?;
-        let mut w = BufWriter::new(file);
+        let mut w = BufWriter::with_capacity(64 * 1024, file);
         let io_err = |e: std::io::Error| format!("Write error: {e}");
         w.write_all(ETCH_MAGIC).map_err(io_err)?;
         write_u32(&mut w, ETCH_VERSION).map_err(io_err)?;
@@ -452,6 +622,18 @@ pub fn save_etch_atomic(path: &Path, snapshot: &EtchSnapshot) -> Result<(), Stri
         w.write_all(&meta_bytes).map_err(io_err)?;
         write_u32(&mut w, thumb_png.len() as u32).map_err(io_err)?;
         w.write_all(&thumb_png).map_err(io_err)?;
+
+        // v2 assets section: uncompressed container of already-compressed PNG blobs
+        write_u32(&mut w, unique_assets.len() as u32).map_err(io_err)?;
+        for asset in &unique_assets {
+            let png_bytes = asset.png_bytes()?;
+            write_u32(&mut w, asset.width).map_err(io_err)?;
+            write_u32(&mut w, asset.height).map_err(io_err)?;
+            write_u32(&mut w, png_bytes.len() as u32).map_err(io_err)?;
+            w.write_all(png_bytes).map_err(io_err)?;
+        }
+
+        // v2 document payload section: zlib-compressed image placements + strokes
         write_u64(&mut w, compressed_payload.len() as u64).map_err(io_err)?;
         w.write_all(&compressed_payload).map_err(io_err)?;
         let file = w.into_inner().map_err(|e| format!("Flush error: {e}"))?;
@@ -476,7 +658,7 @@ pub fn save_etch_atomic(path: &Path, snapshot: &EtchSnapshot) -> Result<(), Stri
 pub fn read_etch_summary(path: &Path) -> Result<EtchSummary, String> {
     let file = fs::File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?;
     let mut r = BufReader::new(file);
-    let (meta, thumb_png, _codec) = read_etch_header(&mut r)?;
+    let (meta, thumb_png, _codec, _version) = read_etch_header(&mut r)?;
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -490,34 +672,119 @@ pub fn read_etch_summary(path: &Path) -> Result<EtchSummary, String> {
     })
 }
 
+fn decode_assets_parallel(raw_assets: Vec<Vec<u8>>) -> Result<Vec<Arc<ImageData>>, String> {
+    if raw_assets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(raw_assets.len());
+
+    if workers <= 1 {
+        return raw_assets
+            .into_iter()
+            .map(|png_bytes| {
+                let (w, h, rgba) = decode_png_to_rgba(&png_bytes)?;
+                let data = ImageData::new_with_png(w, h, rgba, png_bytes)
+                    .ok_or_else(|| "Invalid decoded image dimensions".to_owned())?;
+                Ok(Arc::new(data))
+            })
+            .collect();
+    }
+
+    let slots: Vec<std::sync::Mutex<Option<Result<Arc<ImageData>, String>>>> =
+        (0..raw_assets.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+
+    thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= raw_assets.len() {
+                    break;
+                }
+                let png_bytes = &raw_assets[i];
+                let res = decode_png_to_rgba(png_bytes).and_then(|(w, h, rgba)| {
+                    ImageData::new_with_png(w, h, rgba, png_bytes.clone())
+                        .map(Arc::new)
+                        .ok_or_else(|| "Invalid decoded image dimensions".to_owned())
+                });
+                *slots[i].lock().unwrap() = Some(res);
+            });
+        }
+    });
+
+    let mut assets = Vec::with_capacity(raw_assets.len());
+    for slot in slots {
+        let res = slot
+            .into_inner()
+            .unwrap()
+            .ok_or_else(|| "Missing decoded image asset".to_owned())?;
+        assets.push(res?);
+    }
+    Ok(assets)
+}
+
 /// Loads a full `.etch` document + metadata (camera, background, grid).
 pub fn load_etch(path: &Path) -> Result<LoadedEtch, String> {
     let file = fs::File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?;
-    let mut r = BufReader::new(file);
-    let (meta, _thumb, codec) = read_etch_header(&mut r)?;
-    let payload_len = read_u64(&mut r).map_err(|e| format!("Read payload len: {e}"))? as usize;
-    let mut payload_buf = vec![0u8; payload_len];
-    r.read_exact(&mut payload_buf)
-        .map_err(|e| format!("Read payload: {e}"))?;
+    let mut r = BufReader::with_capacity(64 * 1024, file);
+    let (meta, _thumb, codec, version) = read_etch_header(&mut r)?;
 
-    let decompressed = match codec {
-        CODEC_RAW => payload_buf,
-        CODEC_ZLIB => {
-            let mut dec = ZlibDecoder::new(payload_buf.as_slice());
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out)
-                .map_err(|e| format!("Decompression error: {e}"))?;
-            out
+    let (strokes, images) = if version == ETCH_VERSION_V1 {
+        let payload_len = read_u64(&mut r).map_err(|e| format!("Read payload len: {e}"))? as usize;
+        let mut payload_buf = vec![0u8; payload_len];
+        r.read_exact(&mut payload_buf)
+            .map_err(|e| format!("Read payload: {e}"))?;
+
+        let decompressed = match codec {
+            CODEC_RAW => payload_buf,
+            CODEC_ZLIB => {
+                let mut dec = ZlibDecoder::new(payload_buf.as_slice());
+                let mut out = Vec::new();
+                dec.read_to_end(&mut out)
+                    .map_err(|e| format!("Decompression error: {e}"))?;
+                out
+            }
+            other => return Err(format!("Unsupported .etch compression codec {other}")),
+        };
+        decode_payload(&decompressed)?
+    } else {
+        let err = |e: std::io::Error| format!("Read .etch v2 assets: {e}");
+        let asset_count = read_u32(&mut r).map_err(err)? as usize;
+        let mut raw_assets = Vec::with_capacity(asset_count);
+        for _ in 0..asset_count {
+            let _w = read_u32(&mut r).map_err(err)?;
+            let _h = read_u32(&mut r).map_err(err)?;
+            let png_len = read_u32(&mut r).map_err(err)? as usize;
+            let mut png_bytes = vec![0u8; png_len];
+            r.read_exact(&mut png_bytes).map_err(err)?;
+            raw_assets.push(png_bytes);
         }
-        other => return Err(format!("Unsupported .etch compression codec {other}")),
+        let assets = decode_assets_parallel(raw_assets)?;
+
+        let payload_len = read_u64(&mut r).map_err(|e| format!("Read payload len: {e}"))?;
+        let limited = r.by_ref().take(payload_len);
+        match codec {
+            CODEC_RAW => {
+                let mut br = BufReader::with_capacity(64 * 1024, limited);
+                decode_doc_placements_and_strokes(&mut br, &assets)?
+            }
+            CODEC_ZLIB => {
+                let mut br = BufReader::with_capacity(64 * 1024, ZlibDecoder::new(limited));
+                decode_doc_placements_and_strokes(&mut br, &assets)?
+            }
+            other => return Err(format!("Unsupported .etch compression codec {other}")),
+        }
     };
 
-    let (strokes, images) = decode_payload(&decompressed)?;
     let doc = Document::from_parts(strokes, images);
     Ok(LoadedEtch { doc, meta })
 }
 
-fn read_etch_header(r: &mut impl Read) -> Result<(EtchMetadata, Vec<u8>, u8), String> {
+fn read_etch_header(r: &mut impl Read) -> Result<(EtchMetadata, Vec<u8>, u8, u32), String> {
     let err = |e: std::io::Error| format!("Read .etch header: {e}");
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic).map_err(err)?;
@@ -525,7 +792,7 @@ fn read_etch_header(r: &mut impl Read) -> Result<(EtchMetadata, Vec<u8>, u8), St
         return Err("Not an .etch file (bad magic)".to_owned());
     }
     let version = read_u32(r).map_err(err)?;
-    if version != ETCH_VERSION {
+    if version != ETCH_VERSION_V1 && version != ETCH_VERSION {
         return Err(format!("Unsupported .etch version {version}"));
     }
     let codec = read_u8(r).map_err(err)?;
@@ -541,7 +808,7 @@ fn read_etch_header(r: &mut impl Read) -> Result<(EtchMetadata, Vec<u8>, u8), St
     let mut thumb_png = vec![0u8; thumb_len];
     r.read_exact(&mut thumb_png).map_err(err)?;
 
-    Ok((meta, thumb_png, codec))
+    Ok((meta, thumb_png, codec, version))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -736,6 +1003,34 @@ fn rasterize_stroke_thumb(
     let color = stroke.color;
     let w = width as i32;
     let h = height as i32;
+
+    // Fast path for sub-pixel strokes at 100k+ scale: plot a single blended pixel at center.
+    let (min_x, min_y) = world_to_px(stroke.bounds.min);
+    let (max_x, max_y) = world_to_px(stroke.bounds.max);
+    if (max_x - min_x) < 1.2 && (max_y - min_y) < 1.2 {
+        let cx = ((min_x + max_x) * 0.5) as i32;
+        let cy = ((min_y + max_y) * 0.5) as i32;
+        if cx >= 0 && cx < w && cy >= 0 && cy < h {
+            let idx = (cy as usize * width as usize + cx as usize) * 4;
+            let a = alpha.clamp(0.0, 1.0);
+            if max_blend {
+                let pr = (color[0] as f32 * a).round() as u8;
+                let pg = (color[1] as f32 * a).round() as u8;
+                let pb = (color[2] as f32 * a).round() as u8;
+                let pa = (a * 255.0).round() as u8;
+                buf[idx] = buf[idx].max(pr);
+                buf[idx + 1] = buf[idx + 1].max(pg);
+                buf[idx + 2] = buf[idx + 2].max(pb);
+                buf[idx + 3] = buf[idx + 3].max(pa);
+            } else {
+                let inv = 1.0 - a;
+                buf[idx] = (color[0] as f32 * a + buf[idx] as f32 * inv) as u8;
+                buf[idx + 1] = (color[1] as f32 * a + buf[idx + 1] as f32 * inv) as u8;
+                buf[idx + 2] = (color[2] as f32 * a + buf[idx + 2] as f32 * inv) as u8;
+            }
+        }
+        return;
+    }
 
     let mut draw_capsule = |ax: f32, ay: f32, bx: f32, by: f32| {
         let pad = radius + 1.2;
@@ -1424,5 +1719,72 @@ mod tests {
     fn date_formatter_handles_known_timestamp() {
         // 2026-11-21 00:00:00 UTC = 1795219200? Let's test 2026-01-01 = 1767225600
         assert_eq!(format_unix_date(1_767_225_600), "1 Jan 2026");
+    }
+
+    #[test]
+    fn v1_etch_backward_compatibility_loads_cleanly() {
+        let dir = temp_dir("v1_compat");
+        let path = dir.join("legacy_v1.etch");
+
+        let mut doc = Document::new();
+        let sid = doc.alloc_id();
+        let s = Stroke::from_positions(
+            sid,
+            InkKind::Pen,
+            [200, 220, 255, 255],
+            3.0,
+            &[DVec2::ZERO, DVec2::new(100.0, 50.0)],
+        );
+        doc.commit_add(vec![s.clone()]);
+
+        let card = Arc::new(crate::images::generate_demo_textbook_card(64, 48));
+        let iid = doc.alloc_id();
+        let img = CanvasImage::from_size(iid, card, DVec2::new(50.0, 25.0), DVec2::new(64.0, 48.0));
+        doc.commit_add_images(vec![img]);
+
+        let cam = Camera::new(1280, 720);
+        let snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 1_795_000_000);
+        let meta_bytes = encode_meta(&snap.meta);
+        let thumb_png = render_thumbnail_png(&snap, THUMB_WIDTH, THUMB_HEIGHT).unwrap();
+        let payload_v1 = encode_payload_v1(&snap).unwrap();
+
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(ETCH_MAGIC).unwrap();
+        write_u32(&mut file, ETCH_VERSION_V1).unwrap();
+        file.write_all(&[CODEC_ZLIB, 0, 0, 0]).unwrap();
+        write_u32(&mut file, meta_bytes.len() as u32).unwrap();
+        file.write_all(&meta_bytes).unwrap();
+        write_u32(&mut file, thumb_png.len() as u32).unwrap();
+        file.write_all(&thumb_png).unwrap();
+        write_u64(&mut file, payload_v1.len() as u64).unwrap();
+        file.write_all(&payload_v1).unwrap();
+        drop(file);
+
+        let loaded = load_etch(&path).unwrap();
+        assert_eq!(loaded.doc.len(), 1);
+        assert_eq!(loaded.doc.image_count(), 1);
+        assert_eq!(loaded.doc.stroke(sid).unwrap().points, s.points);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_stress_roundtrip_with_multiple_distinct_images() {
+        let dir = temp_dir("v2_stress");
+        let path = dir.join("stress_v2.etch");
+
+        let mut doc = Document::new();
+        doc.generate_stress(DVec2::ZERO, 2_000);
+        doc.generate_stress_images(DVec2::ZERO, 8, 4_000.0);
+
+        let cam = Camera::new(1440, 900);
+        let snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::Charcoal, true, 0);
+        save_etch_atomic(&path, &snap).unwrap();
+
+        let loaded = load_etch(&path).unwrap();
+        assert_eq!(loaded.doc.len(), 2_000);
+        assert_eq!(loaded.doc.image_count(), 8);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

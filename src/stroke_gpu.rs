@@ -40,7 +40,7 @@ pub fn encode_stroke(stroke: &Stroke, origin: DVec2, out: &mut Vec<GpuPoint>) {
         let rel = p - origin;
         [rel.x as f32, rel.y as f32]
     };
-    match stroke.points.as_slice() {
+    match stroke.points.as_ref() {
         [] => {}
         [only] => {
             let pos = to_gpu(only.pos);
@@ -59,19 +59,26 @@ pub fn encode_stroke(stroke: &Stroke, origin: DVec2, out: &mut Vec<GpuPoint>) {
 }
 
 /// Merges sorted segment ranges whose gaps are small enough to draw straight through.
+#[allow(dead_code)]
 pub fn merge_ranges(mut ranges: Vec<Range<u32>>) -> Vec<Range<u32>> {
+    let mut merged = Vec::with_capacity(ranges.len().min(64));
+    merge_ranges_into(&mut ranges, &mut merged);
+    merged
+}
+
+/// Sorts `ranges` in-place and appends merged ranges into `out` (reusing both buffers).
+pub fn merge_ranges_into(ranges: &mut [Range<u32>], out: &mut Vec<Range<u32>>) {
+    out.clear();
     ranges.sort_unstable_by_key(|r| r.start);
-    let mut merged: Vec<Range<u32>> = Vec::with_capacity(ranges.len().min(64));
-    for r in ranges {
-        if let Some(last) = merged.last_mut()
+    for r in ranges.iter() {
+        if let Some(last) = out.last_mut()
             && r.start <= last.end + MERGE_GAP
         {
             last.end = last.end.max(r.end);
             continue;
         }
-        merged.push(r);
+        out.push(r.clone());
     }
-    merged
 }
 
 pub struct InkBuffer {
@@ -144,11 +151,39 @@ impl InkBuffer {
         self.cpu.len()
     }
 
+    pub fn vram_bytes(&self) -> u64 {
+        self.capacity as u64 * POINT_SIZE
+    }
+
+    #[allow(dead_code)]
+    pub fn cpu_bytes(&self) -> usize {
+        self.cpu.capacity() * std::mem::size_of::<GpuPoint>()
+    }
+
+    pub fn reserve(&mut self, extra_strokes: usize, extra_points: usize) {
+        self.ranges.reserve(extra_strokes);
+        self.cpu.reserve(extra_points);
+    }
+
     pub fn clear(&mut self) {
         self.cpu.clear();
         self.ranges.clear();
         self.dead_points = 0;
         self.dirty = None;
+    }
+
+    pub fn reset_and_shrink(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) {
+        self.clear();
+        self.warned_full = false;
+        self.realloc = false;
+        if self.capacity > MIN_CAPACITY * 16 {
+            let (buffer, bind_group) = Self::create(device, layout, self.label, MIN_CAPACITY);
+            self.buffer = buffer;
+            self.bind_group = bind_group;
+            self.capacity = MIN_CAPACITY;
+            self.cpu.shrink_to(MIN_CAPACITY);
+            self.ranges.shrink_to(1024);
+        }
     }
 
     fn mark_dirty(&mut self, r: Range<usize>) {

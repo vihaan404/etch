@@ -420,6 +420,67 @@ impl Document {
         self.next_id += count as u64;
         self.commit_add(strokes);
     }
+
+    /// Generates `count` distinct `800x500` stress textbook screenshots placed evenly
+    /// across a `spread_side x spread_side` region centered at `center` (one undoable step).
+    pub fn generate_stress_images(&mut self, center: DVec2, count: usize, spread_side: f64) {
+        if count == 0 {
+            return;
+        }
+        let cols = (count as f64).sqrt().ceil().max(1.0) as usize;
+        let rows = count.div_ceil(cols).max(1);
+        let mut images = Vec::with_capacity(count);
+        for i in 0..count {
+            let col = i % cols;
+            let row = i / cols;
+            let fx = if cols > 1 {
+                (col as f64 / (cols - 1) as f64) - 0.5
+            } else {
+                0.0
+            };
+            let fy = if rows > 1 {
+                (row as f64 / (rows - 1) as f64) - 0.5
+            } else {
+                0.0
+            };
+            let pos = center + DVec2::new(fx * spread_side, fy * spread_side);
+            let data = std::sync::Arc::new(crate::images::generate_stress_image(i, 800, 500));
+            let id = self.alloc_id();
+            images.push(CanvasImage::from_size(
+                id,
+                data,
+                pos,
+                DVec2::new(800.0, 500.0),
+            ));
+        }
+        self.commit_add_images(images);
+    }
+
+    /// Estimates CPU RAM used by strokes, point buffers, deduplicated image assets, and R-trees.
+    #[allow(dead_code)]
+    pub fn estimated_ram_bytes(&self) -> usize {
+        let stroke_structs = self.strokes.len() * std::mem::size_of::<Stroke>();
+        let stroke_points: usize = self
+            .strokes
+            .values()
+            .map(|s| s.points.len() * std::mem::size_of::<crate::ink::StrokePoint>())
+            .sum();
+
+        let image_structs = self.images.len() * std::mem::size_of::<CanvasImage>();
+        let mut seen_assets = std::collections::HashSet::new();
+        let mut image_assets = 0usize;
+        for img in self.images.values() {
+            if seen_assets.insert(img.data.asset_id) {
+                image_assets += std::mem::size_of::<crate::images::ImageData>()
+                    + img.data.estimated_ram_bytes();
+            }
+        }
+
+        let rtree_bytes = (self.rtree.size() + self.image_rtree.size())
+            * (std::mem::size_of::<SpatialEntry>() + 8);
+
+        stroke_structs + stroke_points + image_structs + image_assets + rtree_bytes
+    }
 }
 
 pub fn generate_stress_strokes(first_id: u64, center: DVec2, count: usize) -> Vec<Stroke> {
