@@ -13,7 +13,8 @@
 //! - True continuous pinch-to-zoom anchored right at the cursor / Huion pen tip.
 //! - Smooth iPad-like inertia when lifting fingers, dropping back to 0% idle CPU when settled.
 
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use glam::DVec2;
 
@@ -41,14 +42,16 @@ impl TouchpadDelta {
 }
 
 /// Pure two-finger gesture tracker with zero axis-locking, continuous pinch-to-zoom,
-/// and smooth exponential inertia.
+/// and consistent, subtle, soft-capped inertia.
 pub struct TwoFingerTracker {
     prev_contacts: Option<[TouchContact; 2]>,
     initial_dist: f64,
     pinch_unlocked: bool,
-    /// Smoothed pan velocity in physical pixels/sec.
+    /// Rolling window of recent `(timestamp, pan_delta_px)` samples for rock-solid release velocity
+    /// that is immune to single-packet `dt` spikes or capacitive lift-off glitches.
+    recent_samples: VecDeque<(Instant, DVec2)>,
+    /// Active post-release glide velocity in physical pixels/sec.
     velocity_px: DVec2,
-    last_sample_time: Option<Instant>,
     inertia_active: bool,
     last_inertia_time: Option<Instant>,
 }
@@ -59,17 +62,25 @@ impl TwoFingerTracker {
     /// Fractional finger-distance change required before unlocking pinch-to-zoom
     /// (prevents tiny accidental zoom wobble during pure 2-finger panning).
     const PINCH_UNLOCK_THRESHOLD: f64 = 0.035;
-    /// Exponential inertia decay rate (higher = snappier stop).
-    const INERTIA_DECAY: f64 = 10.5;
-    const INERTIA_STOP_SPEED: f64 = 18.0;
+    /// Sliding window used to compute consistent release velocity.
+    const VELOCITY_WINDOW: Duration = Duration::from_millis(65);
+    /// If fingers paused for longer than this before lifting, release cleanly with zero glide.
+    const RELEASE_STALE_LIMIT: Duration = Duration::from_millis(45);
+    /// Snappy exponential decay rate (`total_glide_px ≈ speed / 15.0`).
+    /// Gives a subtle, tactile settle (~30–95px) rather than flying across screens.
+    const INERTIA_DECAY: f64 = 15.0;
+    /// Smooth asymptotic speed cap (physical px/sec at 100% DPI) via `tanh`.
+    const MAX_INERTIA_SPEED_BASE: f64 = 1450.0;
+    const INERTIA_MIN_LAUNCH_SPEED: f64 = 75.0;
+    const INERTIA_STOP_SPEED: f64 = 16.0;
 
     pub fn new() -> Self {
         Self {
             prev_contacts: None,
             initial_dist: 0.0,
             pinch_unlocked: false,
+            recent_samples: VecDeque::with_capacity(16),
             velocity_px: DVec2::ZERO,
-            last_sample_time: None,
             inertia_active: false,
             last_inertia_time: None,
         }
@@ -86,6 +97,46 @@ impl TwoFingerTracker {
         self.inertia_active || self.prev_contacts.is_some()
     }
 
+    fn compute_release_velocity(&self, now: Instant, scale_factor: f64) -> DVec2 {
+        if self.recent_samples.is_empty() {
+            return DVec2::ZERO;
+        }
+        // If the user paused their fingers before lifting, stop dead-still.
+        let latest_ts = self.recent_samples.back().unwrap().0;
+        if now.duration_since(latest_ts) > Self::RELEASE_STALE_LIMIT {
+            return DVec2::ZERO;
+        }
+
+        // Drop the very last sample when we have >= 3 samples so a capacitive lift-off glitch
+        // (one finger leaving 8–15ms before the other) can't spike or kill the glide.
+        let usable_len = if self.recent_samples.len() >= 3 {
+            self.recent_samples.len() - 1
+        } else {
+            self.recent_samples.len()
+        };
+
+        let first_ts = self.recent_samples[0].0;
+        let last_ts = self.recent_samples[usable_len - 1].0;
+        // Clamp denominator to >= 16ms so a 2-sample burst can never blow up velocity.
+        let span_s = last_ts.duration_since(first_ts).as_secs_f64().max(0.016);
+
+        let mut total_pan = DVec2::ZERO;
+        for &( _, dp ) in self.recent_samples.iter().take(usable_len) {
+            total_pan += dp;
+        }
+
+        let raw_vel = total_pan / span_s;
+        let raw_speed = raw_vel.length();
+        if raw_speed < Self::INERTIA_MIN_LAUNCH_SPEED {
+            return DVec2::ZERO;
+        }
+
+        // Smooth asymptotic soft-cap: slight, tactile glide even on a fast flick — never flies across screens.
+        let max_speed = Self::MAX_INERTIA_SPEED_BASE * scale_factor.max(1.0);
+        let capped_speed = max_speed * (raw_speed / max_speed).tanh();
+        raw_vel * (capped_speed / raw_speed)
+    }
+
     /// Feeds a complete finger snapshot from a touchpad HID frame.
     pub fn push_snapshot(
         &mut self,
@@ -94,18 +145,25 @@ impl TwoFingerTracker {
         now: Instant,
     ) -> TouchpadDelta {
         if contacts.len() != 2 {
-            // Finger count changed away from 2: if we were panning, kick off smooth inertia!
+            // Finger count changed away from 2: launch subtle, consistent inertia if we were panning
+            // (and not finishing a pinch-zoom).
             if self.prev_contacts.take().is_some() {
-                if self.velocity_px.length() > Self::INERTIA_STOP_SPEED * 2.5 {
-                    self.inertia_active = true;
-                    self.last_inertia_time = Some(now);
+                if !self.pinch_unlocked {
+                    let release_vel = self.compute_release_velocity(now, scale_factor);
+                    if release_vel.length() >= Self::INERTIA_MIN_LAUNCH_SPEED * 0.8 {
+                        self.velocity_px = release_vel;
+                        self.inertia_active = true;
+                        self.last_inertia_time = Some(now);
+                    } else {
+                        self.stop_inertia();
+                    }
                 } else {
                     self.stop_inertia();
                 }
             }
+            self.recent_samples.clear();
             self.pinch_unlocked = false;
             self.initial_dist = 0.0;
-            self.last_sample_time = None;
             return TouchpadDelta {
                 pan_px: DVec2::ZERO,
                 zoom_factor: 1.0,
@@ -122,8 +180,8 @@ impl TwoFingerTracker {
             self.prev_contacts = Some(cur);
             self.initial_dist = (cur[0].pos - cur[1].pos).length().max(1e-4);
             self.pinch_unlocked = false;
+            self.recent_samples.clear();
             self.velocity_px = DVec2::ZERO;
-            self.last_sample_time = Some(now);
             return TouchpadDelta {
                 pan_px: DVec2::ZERO,
                 zoom_factor: 1.0,
@@ -140,8 +198,8 @@ impl TwoFingerTracker {
             self.prev_contacts = Some(cur);
             self.initial_dist = (cur[0].pos - cur[1].pos).length().max(1e-4);
             self.pinch_unlocked = false;
+            self.recent_samples.clear();
             self.velocity_px = DVec2::ZERO;
-            self.last_sample_time = Some(now);
             return TouchpadDelta {
                 pan_px: DVec2::ZERO,
                 zoom_factor: 1.0,
@@ -168,17 +226,17 @@ impl TwoFingerTracker {
             zoom_factor = (cur_dist / prev_dist).clamp(0.75, 1.35);
         }
 
-        // Update EMA velocity for natural inertia on release.
-        if let Some(prev_t) = self.last_sample_time {
-            let dt = now.duration_since(prev_t).as_secs_f64();
-            if dt > 0.0005 && dt < 0.1 {
-                let inst_vel = pan_px / dt;
-                self.velocity_px = self.velocity_px * 0.55 + inst_vel * 0.45;
+        // Record into rolling 65ms window for consistent, glitch-free release inertia.
+        self.recent_samples.push_back((now, pan_px));
+        while let Some(&(ts, _)) = self.recent_samples.front() {
+            if now.duration_since(ts) > Self::VELOCITY_WINDOW {
+                self.recent_samples.pop_front();
+            } else {
+                break;
             }
         }
 
         self.prev_contacts = Some(cur);
-        self.last_sample_time = Some(now);
 
         TouchpadDelta {
             pan_px,
