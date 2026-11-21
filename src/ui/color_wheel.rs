@@ -199,6 +199,23 @@ pub fn show_color_picker(
                                 action = Some(UiAction::CloseColorPicker);
                                 close.surrender_focus();
                             }
+                            let reset = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Reset")
+                                            .font(FontId::proportional(10.5))
+                                            .color(Color32::from_rgb(170, 178, 192)),
+                                    )
+                                    .fill(Color32::from_rgb(32, 34, 40))
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(Vec2::new(38.0, 20.0)),
+                                )
+                                .on_hover_text("Reset this color slot to default");
+                            if reset.clicked() {
+                                action = Some(UiAction::ResetPaletteSlot);
+                                reset.surrender_focus();
+                            }
                         });
                     });
 

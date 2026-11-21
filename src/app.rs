@@ -249,7 +249,11 @@ impl EtchApp {
             scale_factor: 1.0,
             doc: Document::new(),
             tool: ActiveTool::Pen,
-            ui: UiState::default(),
+            ui: {
+                let mut ui = UiState::default();
+                ui.palette_colors = crate::ui::load_palette_colors(&library_root);
+                ui
+            },
             builder: None,
             temp_tool: None,
             revert_tool_after_drag: None,
@@ -900,6 +904,59 @@ impl EtchApp {
                     self.request_redraw();
                 }
             }
+            UiAction::SelectPaletteSlot(slot) => {
+                if slot < self.ui.palette_colors.len() {
+                    self.ui.active_palette_slot = Some(slot);
+                    let rgb = self.ui.palette_colors[slot];
+                    if self.tool == ActiveTool::Shape {
+                        let idx = self.ui.last_pen_preset;
+                        self.ui.presets[idx].set_rgb(rgb);
+                    } else {
+                        self.active_preset_mut().set_rgb(rgb);
+                    }
+                    self.request_redraw();
+                }
+            }
+            UiAction::EditPaletteSlot(slot) => {
+                if slot < self.ui.palette_colors.len() {
+                    let same_slot = self.ui.active_palette_slot == Some(slot);
+                    self.ui.active_palette_slot = Some(slot);
+                    let rgb = self.ui.palette_colors[slot];
+                    if self.tool == ActiveTool::Shape {
+                        let idx = self.ui.last_pen_preset;
+                        self.ui.presets[idx].set_rgb(rgb);
+                    } else {
+                        self.active_preset_mut().set_rgb(rgb);
+                    }
+                    if same_slot && self.ui.color_picker_open {
+                        self.ui.color_picker_open = false;
+                    } else {
+                        self.ui.color_picker_open = true;
+                        self.ui.color_picker_anchor = ColorPickerAnchor::CompactPalette;
+                    }
+                    self.request_redraw();
+                }
+            }
+            UiAction::ResetPaletteSlot => {
+                if let Some(slot) = self.ui.active_palette_slot {
+                    let defaults = crate::ui::default_palette_colors();
+                    if slot < defaults.len() {
+                        let rgb = defaults[slot];
+                        self.ui.palette_colors[slot] = rgb;
+                        if self.tool == ActiveTool::Shape {
+                            let idx = self.ui.last_pen_preset;
+                            self.ui.presets[idx].set_rgb(rgb);
+                        } else {
+                            self.active_preset_mut().set_rgb(rgb);
+                        }
+                        crate::ui::save_palette_colors(
+                            &self.library_root,
+                            &self.ui.palette_colors,
+                        );
+                        self.request_redraw();
+                    }
+                }
+            }
             UiAction::SelectTool(tool) => self.select_tool(tool),
             UiAction::SelectShape(kind) => {
                 self.shape_kind = kind;
@@ -993,6 +1050,13 @@ impl EtchApp {
                     self.ui.presets[idx].set_rgb(rgb);
                 } else {
                     self.active_preset_mut().set_rgb(rgb);
+                }
+                // Live-update the active customizable palette box & persist to disk!
+                if let Some(slot) = self.ui.active_palette_slot
+                    && slot < self.ui.palette_colors.len()
+                {
+                    self.ui.palette_colors[slot] = rgb;
+                    crate::ui::save_palette_colors(&self.library_root, &self.ui.palette_colors);
                 }
                 self.request_redraw();
             }
@@ -1528,6 +1592,8 @@ impl EtchApp {
             color_picker_open: self.ui.color_picker_open,
             can_undo: self.doc.can_undo(),
             can_redo: self.doc.can_redo(),
+            palette_colors: &self.ui.palette_colors,
+            active_palette_slot: self.ui.active_palette_slot,
             active_preset: self.active_preset(),
             eraser_width_pt: self.eraser_width_pt,
             zoom_pct,

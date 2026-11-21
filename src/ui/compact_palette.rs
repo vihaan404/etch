@@ -20,8 +20,7 @@ use crate::shapes::ShapeKind;
 
 use super::icons::{ToolIcon, draw_icon};
 use super::presets::{
-    AHMNI_PRIMARY_COLORS, AHMNI_SECONDARY_COLORS, ERASER_WIDTH_PRESETS, HIGHLIGHTER_WIDTH_PRESETS,
-    PEN_WIDTH_PRESETS, ToolPreset,
+    ERASER_WIDTH_PRESETS, HIGHLIGHTER_WIDTH_PRESETS, PEN_WIDTH_PRESETS, ToolPreset,
 };
 use super::{ActiveToolKind, CanvasBg, ColorPickerAnchor, UiAction};
 
@@ -82,6 +81,8 @@ pub struct CompactPaletteView<'a> {
     pub color_picker_open: bool,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub palette_colors: &'a [[u8; 3]; 10],
+    pub active_palette_slot: Option<usize>,
     pub active_preset: &'a ToolPreset,
     pub eraser_width_pt: f32,
     pub zoom_pct: f64,
@@ -514,27 +515,32 @@ pub fn show_compact_palette(
 
             let mut selected_rect: Option<Rect> = None;
 
-            // Row 0, cols 1..=5: Ahmni's 5 signature vivid colors
-            for (idx, c) in AHMNI_PRIMARY_COLORS.iter().enumerate() {
+            // Row 0, cols 1..=5: 5 primary customizable color boxes
+            for idx in 0..5 {
+                let slot = idx;
                 let col = idx + 1;
-                let rgb = [c[0], c[1], c[2]];
+                let rgb = view.palette_colors[slot];
                 let rect = Rect::from_min_size(
                     Pos2::new(grid_rect.min.x + col as f32 * tile_w, grid_rect.min.y),
                     Vec2::new(tile_w, tile_h),
                 );
-                let resp = ui.interact(
-                    rect,
-                    egui::Id::unique(("etch_color_primary", idx)),
-                    Sense::click(),
-                );
+                let resp = ui
+                    .interact(
+                        rect,
+                        egui::Id::unique(("etch_color_primary", idx)),
+                        Sense::click(),
+                    )
+                    .on_hover_text("Click to use · Click again or right-click to customize");
                 let cr = CornerRadius {
                     nw: 0,
                     ne: if col == 5 { r } else { 0 },
                     sw: 0,
                     se: if rows == 1 && col == 5 { r } else { 0 },
                 };
-                painter.rect_filled(rect, cr, Color32::from_rgb(c[0], c[1], c[2]));
-                if rgb == active_rgb {
+                painter.rect_filled(rect, cr, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                let is_selected = view.active_palette_slot == Some(slot)
+                    || (view.active_palette_slot.is_none() && rgb == active_rgb);
+                if is_selected {
                     selected_rect = Some(rect);
                 } else if resp.hovered() {
                     painter.rect_stroke(
@@ -544,33 +550,45 @@ pub fn show_compact_palette(
                         egui::StrokeKind::Inside,
                     );
                 }
-                if resp.clicked() {
-                    action = Some(UiAction::SetColorRgb(rgb));
+                if resp.secondary_clicked() {
+                    action = Some(UiAction::EditPaletteSlot(slot));
+                    resp.surrender_focus();
+                } else if resp.clicked() {
+                    action = Some(if is_selected {
+                        UiAction::EditPaletteSlot(slot)
+                    } else {
+                        UiAction::SelectPaletteSlot(slot)
+                    });
                     resp.surrender_focus();
                 }
             }
 
-            // Optional Row 1 (when expanded): 5 extra vivid colors + Copic Color Wheel button
+            // Optional Row 1 (when expanded): 5 secondary customizable color boxes + Copic Color Wheel button
             if view.colors_expanded {
-                for (idx, c) in AHMNI_SECONDARY_COLORS.iter().enumerate() {
-                    let rgb = [c[0], c[1], c[2]];
+                for idx in 0..5 {
+                    let slot = 5 + idx;
+                    let rgb = view.palette_colors[slot];
                     let rect = Rect::from_min_size(
                         Pos2::new(grid_rect.min.x + idx as f32 * tile_w, grid_rect.min.y + tile_h),
                         Vec2::new(tile_w, tile_h),
                     );
-                    let resp = ui.interact(
-                        rect,
-                        egui::Id::unique(("etch_color_secondary", idx)),
-                        Sense::click(),
-                    );
+                    let resp = ui
+                        .interact(
+                            rect,
+                            egui::Id::unique(("etch_color_secondary", idx)),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Click to use · Click again or right-click to customize");
                     let cr = CornerRadius {
                         nw: 0,
                         ne: 0,
                         sw: if idx == 0 { r } else { 0 },
                         se: 0,
                     };
-                    painter.rect_filled(rect, cr, Color32::from_rgb(c[0], c[1], c[2]));
-                    if rgb == active_rgb {
+                    painter.rect_filled(rect, cr, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                    let is_selected = view.active_palette_slot == Some(slot)
+                        || (view.active_palette_slot.is_none() && rgb == active_rgb);
+                    if is_selected {
                         selected_rect = Some(rect);
                     } else if resp.hovered() {
                         painter.rect_stroke(
@@ -580,8 +598,15 @@ pub fn show_compact_palette(
                             egui::StrokeKind::Inside,
                         );
                     }
-                    if resp.clicked() {
-                        action = Some(UiAction::SetColorRgb(rgb));
+                    if resp.secondary_clicked() {
+                        action = Some(UiAction::EditPaletteSlot(slot));
+                        resp.surrender_focus();
+                    } else if resp.clicked() {
+                        action = Some(if is_selected {
+                            UiAction::EditPaletteSlot(slot)
+                        } else {
+                            UiAction::SelectPaletteSlot(slot)
+                        });
                         resp.surrender_focus();
                     }
                 }
