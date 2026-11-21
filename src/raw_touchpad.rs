@@ -52,6 +52,7 @@ pub struct TwoFingerTracker {
     recent_samples: VecDeque<(Instant, DVec2)>,
     /// Active post-release glide velocity in physical pixels/sec.
     velocity_px: DVec2,
+    last_two_finger_time: Option<Instant>,
     inertia_active: bool,
     last_inertia_time: Option<Instant>,
 }
@@ -65,14 +66,17 @@ impl TwoFingerTracker {
     /// Sliding window used to compute consistent release velocity.
     const VELOCITY_WINDOW: Duration = Duration::from_millis(65);
     /// If fingers paused for longer than this before lifting, release cleanly with zero glide.
-    const RELEASE_STALE_LIMIT: Duration = Duration::from_millis(45);
-    /// Snappy exponential decay rate (`total_glide_px ≈ speed / 15.0`).
-    /// Gives a subtle, tactile settle (~30–95px) rather than flying across screens.
-    const INERTIA_DECAY: f64 = 15.0;
+    const RELEASE_STALE_LIMIT: Duration = Duration::from_millis(55);
+    /// If two consecutive 2-finger packets are separated by more than this, treat the new
+    /// packet as a fresh touch-down so stale coordinates can never cause a jump.
+    const GESTURE_GAP_LIMIT: Duration = Duration::from_millis(120);
+    /// Smooth exponential decay rate (`total_glide_px ≈ speed / 11.5`).
+    /// Gives a consistent, silky, slight settle (~40–120px) without flying across screens.
+    const INERTIA_DECAY: f64 = 11.5;
     /// Smooth asymptotic speed cap (physical px/sec at 100% DPI) via `tanh`.
-    const MAX_INERTIA_SPEED_BASE: f64 = 1450.0;
-    const INERTIA_MIN_LAUNCH_SPEED: f64 = 75.0;
-    const INERTIA_STOP_SPEED: f64 = 16.0;
+    const MAX_INERTIA_SPEED_BASE: f64 = 1400.0;
+    const INERTIA_MIN_LAUNCH_SPEED: f64 = 65.0;
+    const INERTIA_STOP_SPEED: f64 = 14.0;
 
     pub fn new() -> Self {
         Self {
@@ -81,6 +85,7 @@ impl TwoFingerTracker {
             pinch_unlocked: false,
             recent_samples: VecDeque::with_capacity(16),
             velocity_px: DVec2::ZERO,
+            last_two_finger_time: None,
             inertia_active: false,
             last_inertia_time: None,
         }
@@ -164,6 +169,7 @@ impl TwoFingerTracker {
             self.recent_samples.clear();
             self.pinch_unlocked = false;
             self.initial_dist = 0.0;
+            self.last_two_finger_time = None;
             return TouchpadDelta {
                 pan_px: DVec2::ZERO,
                 zoom_factor: 1.0,
@@ -173,6 +179,16 @@ impl TwoFingerTracker {
         // Active 2-finger contact: stop any previous inertia immediately.
         self.inertia_active = false;
         self.last_inertia_time = None;
+
+        // If a long time elapsed since the last 2-finger packet, re-anchor as a fresh gesture
+        // so stale finger coordinates can never cause a jump.
+        if self
+            .last_two_finger_time
+            .is_some_and(|t| now.duration_since(t) > Self::GESTURE_GAP_LIMIT)
+        {
+            self.prev_contacts = None;
+        }
+        self.last_two_finger_time = Some(now);
 
         let cur = [contacts[0], contacts[1]];
 
@@ -367,8 +383,11 @@ mod imp {
 
     struct HidDecoder {
         devices: HashMap<usize, DeviceCache>,
-        /// For multi-packet Precision Touchpad reports where ContactCount > contacts in packet 1.
-        pending_expected: usize,
+        /// Remaining HID packets expected to complete the current multi-packet frame.
+        /// Using packet count (rather than active tip count) ensures that simultaneous finger
+        /// lift-offs (`ContactCount > 0` with `TipSwitch == 0`) still emit an empty `[]` snapshot
+        /// immediately instead of hanging until the next touch!
+        pending_packets_left: usize,
         pending_contacts: Vec<TouchContact>,
         queue: Vec<(Instant, Vec<TouchContact>)>,
         last_two_finger_time: Option<Instant>,
@@ -378,7 +397,7 @@ mod imp {
         fn new() -> Self {
             Self {
                 devices: HashMap::new(),
-                pending_expected: 0,
+                pending_packets_left: 0,
                 pending_contacts: Vec::with_capacity(8),
                 queue: Vec::with_capacity(32),
                 last_two_finger_time: None,
@@ -395,13 +414,14 @@ mod imp {
         }
 
         fn decode_report(&mut self, device: HANDLE, report: &[u8]) -> bool {
-            let (contact_count, packet_contacts) = {
+            let (contact_count, slots_per_packet, packet_contacts) = {
                 let Some(cache) = self.get_or_build_device(device) else {
                     return false;
                 };
                 if cache.collections.is_empty() {
                     return false;
                 }
+                let slots_per_packet = cache.collections.len();
                 let ppd = cache.preparsed.as_ptr() as PHIDP_PREPARSED_DATA;
 
                 let mut count_val: u32 = 0;
@@ -491,17 +511,25 @@ mod imp {
                     }
                 }
 
-                (if has_count { count_val as usize } else { 0 }, contacts)
+                (
+                    if has_count { count_val as usize } else { 0 },
+                    slots_per_packet,
+                    contacts,
+                )
             };
 
             let now = Instant::now();
 
-            // Hybrid vs. parallel multi-packet assembly:
+            // Hybrid vs. parallel multi-packet assembly using packet count:
+            // On simultaneous finger lift, `contact_count > 0` while `packet_contacts` is empty
+            // (all TipSwitch == 0). Counting packets guarantees we immediately emit `[]`!
             if contact_count > 0 {
-                self.pending_expected = contact_count;
+                let total_packets = contact_count.div_ceil(slots_per_packet.max(1));
+                self.pending_packets_left = total_packets.saturating_sub(1);
                 self.pending_contacts.clear();
                 self.pending_contacts.extend(packet_contacts);
-            } else if self.pending_expected > 0 {
+            } else if self.pending_packets_left > 0 {
+                self.pending_packets_left -= 1;
                 self.pending_contacts.extend(packet_contacts);
             } else {
                 // Zero contacts on touchpad -> emit empty snapshot so gesture/inertia completes.
@@ -509,9 +537,8 @@ mod imp {
                 return true;
             }
 
-            if self.pending_contacts.len() >= self.pending_expected {
+            if self.pending_packets_left == 0 {
                 let snapshot = std::mem::take(&mut self.pending_contacts);
-                self.pending_expected = 0;
                 if snapshot.len() == 2 {
                     self.last_two_finger_time = Some(now);
                 }
