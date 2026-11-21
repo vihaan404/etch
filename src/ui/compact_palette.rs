@@ -69,6 +69,8 @@ pub struct CompactPaletteView<'a> {
     pub tools_expanded: bool,
     pub colors_expanded: bool,
     pub is_fullscreen: bool,
+    pub canvas_title: &'a str,
+    pub can_rename_title: bool,
     pub tool: ActiveToolKind,
     pub shape_kind: ShapeKind,
     pub lasso_mode: LassoMode,
@@ -105,101 +107,212 @@ struct SegSpec<'a> {
 pub fn show_compact_palette(
     ctx: &egui::Context,
     view: &CompactPaletteView<'_>,
+    renaming_title: &mut Option<String>,
 ) -> Option<UiAction> {
     let mut action: Option<UiAction> = None;
     let theme = DockTheme::for_bg(view.canvas_bg);
 
-    // ── Top-Right Ahmni Utility Pill: [Grid | BG | Export | Fullscreen] ──────
+    // ── Invisible Top Window-Drag Strip (drag empty top bar to move, double-click to maximize)
+    if !view.is_fullscreen {
+        let vp_w = ctx.content_rect().width();
+        egui::Area::new(egui::Id::unique("etch_top_drag_strip"))
+            .order(egui::Order::Background)
+            .fixed_pos(Pos2::ZERO)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(vp_w, 38.0), Sense::click_and_drag());
+                let _ = rect;
+                if resp.double_clicked() {
+                    action = Some(UiAction::WindowToggleMaximize);
+                } else if resp.drag_started_by(egui::PointerButton::Primary) {
+                    action = Some(UiAction::WindowDrag);
+                }
+            });
+    }
+
+    // ── Top-Right Utility Controls + Minimal Window Chrome [Grid|BG|Export|FS  — □ ×]
     egui::Area::new(egui::Id::unique("etch_top_right_pill"))
-        .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-14.0, 14.0))
+        .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-12.0, 8.0))
         .fade_in(false)
         .show(ctx, |ui| {
-            let bg_tip = format!("Canvas background: {} (B)", view.canvas_bg.label());
-            let fs_tip = if view.is_fullscreen {
-                "Exit fullscreen (F11)"
-            } else {
-                "Borderless fullscreen (F11)"
-            };
-            let right_items = [
-                SegSpec {
-                    content: SegContent::Icon(ToolIcon::Grid),
-                    active: view.grid_enabled,
-                    enabled: true,
-                    tooltip: "Toggle dot grid (G)",
-                    action: UiAction::ToggleGrid,
-                },
-                SegSpec {
-                    content: SegContent::BgDot(view.canvas_bg.rgb()),
-                    active: false,
-                    enabled: true,
-                    tooltip: &bg_tip,
-                    action: UiAction::CycleCanvasBg,
-                },
-                SegSpec {
-                    content: SegContent::Icon(ToolIcon::Export),
-                    active: false,
-                    enabled: true,
-                    tooltip: "Export high-res PNG (Ctrl+Shift+E)",
-                    action: UiAction::OpenExportModal,
-                },
-                SegSpec {
-                    content: SegContent::Icon(if view.is_fullscreen {
-                        ToolIcon::FullscreenExit
-                    } else {
-                        ToolIcon::Fullscreen
-                    }),
-                    active: view.is_fullscreen,
-                    enabled: true,
-                    tooltip: fs_tip,
-                    action: UiAction::ToggleFullscreen,
-                },
-            ];
-            if let Some(a) =
-                draw_segmented_bar(ui, "top_right", 152.0, 30.0, 7.0, theme, &right_items)
-            {
-                action = Some(a);
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+
+                let bg_tip = format!("Canvas background: {} (B)", view.canvas_bg.label());
+                let fs_tip = if view.is_fullscreen {
+                    "Exit fullscreen (F11)"
+                } else {
+                    "Borderless fullscreen (F11)"
+                };
+                let right_items = [
+                    SegSpec {
+                        content: SegContent::Icon(ToolIcon::Grid),
+                        active: view.grid_enabled,
+                        enabled: true,
+                        tooltip: "Toggle dot grid (G)",
+                        action: UiAction::ToggleGrid,
+                    },
+                    SegSpec {
+                        content: SegContent::BgDot(view.canvas_bg.rgb()),
+                        active: false,
+                        enabled: true,
+                        tooltip: &bg_tip,
+                        action: UiAction::CycleCanvasBg,
+                    },
+                    SegSpec {
+                        content: SegContent::Icon(ToolIcon::Export),
+                        active: false,
+                        enabled: true,
+                        tooltip: "Export high-res PNG (Ctrl+Shift+E)",
+                        action: UiAction::OpenExportModal,
+                    },
+                    SegSpec {
+                        content: SegContent::Icon(if view.is_fullscreen {
+                            ToolIcon::FullscreenExit
+                        } else {
+                            ToolIcon::Fullscreen
+                        }),
+                        active: view.is_fullscreen,
+                        enabled: true,
+                        tooltip: fs_tip,
+                        action: UiAction::ToggleFullscreen,
+                    },
+                ];
+                if let Some(a) =
+                    draw_segmented_bar(ui, "top_right", 144.0, 28.0, 7.0, theme, &right_items)
+                {
+                    action = Some(a);
+                }
+
+                if !view.is_fullscreen {
+                    if let Some(a) = draw_window_buttons(ui, "canvas_win", theme) {
+                        action = Some(a);
+                    }
+                }
+            });
         });
 
-    // ── Top-Left Ahmni Dock ──────────────────────────────────────────────────
+    // ── Top-Left Concepts-Style Header: [⊞ Gallery]  Canvas Name  [👁] ────────
+    egui::Area::new(egui::Id::unique("etch_top_left_header"))
+        .anchor(egui::Align2::LEFT_TOP, Vec2::new(14.0, 8.0))
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+
+                // Concepts 4-square Gallery button
+                let (gal_rect, gal_resp) =
+                    ui.allocate_exact_size(Vec2::new(30.0, 28.0), Sense::click());
+                let gal_resp = gal_resp.on_hover_text("Back to Folder Gallery");
+                if gal_resp.hovered() {
+                    ui.painter().rect_filled(gal_rect, 6.0, theme.hover);
+                }
+                draw_icon(
+                    ui.painter(),
+                    gal_rect.shrink(4.5),
+                    ToolIcon::GalleryGrid,
+                    if gal_resp.hovered() {
+                        theme.fg_active
+                    } else {
+                        theme.fg_normal
+                    },
+                );
+                if gal_resp.clicked() {
+                    action = Some(UiAction::OpenGallery);
+                    gal_resp.surrender_focus();
+                }
+
+                // Inline editable Canvas Name (Concepts style!)
+                if let Some(buf) = renaming_title.as_mut() {
+                    let te = ui.add(
+                        egui::TextEdit::singleline(buf)
+                            .font(FontId::proportional(13.5))
+                            .desired_width(210.0),
+                    );
+                    te.request_focus();
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if esc {
+                        action = Some(UiAction::CancelRenameTitle);
+                    } else if enter || te.lost_focus() {
+                        action = Some(UiAction::CommitRenameTitle);
+                    }
+                } else {
+                    let display_title = if view.canvas_title.chars().count() > 28 {
+                        let clipped: String = view.canvas_title.chars().take(27).collect();
+                        format!("{clipped}…")
+                    } else {
+                        view.canvas_title.to_owned()
+                    };
+                    let title_resp = ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(display_title)
+                                    .font(FontId::proportional(13.5))
+                                    .strong()
+                                    .color(theme.fg_active),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6)),
+                        )
+                        .on_hover_text(if view.can_rename_title {
+                            "Click to rename drawing"
+                        } else {
+                            "Current drawing"
+                        });
+                    if view.can_rename_title && title_resp.clicked() {
+                        action = Some(UiAction::StartRenameTitle);
+                    }
+                }
+
+                // Subtle Eye button to hide/show the Ahmni dock
+                let (eye_rect, eye_resp) =
+                    ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
+                let eye_resp = eye_resp.on_hover_text("Hide / show dock (Tab)");
+                let eye_fill = if !view.collapsed {
+                    theme.bg
+                } else if eye_resp.hovered() {
+                    theme.hover
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if eye_fill != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(eye_rect, 6.0, eye_fill);
+                }
+                draw_icon(
+                    ui.painter(),
+                    eye_rect.shrink(4.0),
+                    if view.collapsed {
+                        ToolIcon::EyeOff
+                    } else {
+                        ToolIcon::Eye
+                    },
+                    if !view.collapsed || eye_resp.hovered() {
+                        theme.fg_active
+                    } else {
+                        theme.fg_normal
+                    },
+                );
+                if eye_resp.clicked() {
+                    action = Some(UiAction::SetPaletteCollapsed(!view.collapsed));
+                    eye_resp.surrender_focus();
+                }
+            });
+        });
+
+    if view.collapsed {
+        return action;
+    }
+
+    // ── Top-Left Ahmni Dock (cleanly below the 38px Concepts-style top bar) ──
     egui::Area::new(egui::Id::unique("etch_compact_palette"))
-        .anchor(egui::Align2::LEFT_TOP, Vec2::new(14.0, 14.0))
+        .anchor(egui::Align2::LEFT_TOP, Vec2::new(14.0, 46.0))
         .fade_in(false)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
 
-            // Top-left micro pill: [< Gallery | Eye Hide/Show]
-            let top_left_items = [
-                SegSpec {
-                    content: SegContent::Icon(ToolIcon::CollapseLeft),
-                    active: false,
-                    enabled: true,
-                    tooltip: "Back to Folder Gallery",
-                    action: UiAction::OpenGallery,
-                },
-                SegSpec {
-                    content: SegContent::Icon(if view.collapsed {
-                        ToolIcon::EyeOff
-                    } else {
-                        ToolIcon::Eye
-                    }),
-                    active: !view.collapsed,
-                    enabled: true,
-                    tooltip: "Hide / show dock (Tab)",
-                    action: UiAction::SetPaletteCollapsed(!view.collapsed),
-                },
-            ];
-            if let Some(a) =
-                draw_segmented_bar(ui, "top_left", 76.0, 30.0, 7.0, theme, &top_left_items)
-            {
-                action = Some(a);
-            }
-
-            if view.collapsed {
-                return;
-            }
-
-            ui.add_space(4.0);
             let w = COMPACT_PALETTE_WIDTH;
 
             // ── Row 1: Ahmni Zoom Strip [Fit | live % | Lock | 50% | 100% | 200%]
@@ -810,4 +923,85 @@ fn draw_segmented_bar(
     }
 
     fired
+}
+
+/// Renders minimal custom borderless window controls (`—`, `□`, `×`) with subtle red hover on `×`.
+fn draw_window_buttons(ui: &mut egui::Ui, id_salt: &str, theme: DockTheme) -> Option<UiAction> {
+    let mut fired = None;
+    let specs = [
+        (ToolIcon::WinMin, "Minimize", UiAction::WindowMinimize, false),
+        (
+            ToolIcon::WinMax,
+            "Maximize / Restore",
+            UiAction::WindowToggleMaximize,
+            false,
+        ),
+        (ToolIcon::WinClose, "Close Etch", UiAction::WindowClose, true),
+    ];
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+        for (i, (icon, tip, act, is_close)) in specs.into_iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 28.0), Sense::click());
+            let resp = resp.on_hover_text(tip);
+            if resp.hovered() {
+                let fill = if is_close {
+                    Color32::from_rgb(200, 48, 60)
+                } else {
+                    theme.hover
+                };
+                ui.painter().rect_filled(rect, 6.0, fill);
+            }
+            let fg = if resp.hovered() {
+                Color32::WHITE
+            } else {
+                theme.fg_normal
+            };
+            draw_icon(ui.painter(), rect.shrink(5.5), icon, fg);
+            if resp.clicked() {
+                fired = Some(act);
+                resp.surrender_focus();
+            }
+            let _ = (id_salt, i);
+        }
+    });
+
+    fired
+}
+
+/// Top-right window drag strip + minimal `— □ ×` controls for the borderless Gallery view.
+pub fn show_gallery_window_chrome(ctx: &egui::Context, is_fullscreen: bool) -> Option<UiAction> {
+    if is_fullscreen {
+        return None;
+    }
+    let mut action = None;
+    let theme = DockTheme::for_bg(CanvasBg::PitchBlack);
+
+    let vp_w = ctx.content_rect().width();
+    egui::Area::new(egui::Id::unique("etch_gallery_drag_strip"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(240.0, 0.0))
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let drag_w = (vp_w - 240.0 - 120.0).max(40.0);
+            let (_, resp) =
+                ui.allocate_exact_size(Vec2::new(drag_w, 26.0), Sense::click_and_drag());
+            if resp.double_clicked() {
+                action = Some(UiAction::WindowToggleMaximize);
+            } else if resp.drag_started_by(egui::PointerButton::Primary) {
+                action = Some(UiAction::WindowDrag);
+            }
+        });
+
+    egui::Area::new(egui::Id::unique("etch_gallery_win_btns"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-10.0, 8.0))
+        .fade_in(false)
+        .show(ctx, |ui| {
+            if let Some(a) = draw_window_buttons(ui, "gallery_win", theme) {
+                action = Some(a);
+            }
+        });
+
+    action
 }

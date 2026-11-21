@@ -12,7 +12,7 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 use crate::camera::Camera;
 use crate::document::Document;
@@ -39,7 +39,7 @@ use crate::storage::{
 };
 use crate::ui::color_wheel::{PICKER_WIDTH, show_color_picker};
 use crate::ui::compact_palette::{
-    COMPACT_PALETTE_WIDTH, CompactPaletteView, show_compact_palette,
+    COMPACT_PALETTE_WIDTH, CompactPaletteView, show_compact_palette, show_gallery_window_chrome,
 };
 use crate::ui::presets::{
     COMPACT_PALETTE_COLORS, ERASER_WIDTH_RANGE, HIGHLIGHTER_QUICK_COLORS,
@@ -190,6 +190,7 @@ pub struct EtchApp {
     canvas_bg: CanvasBg,
     natural_ink: bool,
     last_pen_pressure: f32,
+    should_close: bool,
     show_hints: bool,
     show_telemetry: bool,
 
@@ -281,6 +282,7 @@ impl EtchApp {
             canvas_bg: CanvasBg::PitchBlack,
             natural_ink: true,
             last_pen_pressure: 0.5,
+            should_close: false,
             show_hints: false,
             show_telemetry: startup.show_telemetry,
             cursor_pos: None,
@@ -500,6 +502,31 @@ impl EtchApp {
         if hide != self.cursor_hidden {
             window.set_cursor_visible(!hide);
             self.cursor_hidden = hide;
+        }
+    }
+
+    fn edge_resize_direction(&self, pos_px: DVec2) -> Option<ResizeDirection> {
+        let window = self.window.as_ref()?;
+        if window.fullscreen().is_some() || window.is_maximized() {
+            return None;
+        }
+        let b = 6.0 * self.scale_factor.max(1.0);
+        let w = self.camera.viewport.x;
+        let h = self.camera.viewport.y;
+        let left = pos_px.x <= b;
+        let right = pos_px.x >= w - b;
+        let top = pos_px.y <= b;
+        let bottom = pos_px.y >= h - b;
+        match (left, right, top, bottom) {
+            (true, _, true, _) => Some(ResizeDirection::NorthWest),
+            (_, true, true, _) => Some(ResizeDirection::NorthEast),
+            (true, _, _, true) => Some(ResizeDirection::SouthWest),
+            (_, true, _, true) => Some(ResizeDirection::SouthEast),
+            (true, _, _, _) => Some(ResizeDirection::West),
+            (_, true, _, _) => Some(ResizeDirection::East),
+            (_, _, true, _) => Some(ResizeDirection::North),
+            (_, _, _, true) => Some(ResizeDirection::South),
+            _ => None,
         }
     }
 
@@ -901,6 +928,62 @@ impl EtchApp {
                         Some(winit::window::Fullscreen::Borderless(None))
                     };
                     window.set_fullscreen(next);
+                    self.request_redraw();
+                }
+            }
+            UiAction::WindowDrag => {
+                if let Some(window) = &self.window {
+                    let _ = window.drag_window();
+                }
+            }
+            UiAction::WindowMinimize => {
+                if let Some(window) = &self.window {
+                    window.set_minimized(true);
+                }
+            }
+            UiAction::WindowToggleMaximize => {
+                if let Some(window) = &self.window {
+                    window.set_maximized(!window.is_maximized());
+                }
+            }
+            UiAction::WindowClose => {
+                self.flush_save_now(true);
+                self.should_close = true;
+                self.request_redraw();
+            }
+            UiAction::StartRenameTitle => {
+                if let Some(path) = &self.active_canvas_path {
+                    let cur = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Untitled")
+                        .to_owned();
+                    self.ui.renaming_title = Some(cur);
+                    self.request_redraw();
+                }
+            }
+            UiAction::CancelRenameTitle => {
+                self.ui.renaming_title = None;
+                self.request_redraw();
+            }
+            UiAction::CommitRenameTitle => {
+                if let Some(raw_name) = self.ui.renaming_title.take() {
+                    let clean = sanitize_name(&raw_name);
+                    if !clean.is_empty()
+                        && let Some(old_path) = self.active_canvas_path.clone()
+                    {
+                        self.flush_save_now(true);
+                        match rename_canvas(&old_path, &clean) {
+                            Ok(new_path) => {
+                                self.active_canvas_path = Some(new_path);
+                                self.gallery.invalidate_thumb(&old_path);
+                                self.gallery.refresh();
+                                self.persist_library_state();
+                                self.update_window_title();
+                            }
+                            Err(err) => self.set_toast(err),
+                        }
+                    }
                     self.request_redraw();
                 }
             }
@@ -1553,6 +1636,13 @@ impl EtchApp {
             if let Some(act) = show_gallery(root_ui, &mut self.gallery, active.as_deref()) {
                 self.handle_gallery_action(act);
             }
+            let is_fs = self
+                .window
+                .as_ref()
+                .is_some_and(|w| w.fullscreen().is_some());
+            if let Some(win_act) = show_gallery_window_chrome(&ctx, is_fs) {
+                self.apply_ui_action(win_act);
+            }
             self.draw_status_toast(&ctx);
             return;
         }
@@ -1570,16 +1660,27 @@ impl EtchApp {
         };
         let stats = self.renderer.as_ref().map(|r| r.stats()).unwrap_or_default();
 
-        // ── Top-left & Top-right: Full Ahmni Dock + Utility Pill ─────────────
+        // ── Top-left & Top-right: Concepts-style Top Bar + Ahmni Dock ────────
         let is_fullscreen = self
             .window
             .as_ref()
             .is_some_and(|w| w.fullscreen().is_some());
+        let canvas_title = self
+            .active_canvas_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled")
+            .to_owned();
+        let active_preset = *self.active_preset();
+        let palette_colors = self.ui.palette_colors;
         let palette_view = CompactPaletteView {
             collapsed: self.ui.palette_collapsed,
             tools_expanded: self.ui.tools_expanded,
             colors_expanded: self.ui.colors_expanded,
             is_fullscreen,
+            canvas_title: &canvas_title,
+            can_rename_title: self.active_canvas_path.is_some(),
             tool: self.tool,
             shape_kind: self.shape_kind,
             lasso_mode: self.lasso_mode,
@@ -1592,13 +1693,13 @@ impl EtchApp {
             color_picker_open: self.ui.color_picker_open,
             can_undo: self.doc.can_undo(),
             can_redo: self.doc.can_redo(),
-            palette_colors: &self.ui.palette_colors,
+            palette_colors: &palette_colors,
             active_palette_slot: self.ui.active_palette_slot,
-            active_preset: self.active_preset(),
+            active_preset: &active_preset,
             eraser_width_pt: self.eraser_width_pt,
             zoom_pct,
         };
-        if let Some(act) = show_compact_palette(&ctx, &palette_view) {
+        if let Some(act) = show_compact_palette(&ctx, &palette_view, &mut self.ui.renaming_title) {
             self.apply_ui_action(act);
         }
 
@@ -2706,6 +2807,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
 
         let mut attrs = Window::default_attributes()
             .with_title("Etch")
+            .with_decorations(false)
             .with_inner_size(LogicalSize::new(1440.0, 900.0))
             .with_min_inner_size(LogicalSize::new(640.0, 400.0));
         if let Some(icon) = crate::icon::window_icon() {
@@ -2938,6 +3040,12 @@ impl ApplicationHandler<PenEvent> for EtchApp {
             }
         }
 
+        if self.should_close {
+            self.persist_library_state();
+            event_loop.exit();
+            return;
+        }
+
         match event {
             WindowEvent::CloseRequested => {
                 if self.is_any_dirty() {
@@ -3030,6 +3138,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                         }
                         self.request_redraw();
                     }
+                    return;
+                }
+                if self.ui.renaming_title.is_some() {
                     return;
                 }
                 if self.export_modal.is_some() {
@@ -3457,6 +3568,16 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed
+                    && button == MouseButton::Left
+                    && let Some(cp) = self.cursor_pos
+                    && let Some(dir) = self.edge_resize_direction(cp)
+                {
+                    if let Some(window) = &self.window {
+                        let _ = window.drag_resize_window(dir);
+                    }
+                    return;
+                }
                 if self.view == AppView::Gallery || self.export_modal.is_some() {
                     return;
                 }

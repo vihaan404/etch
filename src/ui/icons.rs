@@ -21,6 +21,7 @@ pub enum ToolIcon {
     Redo,
     Fit,
     Grid,
+    #[allow(dead_code)]
     CollapseLeft,
     #[allow(dead_code)]
     ExpandRight,
@@ -34,6 +35,10 @@ pub enum ToolIcon {
     Fullscreen,
     FullscreenExit,
     ColorWheel,
+    GalleryGrid,
+    WinMin,
+    WinMax,
+    WinClose,
 }
 
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Color32) {
@@ -365,6 +370,33 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Col
                 let p1 = Pos2::new(c.x + a1.cos() * r, c.y + a1.sin() * r);
                 painter.add(Shape::line(vec![p0, pm, p1], Stroke::new(2.2, col)));
             }
+        }
+        ToolIcon::GalleryGrid => {
+            // Concepts-style crisp 2x2 filled square grid icon
+            let gap = s * 0.16;
+            let sq = s * 0.56;
+            for gx in [-1.0f32, 1.0] {
+                for gy in [-1.0f32, 1.0] {
+                    let center = Pos2::new(c.x + gx * (sq * 0.5 + gap), c.y + gy * (sq * 0.5 + gap));
+                    let r = Rect::from_center_size(center, Vec2::splat(sq));
+                    painter.rect_filled(r, 1.5, color);
+                }
+            }
+        }
+        ToolIcon::WinMin => {
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.65, c.y), Pos2::new(c.x + s * 0.65, c.y)],
+                thin,
+            );
+        }
+        ToolIcon::WinMax => {
+            let r = Rect::from_center_size(c, Vec2::splat(s * 1.15));
+            painter.rect_stroke(r, 1.5, thin, egui::StrokeKind::Middle);
+        }
+        ToolIcon::WinClose => {
+            let d = s * 0.58;
+            painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], thin);
+            painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], thin);
         }
     }
 }

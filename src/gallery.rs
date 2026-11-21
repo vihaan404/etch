@@ -382,7 +382,12 @@ pub fn show_gallery(
         .frame(
             egui::Frame::NONE
                 .fill(MAIN_BG)
-                .inner_margin(egui::Margin::symmetric(28, 22)),
+                .inner_margin(egui::Margin {
+                    left: 28,
+                    right: 28,
+                    top: 40,
+                    bottom: 22,
+                }),
         )
         .show(ui, |ui| {
             let folder_name = state

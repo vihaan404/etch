@@ -156,6 +156,7 @@ pub struct UiState {
     pub wheel_popup: Option<WheelPopupState>,
     pub color_picker_open: bool,
     pub color_picker_anchor: ColorPickerAnchor,
+    pub renaming_title: Option<String>,
 }
 
 impl Default for UiState {
@@ -174,6 +175,7 @@ impl Default for UiState {
             wheel_popup: None,
             color_picker_open: false,
             color_picker_anchor: ColorPickerAnchor::CompactPalette,
+            renaming_title: None,
         }
     }
 }
@@ -184,6 +186,13 @@ pub enum UiAction {
     ToggleToolsExpanded,
     ToggleColorsExpanded,
     ToggleFullscreen,
+    WindowDrag,
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
+    StartRenameTitle,
+    CommitRenameTitle,
+    CancelRenameTitle,
     SelectPaletteSlot(usize),
     EditPaletteSlot(usize),
     ResetPaletteSlot,
