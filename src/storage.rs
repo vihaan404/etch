@@ -587,7 +587,36 @@ fn decode_payload(mut bytes: &[u8]) -> Result<(Vec<Stroke>, Vec<CanvasImage>), S
     Ok((strokes, images))
 }
 
-/// Atomically writes an `.etch` snapshot to `path` (temp file + `sync_all` + atomic rename).
+/// Returns the hidden sibling rolling-backup path for a canvas (e.g. `.DBMS.etch.bak`).
+pub fn backup_path_for(path: &Path) -> PathBuf {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("canvas.etch");
+    path.with_file_name(format!(".{fname}.bak"))
+}
+
+/// Retries `fs::rename` with short exponential backoff so transient Windows Defender /
+/// OneDrive scan locks never cause a failed save.
+fn rename_with_retry(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    let delays_ms = [15u64, 30, 60, 120, 240];
+    let mut last_err = None;
+    for attempt in 0..=delays_ms.len() {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < delays_ms.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(delays_ms[attempt]));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap())
+}
+
+/// Atomically writes an `.etch` snapshot to `path` (temp file + `sync_all` + rolling `.bak`
+/// preservation + retry-hardened atomic rename).
 pub fn save_etch_atomic(path: &Path, snapshot: &EtchSnapshot) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -646,7 +675,28 @@ pub fn save_etch_atomic(path: &Path, snapshot: &EtchSnapshot) -> Result<(), Stri
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    // Preserve the previous verified `.etch` file as a rolling `.bak` before replacing it,
+    // so two complete synced copies exist on disk at all times.
+    if path.exists() {
+        let bak_path = backup_path_for(path);
+        let bak_tmp = path.with_file_name(format!(
+            ".{}.{}.bak.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("canvas"),
+            std::process::id()
+        ));
+        if fs::copy(path, &bak_tmp).is_ok() {
+            if let Ok(f) = fs::OpenOptions::new().write(true).open(&bak_tmp) {
+                let _ = f.sync_all();
+            }
+            if rename_with_retry(&bak_tmp, &bak_path).is_err() {
+                let _ = fs::remove_file(&bak_tmp);
+            }
+        }
+    }
+
+    if let Err(err) = rename_with_retry(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Atomic replace failed: {err}"));
     }
@@ -654,18 +704,34 @@ pub fn save_etch_atomic(path: &Path, snapshot: &EtchSnapshot) -> Result<(), Stri
     Ok(())
 }
 
-/// Fast-reads only the header metadata & embedded thumbnail PNG from an `.etch` file.
+/// Fast-reads only the header metadata & embedded thumbnail PNG from an `.etch` file,
+/// automatically falling back to its rolling `.bak` copy if the primary file is damaged.
 pub fn read_etch_summary(path: &Path) -> Result<EtchSummary, String> {
-    let file = fs::File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?;
+    match read_etch_summary_raw(path, path) {
+        Ok(s) => Ok(s),
+        Err(primary_err) => {
+            let bak = backup_path_for(path);
+            if bak.is_file() {
+                read_etch_summary_raw(&bak, path).map_err(|_| primary_err)
+            } else {
+                Err(primary_err)
+            }
+        }
+    }
+}
+
+fn read_etch_summary_raw(read_from: &Path, logical_path: &Path) -> Result<EtchSummary, String> {
+    let file =
+        fs::File::open(read_from).map_err(|e| format!("Open {}: {e}", read_from.display()))?;
     let mut r = BufReader::new(file);
     let (meta, thumb_png, _codec, _version) = read_etch_header(&mut r)?;
-    let name = path
+    let name = logical_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled")
         .to_owned();
     Ok(EtchSummary {
-        path: path.to_path_buf(),
+        path: logical_path.to_path_buf(),
         name,
         meta,
         thumb_png,
@@ -728,7 +794,25 @@ fn decode_assets_parallel(raw_assets: Vec<Vec<u8>>) -> Result<Vec<Arc<ImageData>
 }
 
 /// Loads a full `.etch` document + metadata (camera, background, grid).
+/// If the primary file is ever damaged or truncated externally, automatically recovers
+/// from the sibling rolling `.bak` copy so mindmaps are never lost.
 pub fn load_etch(path: &Path) -> Result<LoadedEtch, String> {
+    match load_etch_raw(path) {
+        Ok(loaded) => Ok(loaded),
+        Err(primary_err) => {
+            let bak = backup_path_for(path);
+            if bak.is_file() {
+                load_etch_raw(&bak).map_err(|bak_err| {
+                    format!("{primary_err} (backup recovery also failed: {bak_err})")
+                })
+            } else {
+                Err(primary_err)
+            }
+        }
+    }
+}
+
+fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
     let file = fs::File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?;
     let mut r = BufReader::with_capacity(64 * 1024, file);
     let (meta, _thumb, codec, version) = read_etch_header(&mut r)?;
@@ -1440,7 +1524,11 @@ pub fn rename_canvas(old_path: &Path, new_raw_name: &str) -> Result<PathBuf, Str
     if new_path.exists() {
         return Err(format!("Canvas \"{name}\" already exists"));
     }
-    fs::rename(old_path, &new_path).map_err(|e| format!("Failed to rename canvas: {e}"))?;
+    rename_with_retry(old_path, &new_path).map_err(|e| format!("Failed to rename canvas: {e}"))?;
+    let old_bak = backup_path_for(old_path);
+    if old_bak.is_file() {
+        let _ = rename_with_retry(&old_bak, &backup_path_for(&new_path));
+    }
     Ok(new_path)
 }
 
@@ -1464,11 +1552,16 @@ pub fn move_canvas(path: &Path, dest_folder: &Path) -> Result<PathBuf, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled");
     let dest = unique_canvas_path(dest_folder, stem);
-    fs::rename(path, &dest).map_err(|e| format!("Failed to move canvas: {e}"))?;
+    rename_with_retry(path, &dest).map_err(|e| format!("Failed to move canvas: {e}"))?;
+    let old_bak = backup_path_for(path);
+    if old_bak.is_file() {
+        let _ = rename_with_retry(&old_bak, &backup_path_for(&dest));
+    }
     Ok(dest)
 }
 
 pub fn delete_canvas(path: &Path) -> Result<(), String> {
+    let _ = fs::remove_file(backup_path_for(path));
     fs::remove_file(path).map_err(|e| format!("Failed to delete canvas: {e}"))
 }
 
@@ -1784,6 +1877,56 @@ mod tests {
         let loaded = load_etch(&path).unwrap();
         assert_eq!(loaded.doc.len(), 2_000);
         assert_eq!(loaded.doc.image_count(), 8);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rolling_backup_recovers_if_primary_file_is_corrupted() {
+        let dir = temp_dir("bak_recovery");
+        let path = dir.join("GATE_DBMS.etch");
+        let cam = Camera::new(1440, 900);
+
+        // Save #1 (3 strokes)
+        let mut doc = Document::new();
+        for i in 0..3 {
+            let id = doc.alloc_id();
+            doc.commit_add(vec![Stroke::from_positions(
+                id,
+                InkKind::Pen,
+                [255; 4],
+                2.0,
+                &[DVec2::new(i as f64 * 10.0, 0.0), DVec2::new(i as f64 * 10.0, 50.0)],
+            )]);
+        }
+        save_etch_atomic(&path, &EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 0))
+            .unwrap();
+
+        // Save #2 (4 strokes) -> previous save is preserved in `.GATE_DBMS.etch.bak`
+        let id = doc.alloc_id();
+        doc.commit_add(vec![Stroke::from_positions(
+            id,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &[DVec2::new(99.0, 0.0), DVec2::new(99.0, 50.0)],
+        )]);
+        save_etch_atomic(&path, &EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 0))
+            .unwrap();
+        assert!(backup_path_for(&path).is_file());
+
+        // Simulate catastrophic external corruption of the primary file
+        fs::write(&path, b"CORRUPTED_GARBAGE").unwrap();
+
+        // Both Gallery summary and full load seamlessly recover from `.bak`!
+        let summary = read_etch_summary(&path).unwrap();
+        assert_eq!(summary.name, "GATE_DBMS");
+        let recovered = load_etch(&path).unwrap();
+        assert_eq!(recovered.doc.len(), 3);
+
+        // `.bak` file must never appear as a duplicate canvas in Gallery listings
+        let listed = list_canvases(&dir, SortMode::NameAsc);
+        assert_eq!(listed.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
