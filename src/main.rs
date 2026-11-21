@@ -37,6 +37,7 @@ fn main() {
             "--color-picker" => opts.color_picker = true,
             "--collapsed" => opts.collapsed = true,
             "--fit" => opts.fit = true,
+            "--bg" => opts.bg = args.next(),
             "--stress" => opts.stress = args.next().and_then(|n| n.parse().ok()).unwrap_or(50_000),
             "--zoom" => opts.zoom_percent = args.next().and_then(|z| z.parse().ok()),
             _ => {}

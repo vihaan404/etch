@@ -17,6 +17,7 @@ pub enum ShapeKind {
 }
 
 impl ShapeKind {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Line => "Line",

@@ -34,10 +34,17 @@ struct GridUniforms {
     origin_screen_px: [f32; 2],
     dot_radius_px: f32,
     origin_visible: f32,
+
+    bg_color: [f32; 4],
 }
 
 impl GridUniforms {
-    fn from_camera(camera: &Camera, scale_factor: f64, grid_enabled: bool) -> Self {
+    fn from_camera(
+        camera: &Camera,
+        scale_factor: f64,
+        grid_enabled: bool,
+        bg_rgb: [u8; 3],
+    ) -> Self {
         const BASE_UNIT: f64 = 32.0;
         const SUBDIV: f64 = 4.0;
 
@@ -88,6 +95,12 @@ impl GridUniforms {
             },
             dot_radius_px: (1.35 * scale_factor.max(1.0)) as f32,
             origin_visible: if origin_visible { 1.0 } else { 0.0 },
+            bg_color: [
+                bg_rgb[0] as f32 / 255.0,
+                bg_rgb[1] as f32 / 255.0,
+                bg_rgb[2] as f32 / 255.0,
+                1.0,
+            ],
         }
     }
 }
@@ -118,6 +131,7 @@ pub struct Scene<'a> {
     pub camera: &'a Camera,
     pub scale_factor: f64,
     pub grid_enabled: bool,
+    pub bg_rgb: [u8; 3],
     pub doc: &'a Document,
     pub live: Option<&'a Stroke>,
     /// Document stroke/image IDs temporarily hidden during a live transform or eraser drag.
@@ -647,7 +661,8 @@ impl Renderer {
     fn prepare(&mut self, scene: &Scene) -> DrawLists {
         let cam = scene.camera;
 
-        let grid = GridUniforms::from_camera(cam, scene.scale_factor, scene.grid_enabled);
+        let grid =
+            GridUniforms::from_camera(cam, scene.scale_factor, scene.grid_enabled, scene.bg_rgb);
         self.queue
             .write_buffer(&self.grid_uniform_buffer, 0, bytemuck::bytes_of(&grid));
 

@@ -40,7 +40,7 @@ use crate::ui::radial_wheel::{
     RadialWheelView, WHEEL_DIAMETER, WHEEL_INNER_R, WHEEL_OUTER_R, clamp_wheel_center,
     show_radial_wheel, wedge_index_at,
 };
-use crate::ui::{ActiveToolKind, ColorPickerAnchor, UiAction, UiState, WheelPopupState};
+use crate::ui::{ActiveToolKind, CanvasBg, ColorPickerAnchor, UiAction, UiState, WheelPopupState};
 use crate::win_pen::{self, PenEvent, PenPhase};
 use crate::win_touchpad::TouchpadController;
 
@@ -57,6 +57,7 @@ pub struct StartupOptions {
     pub color_picker: bool,
     pub collapsed: bool,
     pub fit: bool,
+    pub bg: Option<String>,
     pub stress: usize,
     pub zoom_percent: Option<f64>,
 }
@@ -148,6 +149,7 @@ pub struct EtchApp {
     modifiers: ModifiersState,
     grid_enabled: bool,
     zoom_locked: bool,
+    canvas_bg: CanvasBg,
     show_hints: bool,
 
     // Pointer tracking (physical pixels)
@@ -209,6 +211,7 @@ impl EtchApp {
             modifiers: ModifiersState::empty(),
             grid_enabled: true,
             zoom_locked: false,
+            canvas_bg: CanvasBg::PitchBlack,
             show_hints: true,
             cursor_pos: None,
             last_cursor_pos: None,
@@ -842,6 +845,17 @@ impl EtchApp {
                     "Zoom unlocked"
                 });
             }
+            UiAction::CycleCanvasBg => {
+                self.canvas_bg = self.canvas_bg.next();
+                self.set_toast(self.canvas_bg.label());
+            }
+            UiAction::SetZoomPercent(pct) => {
+                let target_zoom = (pct / 100.0).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
+                let factor = target_zoom / self.camera.zoom;
+                let anchor = self.camera.viewport * 0.5;
+                self.camera.zoom_at(anchor, factor);
+                self.request_redraw();
+            }
             UiAction::ToggleColorPicker(anchor) => {
                 if self.ui.color_picker_open && self.ui.color_picker_anchor == anchor {
                     self.ui.color_picker_open = false;
@@ -891,10 +905,6 @@ impl EtchApp {
                 self.request_redraw();
             }
             UiAction::ZoomToFit => self.zoom_to_fit(),
-            UiAction::ResetCamera => {
-                self.camera.reset();
-                self.request_redraw();
-            }
             UiAction::Undo => self.undo(),
             UiAction::Redo => self.redo(),
         }
@@ -942,6 +952,7 @@ impl EtchApp {
             is_pan_active: self.is_pan_active(),
             grid_enabled: self.grid_enabled,
             zoom_locked: self.zoom_locked,
+            canvas_bg: self.canvas_bg,
             color_picker_open: self.ui.color_picker_open,
             can_undo: self.doc.can_undo(),
             can_redo: self.doc.can_redo(),
@@ -1578,6 +1589,7 @@ impl EtchApp {
             camera: &self.camera,
             scale_factor: self.scale_factor,
             grid_enabled: self.grid_enabled,
+            bg_rgb: self.canvas_bg.rgb(),
             doc: &self.doc,
             live: live.as_ref(),
             hidden_ids,
@@ -1825,6 +1837,13 @@ impl ApplicationHandler<PenEvent> for EtchApp {
         }
         if self.startup.collapsed {
             self.ui.palette_collapsed = true;
+        }
+        if let Some(bg) = self.startup.bg.as_deref() {
+            self.canvas_bg = match bg.to_ascii_lowercase().as_str() {
+                "slate" | "ahmni" => CanvasBg::AhmniSlate,
+                "charcoal" | "gray" => CanvasBg::Charcoal,
+                _ => CanvasBg::PitchBlack,
+            };
         }
         if let Some(pct) = self.startup.zoom_percent {
             let center = self.camera.viewport * 0.5;
@@ -2212,6 +2231,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                             self.grid_enabled = !self.grid_enabled;
                             self.request_redraw();
                         }
+                        KeyCode::KeyB if !ctrl && pressed && !event.repeat => {
+                            self.apply_ui_action(UiAction::CycleCanvasBg);
+                        }
                         // F: Zoom-to-fit whole map
                         KeyCode::KeyF if !ctrl && pressed && !event.repeat => {
                             self.zoom_to_fit();
@@ -2585,6 +2607,7 @@ fn resolve_key_code(event: &KeyEvent) -> Option<KeyCode> {
             "m" => Some(KeyCode::KeyM),
             "r" => Some(KeyCode::KeyR),
             "g" => Some(KeyCode::KeyG),
+            "b" => Some(KeyCode::KeyB),
             "x" => Some(KeyCode::KeyX),
             "z" => Some(KeyCode::KeyZ),
             _ => None,

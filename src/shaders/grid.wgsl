@@ -19,6 +19,9 @@ struct GridUniforms {
     origin_screen_px: vec2<f32>,
     dot_radius_px: f32,
     origin_visible: f32,
+
+    // Canvas background RGB (alpha unused, padded to 16-byte alignment).
+    bg_color: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -47,8 +50,7 @@ fn nearest_dot_distance(frag_px: vec2<f32>, offset_px: vec2<f32>, step_px: f32) 
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    // Pitch-black #000000 base canvas.
-    var color = vec3<f32>(0.0, 0.0, 0.0);
+    var color = u.bg_color.rgb;
     let frag_px = in.position.xy;
 
     if u.grid_enabled > 0.5 {
@@ -62,13 +64,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let d_major = nearest_dot_distance(frag_px, u.major_offset_px, u.major_step_px);
         let major_mask = 1.0 - smoothstep(r_major - aa, r_major + aa, d_major);
 
-        // Crisp, clearly visible dark-mode dot grid (Justin Sung style).
-        let minor_alpha = minor_mask * 0.28 * u.minor_fade;
-        let major_alpha = major_mask * 0.48;
+        // Crisp, clearly visible dark-mode dot grid.
+        let minor_alpha = minor_mask * 0.24 * u.minor_fade;
+        let major_alpha = major_mask * 0.42;
 
         let dot_brightness = max(minor_alpha, major_alpha);
-        // Slightly cool neutral tint so dots feel crisp on AMOLED/IPS displays.
-        color = max(color, vec3<f32>(0.82, 0.88, 1.0) * dot_brightness);
+        color = mix(color, vec3<f32>(0.82, 0.88, 1.0), dot_brightness);
     }
 
     // Subtle spatial anchor crosshair at world origin (0, 0).
@@ -84,8 +85,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let cross = max(h_bar, v_bar);
 
         // Soft cyan-tinted origin mark.
-        let origin_col = vec3<f32>(0.22, 0.74, 0.97) * (0.45 * cross);
-        color = max(color, origin_col);
+        color = mix(color, vec3<f32>(0.22, 0.74, 0.97), 0.45 * cross);
     }
 
     return vec4<f32>(color, 1.0);

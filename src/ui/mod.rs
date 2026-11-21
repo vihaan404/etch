@@ -18,6 +18,39 @@ use crate::shapes::ShapeKind;
 use self::presets::{ToolPreset, default_presets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasBg {
+    PitchBlack,
+    AhmniSlate,
+    Charcoal,
+}
+
+impl CanvasBg {
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::PitchBlack => [0, 0, 0],
+            Self::AhmniSlate => [22, 29, 41],
+            Self::Charcoal => [18, 20, 26],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PitchBlack => "Pitch Black (#000000)",
+            Self::AhmniSlate => "Ahmni Slate (#161D29)",
+            Self::Charcoal => "Charcoal (#12141A)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::PitchBlack => Self::AhmniSlate,
+            Self::AhmniSlate => Self::Charcoal,
+            Self::Charcoal => Self::PitchBlack,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveToolKind {
     Pen,
     Highlighter,
@@ -83,6 +116,8 @@ pub enum UiAction {
     SetEraserMode(EraserMode),
     ToggleGrid,
     ToggleZoomLock,
+    CycleCanvasBg,
+    SetZoomPercent(f64),
     ToggleColorPicker(ColorPickerAnchor),
     CloseColorPicker,
     SetColorRgb([u8; 3]),
@@ -91,7 +126,6 @@ pub enum UiAction {
     SetActiveSmoothing(f32),
     SetActiveOpacity(u8),
     ZoomToFit,
-    ResetCamera,
     Undo,
     Redo,
 }
