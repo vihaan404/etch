@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -108,6 +109,10 @@ pub struct Scene<'a> {
     pub grid_enabled: bool,
     pub doc: &'a Document,
     pub live: Option<&'a Stroke>,
+    /// Document stroke IDs temporarily hidden during a live transform or eraser drag.
+    pub hidden_ids: &'a HashSet<u64>,
+    /// Transient strokes rendered in place of `hidden_ids` (live transform or slice-eraser preview).
+    pub preview_strokes: &'a [Stroke],
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -121,7 +126,8 @@ pub struct InkStats {
 struct DrawLists {
     pen: Vec<Range<u32>>,
     highlight: Vec<Range<u32>>,
-    live: Option<(InkKind, Range<u32>)>,
+    live_pen: Option<Range<u32>>,
+    live_highlight: Option<Range<u32>>,
 }
 
 pub struct Renderer {
@@ -145,7 +151,8 @@ pub struct Renderer {
     highlight_pipeline: wgpu::RenderPipeline,
     ink_pen: InkBuffer,
     ink_highlight: InkBuffer,
-    ink_live: InkBuffer,
+    ink_live_pen: InkBuffer,
+    ink_live_highlight: InkBuffer,
     render_origin: DVec2,
     visible_scratch: Vec<u64>,
     stats: InkStats,
@@ -361,7 +368,14 @@ impl Renderer {
         let ink_pen = InkBuffer::new(&device, &points_layout, "etch_ink_pen", max_binding_bytes);
         let ink_highlight =
             InkBuffer::new(&device, &points_layout, "etch_ink_highlight", max_binding_bytes);
-        let ink_live = InkBuffer::new(&device, &points_layout, "etch_ink_live", max_binding_bytes);
+        let ink_live_pen =
+            InkBuffer::new(&device, &points_layout, "etch_ink_live_pen", max_binding_bytes);
+        let ink_live_highlight = InkBuffer::new(
+            &device,
+            &points_layout,
+            "etch_ink_live_highlight",
+            max_binding_bytes,
+        );
 
         // ---------------------------------------------------------------- Highlighter composite
         let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -416,7 +430,8 @@ impl Renderer {
             highlight_pipeline,
             ink_pen,
             ink_highlight,
-            ink_live,
+            ink_live_pen,
+            ink_live_highlight,
             render_origin: DVec2::ZERO,
             visible_scratch: Vec::new(),
             stats: InkStats::default(),
@@ -521,7 +536,7 @@ impl Renderer {
         let visible_strokes;
         if doc_bounds.is_empty() {
             visible_strokes = 0;
-        } else if view.contains(&doc_bounds) {
+        } else if scene.hidden_ids.is_empty() && view.contains(&doc_bounds) {
             // Whole map on screen: skip the query, draw each layer in one call.
             visible_strokes = scene.doc.len();
             lists.pen.extend(self.ink_pen.full_range());
@@ -529,35 +544,53 @@ impl Renderer {
         } else {
             let mut ids = std::mem::take(&mut self.visible_scratch);
             scene.doc.query_visible(view, &mut ids);
-            visible_strokes = ids.len();
+            let mut count = 0usize;
             let mut pen = Vec::with_capacity(ids.len());
             let mut hl = Vec::new();
             for &id in &ids {
+                if scene.hidden_ids.contains(&id) {
+                    continue;
+                }
+                count += 1;
                 if let Some(r) = self.ink_pen.segment_range(id) {
                     pen.push(r);
                 } else if let Some(r) = self.ink_highlight.segment_range(id) {
                     hl.push(r);
                 }
             }
+            visible_strokes = count + scene.preview_strokes.len();
             lists.pen = merge_ranges(pen);
             lists.highlight = merge_ranges(hl);
             self.visible_scratch = ids;
         }
 
-        // Live (in-progress) stroke: tiny buffer rewritten every frame.
-        self.ink_live.clear();
+        // Live (in-progress) stroke + transform / slice-eraser preview strokes.
+        self.ink_live_pen.clear();
+        self.ink_live_highlight.clear();
+        let origin = self.render_origin;
+        let mut push_live = |stroke: &Stroke| match stroke.kind {
+            InkKind::Pen => self.ink_live_pen.push_ephemeral(stroke, origin),
+            InkKind::Highlighter => self.ink_live_highlight.push_ephemeral(stroke, origin),
+        };
         if let Some(live) = scene.live {
-            self.ink_live.push_stroke(live, self.render_origin);
-            if let Some(r) = self.ink_live.full_range() {
-                lists.live = Some((live.kind, r));
-            }
+            push_live(live);
         }
-        self.ink_live
+        for stroke in scene.preview_strokes {
+            push_live(stroke);
+        }
+        lists.live_pen = self.ink_live_pen.full_range();
+        lists.live_highlight = self.ink_live_highlight.full_range();
+        self.ink_live_pen
+            .flush(&self.device, &self.queue, &self.points_layout);
+        self.ink_live_highlight
             .flush(&self.device, &self.queue, &self.points_layout);
 
         self.stats = InkStats {
             visible_strokes,
-            draw_calls: lists.pen.len() + lists.highlight.len() + usize::from(lists.live.is_some()),
+            draw_calls: lists.pen.len()
+                + lists.highlight.len()
+                + usize::from(lists.live_pen.is_some())
+                + usize::from(lists.live_highlight.is_some()),
             gpu_points: self.ink_pen.point_count() + self.ink_highlight.point_count(),
         };
         lists
@@ -571,14 +604,8 @@ impl Renderer {
         paint_jobs: &[egui::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
-        let live_hl = match &lists.live {
-            Some((InkKind::Highlighter, r)) => Some(r.clone()),
-            _ => None,
-        };
-        let live_pen = match &lists.live {
-            Some((InkKind::Pen, r)) => Some(r.clone()),
-            _ => None,
-        };
+        let live_hl = lists.live_highlight.clone();
+        let live_pen = lists.live_pen.clone();
         let highlight_active = !lists.highlight.is_empty() || live_hl.is_some();
 
         // Pass 1: highlighter strokes → offscreen layer (MAX blend, no double-darkening).
@@ -608,7 +635,7 @@ impl Renderer {
                 }
             }
             if let Some(r) = live_hl {
-                pass.set_bind_group(1, self.ink_live.bind_group(), &[]);
+                pass.set_bind_group(1, self.ink_live_highlight.bind_group(), &[]);
                 pass.draw(0..6, r);
             }
         }
@@ -652,7 +679,7 @@ impl Renderer {
                 }
             }
             if let Some(r) = live_pen {
-                pass.set_bind_group(1, self.ink_live.bind_group(), &[]);
+                pass.set_bind_group(1, self.ink_live_pen.bind_group(), &[]);
                 pass.draw(0..6, r);
             }
         }

@@ -47,6 +47,10 @@ pub enum DocChange {
 enum Op {
     Remove(Vec<u64>),
     Insert(Vec<Stroke>),
+    Replace {
+        remove: Vec<u64>,
+        insert: Vec<Stroke>,
+    },
 }
 
 #[derive(Default)]
@@ -132,11 +136,30 @@ impl Document {
         self.redo_stack.clear();
     }
 
-    /// Removes strokes as a single undoable step (used by erasers in M2).
-    #[allow(dead_code)]
+    /// Removes strokes as a single undoable step.
     pub fn commit_remove(&mut self, ids: Vec<u64>) {
+        if ids.is_empty() {
+            return;
+        }
         let inverse = self.apply(Op::Remove(ids));
         if matches!(&inverse, Op::Insert(s) if s.is_empty()) {
+            return;
+        }
+        self.push_undo(inverse);
+        self.redo_stack.clear();
+    }
+
+    /// Atomically removes `remove` ids and inserts `insert` strokes as a single undoable step
+    /// (used by transform, recolor, and slice-eraser).
+    pub fn commit_replace(&mut self, remove: Vec<u64>, insert: Vec<Stroke>) {
+        if remove.is_empty() && insert.is_empty() {
+            return;
+        }
+        let inverse = self.apply(Op::Replace { remove, insert });
+        if let Op::Replace { remove, insert } = &inverse
+            && remove.is_empty()
+            && insert.is_empty()
+        {
             return;
         }
         self.push_undo(inverse);
@@ -170,36 +193,48 @@ impl Document {
 
     fn apply(&mut self, op: Op) -> Op {
         match op {
-            Op::Remove(ids) => {
-                let mut removed = Vec::with_capacity(ids.len());
-                for id in ids {
-                    if let Some(stroke) = self.strokes.remove(&id) {
-                        self.rtree.remove(&StrokeEntry::of(&stroke));
-                        self.changes.push(DocChange::Removed(id));
-                        removed.push(stroke);
-                    }
+            Op::Remove(ids) => Op::Insert(self.remove_ids(ids)),
+            Op::Insert(strokes) => Op::Remove(self.insert_strokes(strokes)),
+            Op::Replace { remove, insert } => {
+                let removed = self.remove_ids(remove);
+                let inserted_ids = self.insert_strokes(insert);
+                Op::Replace {
+                    remove: inserted_ids,
+                    insert: removed,
                 }
-                Op::Insert(removed)
-            }
-            Op::Insert(mut strokes) => {
-                // Re-insert in id order so GPU append order == original z-order.
-                strokes.sort_unstable_by_key(|s| s.id);
-                let ids: Vec<u64> = strokes.iter().map(|s| s.id).collect();
-                let bulk = self.rtree.size() == 0 && strokes.len() > 1024;
-                if bulk {
-                    self.rtree = RTree::bulk_load(strokes.iter().map(StrokeEntry::of).collect());
-                }
-                for stroke in strokes {
-                    if !bulk {
-                        self.rtree.insert(StrokeEntry::of(&stroke));
-                    }
-                    self.changes.push(DocChange::Added(stroke.id));
-                    self.next_id = self.next_id.max(stroke.id + 1);
-                    self.strokes.insert(stroke.id, stroke);
-                }
-                Op::Remove(ids)
             }
         }
+    }
+
+    fn remove_ids(&mut self, ids: Vec<u64>) -> Vec<Stroke> {
+        let mut removed = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(stroke) = self.strokes.remove(&id) {
+                self.rtree.remove(&StrokeEntry::of(&stroke));
+                self.changes.push(DocChange::Removed(id));
+                removed.push(stroke);
+            }
+        }
+        removed
+    }
+
+    fn insert_strokes(&mut self, mut strokes: Vec<Stroke>) -> Vec<u64> {
+        // Re-insert in id order so GPU append order == original z-order.
+        strokes.sort_unstable_by_key(|s| s.id);
+        let ids: Vec<u64> = strokes.iter().map(|s| s.id).collect();
+        let bulk = self.rtree.size() == 0 && strokes.len() > 1024;
+        if bulk {
+            self.rtree = RTree::bulk_load(strokes.iter().map(StrokeEntry::of).collect());
+        }
+        for stroke in strokes {
+            if !bulk {
+                self.rtree.insert(StrokeEntry::of(&stroke));
+            }
+            self.changes.push(DocChange::Added(stroke.id));
+            self.next_id = self.next_id.max(stroke.id + 1);
+            self.strokes.insert(stroke.id, stroke);
+        }
+        ids
     }
 
     /// Generates `count` handwriting-like strokes around `center` (one undoable step).
@@ -320,6 +355,38 @@ mod tests {
         assert_eq!(doc.len(), 0);
         doc.undo();
         assert!(doc.stroke(a).is_some());
+    }
+
+    #[test]
+    fn replace_is_atomic_and_updates_rtree() {
+        let mut doc = Document::new();
+        let a = line(&mut doc, DVec2::ZERO, DVec2::new(10.0, 0.0));
+        let moved = Stroke::from_positions(
+            a,
+            InkKind::Pen,
+            [56, 189, 248, 255],
+            2.0,
+            &[DVec2::new(500.0, 500.0), DVec2::new(510.0, 500.0)],
+        );
+        doc.commit_replace(vec![a], vec![moved]);
+        assert_eq!(doc.len(), 1);
+        assert_eq!(doc.stroke(a).unwrap().color, [56, 189, 248, 255]);
+
+        let mut vis = Vec::new();
+        doc.query_visible(Aabb::from_corners(DVec2::splat(-20.0), DVec2::splat(20.0)), &mut vis);
+        assert!(vis.is_empty(), "old position should be gone from R-tree");
+        doc.query_visible(Aabb::from_corners(DVec2::splat(490.0), DVec2::splat(520.0)), &mut vis);
+        assert_eq!(vis, vec![a]);
+
+        assert!(doc.undo());
+        assert_eq!(doc.stroke(a).unwrap().color, [255; 4]);
+        doc.query_visible(Aabb::from_corners(DVec2::splat(-20.0), DVec2::splat(20.0)), &mut vis);
+        assert_eq!(vis, vec![a]);
+        doc.query_visible(Aabb::from_corners(DVec2::splat(490.0), DVec2::splat(520.0)), &mut vis);
+        assert!(vis.is_empty());
+
+        assert!(doc.redo());
+        assert_eq!(doc.stroke(a).unwrap().color, [56, 189, 248, 255]);
     }
 
     #[test]

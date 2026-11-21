@@ -180,6 +180,23 @@ impl InkBuffer {
         self.mark_dirty(start..self.cpu.len());
     }
 
+    /// Appends a stroke to a transient per-frame buffer without deduplicating by `stroke.id`.
+    pub fn push_ephemeral(&mut self, stroke: &Stroke, origin: DVec2) {
+        let start = self.cpu.len();
+        encode_stroke(stroke, origin, &mut self.cpu);
+        let count = self.cpu.len() - start;
+        if count == 0 {
+            return;
+        }
+        if self.cpu.len() > self.max_points {
+            self.cpu.truncate(start);
+            return;
+        }
+        let synth_id = self.ranges.len() as u64 + 1;
+        self.ranges.insert(synth_id, (start as u32, count as u32));
+        self.mark_dirty(start..self.cpu.len());
+    }
+
     pub fn remove(&mut self, id: u64) -> bool {
         let Some((start, count)) = self.ranges.remove(&id) else {
             return false;

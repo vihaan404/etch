@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use egui::{Color32, CornerRadius, FontId, Pos2, Stroke, Vec2};
+use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
 use glam::DVec2;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -12,8 +13,14 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::camera::Camera;
 use crate::document::Document;
-use crate::ink::{InkKind, Stroke as InkStroke, StrokeBuilder};
+use crate::eraser::{EraserMode, EraserSession};
+use crate::ink::{Aabb, InkKind, Stroke as InkStroke, StrokeBuilder};
 use crate::renderer::{Renderer, Scene};
+use crate::selection::{
+    BOX_PAD_PT, LassoDrag, LassoMode, ROTATE_STEM_PT, Selection, TransformHandle, TransformSession,
+    delete_selection, duplicate_selection, hit_test_handles, padded_screen_rect, recolor_selection,
+    select_at_point, select_by_box, select_by_freeform,
+};
 use crate::win_pen::{self, PenEvent, PenPhase};
 
 /// Dark-canvas pen palette (crisp, high-contrast on #000).
@@ -38,14 +45,24 @@ const HIGHLIGHTER_COLORS: [[u8; 4]; 5] = [
 
 const PEN_WIDTH_RANGE: (f32, f32) = (0.5, 16.0);
 const HIGHLIGHTER_WIDTH_RANGE: (f32, f32) = (6.0, 64.0);
+const ERASER_WIDTH_RANGE: (f32, f32) = (4.0, 64.0);
 
 /// Command-line options used for automated verification and stress testing.
 #[derive(Debug, Default, Clone)]
 pub struct StartupOptions {
     pub screenshot_path: Option<std::path::PathBuf>,
     pub demo: bool,
+    pub demo_m2: bool,
     pub stress: usize,
     pub zoom_percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTool {
+    Pen,
+    Highlighter,
+    Lasso,
+    Eraser,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +74,12 @@ enum DragAction {
     Zoom { anchor: [u64; 2] },
     /// Pen is down and laying ink.
     Ink,
+    /// Drawing a freeform or box lasso.
+    Lasso,
+    /// Dragging a transform box handle (move / resize / stretch / rotate).
+    Transform,
+    /// Swiping stroke or slice eraser.
+    Erase,
 }
 
 impl DragAction {
@@ -92,13 +115,23 @@ pub struct EtchApp {
     camera: Camera,
     scale_factor: f64,
 
-    // Document & ink tools
+    // Document & tools
     doc: Document,
-    tool: InkKind,
+    tool: ActiveTool,
     pen: ToolSettings,
     highlighter: ToolSettings,
     smoothing: f32,
     builder: Option<StrokeBuilder>,
+
+    // Selection, transform & eraser state (M2)
+    lasso_mode: LassoMode,
+    lasso_drag: Option<LassoDrag>,
+    selection: Selection,
+    transform: Option<TransformSession>,
+    eraser_mode: EraserMode,
+    eraser_width_pt: f32,
+    eraser: Option<EraserSession>,
+    empty_hidden: HashSet<u64>,
 
     // Navigation & tool state
     pan_mode_toggled: bool,
@@ -142,7 +175,7 @@ impl EtchApp {
             camera: Camera::new(1440, 900),
             scale_factor: 1.0,
             doc: Document::new(),
-            tool: InkKind::Pen,
+            tool: ActiveTool::Pen,
             pen: ToolSettings {
                 color: PEN_COLORS[0],
                 width_pt: 2.0,
@@ -153,6 +186,14 @@ impl EtchApp {
             },
             smoothing: 0.35,
             builder: None,
+            lasso_mode: LassoMode::Freeform,
+            lasso_drag: None,
+            selection: Selection::default(),
+            transform: None,
+            eraser_mode: EraserMode::Stroke,
+            eraser_width_pt: 18.0,
+            eraser: None,
+            empty_hidden: HashSet::new(),
             pan_mode_toggled: false,
             space_held: false,
             space_press_time: None,
@@ -185,28 +226,41 @@ impl EtchApp {
         self.zoom_key_held || self.modifiers.alt_key()
     }
 
+    fn active_ink_kind(&self) -> Option<InkKind> {
+        match self.tool {
+            ActiveTool::Pen => Some(InkKind::Pen),
+            ActiveTool::Highlighter => Some(InkKind::Highlighter),
+            ActiveTool::Lasso | ActiveTool::Eraser => None,
+        }
+    }
+
     fn settings(&self) -> &ToolSettings {
         match self.tool {
-            InkKind::Pen => &self.pen,
-            InkKind::Highlighter => &self.highlighter,
+            ActiveTool::Highlighter => &self.highlighter,
+            _ => &self.pen,
         }
     }
 
     fn settings_mut(&mut self) -> &mut ToolSettings {
         match self.tool {
-            InkKind::Pen => &mut self.pen,
-            InkKind::Highlighter => &mut self.highlighter,
+            ActiveTool::Highlighter => &mut self.highlighter,
+            _ => &mut self.pen,
         }
     }
 
     fn width_range(&self) -> (f32, f32) {
         match self.tool {
-            InkKind::Pen => PEN_WIDTH_RANGE,
-            InkKind::Highlighter => HIGHLIGHTER_WIDTH_RANGE,
+            ActiveTool::Pen => PEN_WIDTH_RANGE,
+            ActiveTool::Highlighter => HIGHLIGHTER_WIDTH_RANGE,
+            ActiveTool::Eraser => ERASER_WIDTH_RANGE,
+            ActiveTool::Lasso => PEN_WIDTH_RANGE,
         }
     }
 
-    fn select_tool(&mut self, tool: InkKind) {
+    fn select_tool(&mut self, tool: ActiveTool) {
+        if self.tool != tool && tool != ActiveTool::Lasso {
+            self.selection.clear();
+        }
         self.tool = tool;
         self.pan_mode_toggled = false;
         self.update_cursor_icon();
@@ -214,28 +268,74 @@ impl EtchApp {
     }
 
     fn scale_width(&mut self, factor: f32) {
-        let (lo, hi) = self.width_range();
-        let s = self.settings_mut();
-        s.width_pt = (s.width_pt * factor).clamp(lo, hi);
-        self.request_redraw();
+        match self.tool {
+            ActiveTool::Pen | ActiveTool::Highlighter => {
+                let (lo, hi) = self.width_range();
+                let s = self.settings_mut();
+                s.width_pt = (s.width_pt * factor).clamp(lo, hi);
+                self.request_redraw();
+            }
+            ActiveTool::Eraser => {
+                let (lo, hi) = ERASER_WIDTH_RANGE;
+                self.eraser_width_pt = (self.eraser_width_pt * factor).clamp(lo, hi);
+                self.request_redraw();
+            }
+            ActiveTool::Lasso => {}
+        }
     }
 
-    /// True when the pen hovering the canvas would lay ink (show reticle, hide OS cursor).
-    fn ink_hover_active(&self) -> bool {
-        self.drag_action == DragAction::Ink
-            || (self.drag_action == DragAction::None
-                && !self.is_pan_active()
-                && !self.is_zoom_drag_modifier_active()
-                && !self.pointer_over_ui
-                && self.cursor_pos.is_some())
+    fn hovered_transform_handle(&self) -> Option<TransformHandle> {
+        if self.tool != ActiveTool::Lasso
+            || self.selection.is_empty()
+            || self.is_pan_active()
+            || self.is_zoom_drag_modifier_active()
+            || self.pointer_over_ui
+        {
+            return None;
+        }
+        let cursor = self.cursor_pos?;
+        hit_test_handles(self.selection.bounds, &self.camera, self.scale_factor, cursor)
+    }
+
+    /// True when our custom reticle replaces the OS cursor (pen, highlighter, eraser over canvas).
+    fn reticle_hides_os_cursor(&self) -> bool {
+        if matches!(self.drag_action, DragAction::Ink | DragAction::Erase) {
+            return true;
+        }
+        self.drag_action == DragAction::None
+            && !self.is_pan_active()
+            && !self.is_zoom_drag_modifier_active()
+            && !self.pointer_over_ui
+            && self.cursor_pos.is_some()
+            && matches!(
+                self.tool,
+                ActiveTool::Pen | ActiveTool::Highlighter | ActiveTool::Eraser
+            )
     }
 
     fn update_cursor_icon(&mut self) {
+        let hovered_handle = self.hovered_transform_handle();
         let Some(window) = &self.window else { return };
+        let handle_icon = |h: TransformHandle| match h {
+            TransformHandle::Interior => CursorIcon::Move,
+            TransformHandle::CornerNW | TransformHandle::CornerSE => CursorIcon::NwseResize,
+            TransformHandle::CornerNE | TransformHandle::CornerSW => CursorIcon::NeswResize,
+            TransformHandle::EdgeN | TransformHandle::EdgeS => CursorIcon::NsResize,
+            TransformHandle::EdgeE | TransformHandle::EdgeW => CursorIcon::EwResize,
+            TransformHandle::Rotate => CursorIcon::Grab,
+        };
         let icon = match self.drag_action {
             DragAction::Pan => CursorIcon::Grabbing,
             DragAction::Zoom { .. } => CursorIcon::NsResize,
-            DragAction::Ink => CursorIcon::Crosshair,
+            DragAction::Ink | DragAction::Lasso | DragAction::Erase => CursorIcon::Crosshair,
+            DragAction::Transform => self
+                .transform
+                .as_ref()
+                .map(|t| match t.handle {
+                    TransformHandle::Rotate => CursorIcon::Grabbing,
+                    other => handle_icon(other),
+                })
+                .unwrap_or(CursorIcon::Move),
             DragAction::None => {
                 if self.space_held && self.space_panned {
                     CursorIcon::Grabbing
@@ -245,6 +345,8 @@ impl EtchApp {
                     CursorIcon::ZoomIn
                 } else if self.pointer_over_ui {
                     CursorIcon::Default
+                } else if let Some(h) = hovered_handle {
+                    handle_icon(h)
                 } else {
                     CursorIcon::Crosshair
                 }
@@ -252,8 +354,8 @@ impl EtchApp {
         };
         window.set_cursor(icon);
 
-        // The size/color reticle *is* the cursor while inking on a screenless tablet.
-        let hide = self.ink_hover_active();
+        // The size/color reticle *is* the cursor while inking/erasing on a screenless tablet.
+        let hide = self.reticle_hides_os_cursor();
         if hide != self.cursor_hidden {
             window.set_cursor_visible(!hide);
             self.cursor_hidden = hide;
@@ -267,12 +369,15 @@ impl EtchApp {
     }
 
     fn begin_stroke(&mut self, cursor: DVec2) {
+        let Some(kind) = self.active_ink_kind() else {
+            return;
+        };
         let world = self.camera.screen_to_world(cursor);
         let settings = *self.settings();
         let width = settings.width_pt as f64 * self.scale_factor / self.camera.zoom;
         self.builder = Some(StrokeBuilder::begin(
             world,
-            self.tool,
+            kind,
             settings.color,
             width,
             self.smoothing as f64,
@@ -291,14 +396,204 @@ impl EtchApp {
         }
     }
 
+    fn begin_primary_action(&mut self, cursor: DVec2) {
+        if self.is_zoom_drag_modifier_active() {
+            self.drag_action = DragAction::zoom(cursor);
+            return;
+        }
+        if self.is_pan_active() {
+            self.drag_action = DragAction::Pan;
+            return;
+        }
+        let world = self.camera.screen_to_world(cursor);
+        match self.tool {
+            ActiveTool::Pen | ActiveTool::Highlighter => self.begin_stroke(cursor),
+            ActiveTool::Lasso => {
+                if !self.selection.is_empty()
+                    && let Some(handle) =
+                        hit_test_handles(self.selection.bounds, &self.camera, self.scale_factor, cursor)
+                    && let Some(session) =
+                        TransformSession::begin(&self.selection, &self.doc, handle, world)
+                {
+                    self.transform = Some(session);
+                    self.drag_action = DragAction::Transform;
+                    return;
+                }
+                self.lasso_drag = Some(LassoDrag::begin(self.lasso_mode, world));
+                self.drag_action = DragAction::Lasso;
+            }
+            ActiveTool::Eraser => {
+                let radius_world =
+                    (self.eraser_width_pt * 0.5) as f64 * self.scale_factor / self.camera.zoom;
+                self.eraser = Some(EraserSession::begin(
+                    self.eraser_mode,
+                    radius_world,
+                    world,
+                    &self.doc,
+                ));
+                self.drag_action = DragAction::Erase;
+            }
+        }
+    }
+
+    fn move_primary_action(&mut self, current: DVec2, delta: DVec2) {
+        match self.drag_action {
+            DragAction::Ink => {
+                let world = self.camera.screen_to_world(current);
+                if let Some(builder) = &mut self.builder {
+                    builder.push(world);
+                }
+            }
+            DragAction::Lasso => {
+                let world = self.camera.screen_to_world(current);
+                let min_step = 3.0 * self.scale_factor / self.camera.zoom;
+                if let Some(drag) = &mut self.lasso_drag {
+                    drag.push(world, min_step);
+                }
+            }
+            DragAction::Transform => {
+                let world = self.camera.screen_to_world(current);
+                let shift = self.modifiers.shift_key();
+                if let Some(session) = &mut self.transform {
+                    session.update(world, shift);
+                }
+            }
+            DragAction::Erase => {
+                let world = self.camera.screen_to_world(current);
+                if let Some(session) = &mut self.eraser {
+                    session.step(world, &self.doc);
+                }
+            }
+            DragAction::Pan => {
+                self.camera.pan_by_screen_delta(delta);
+                if self.space_held {
+                    self.space_panned = true;
+                }
+            }
+            DragAction::Zoom { .. } => {
+                if let Some(anchor) = self.drag_action.zoom_anchor() {
+                    let zoom_factor = (-delta.y * 0.006 / self.scale_factor.max(1.0)).exp();
+                    self.camera.zoom_at(anchor, zoom_factor);
+                }
+            }
+            DragAction::None => {}
+        }
+    }
+
+    fn end_primary_action(&mut self, current: Option<DVec2>, cancelled: bool) {
+        match self.drag_action {
+            DragAction::Ink => {
+                if !cancelled
+                    && let Some(pos) = current
+                    && let Some(builder) = &mut self.builder
+                {
+                    builder.push(self.camera.screen_to_world(pos));
+                }
+                self.finish_stroke();
+            }
+            DragAction::Lasso => {
+                if let Some(drag) = self.lasso_drag.take()
+                    && !cancelled
+                {
+                    let shift = self.modifiers.shift_key();
+                    if drag.is_tap(&self.camera, self.scale_factor) {
+                        let hit_r = 10.0 * self.scale_factor / self.camera.zoom;
+                        if let Some(id) = select_at_point(&self.doc, drag.anchor_world(), hit_r) {
+                            if shift {
+                                self.selection.add(vec![id], &self.doc);
+                            } else {
+                                self.selection.set(vec![id], &self.doc);
+                            }
+                        } else if !shift {
+                            self.selection.clear();
+                        }
+                    } else {
+                        let hits = match drag {
+                            LassoDrag::Freeform(pts) => select_by_freeform(&self.doc, &pts),
+                            LassoDrag::Box { start, current } => {
+                                select_by_box(&self.doc, Aabb::from_corners(start, current))
+                            }
+                        };
+                        if shift {
+                            self.selection.add(hits, &self.doc);
+                        } else {
+                            self.selection.set(hits, &self.doc);
+                        }
+                    }
+                }
+                self.drag_action = DragAction::None;
+            }
+            DragAction::Transform => {
+                if let Some(session) = self.transform.take()
+                    && !cancelled
+                {
+                    session.commit(&mut self.doc);
+                    self.selection.sync_with_doc(&self.doc);
+                }
+                self.drag_action = DragAction::None;
+            }
+            DragAction::Erase => {
+                if let Some(session) = self.eraser.take()
+                    && !cancelled
+                {
+                    session.commit(&mut self.doc);
+                    self.selection.sync_with_doc(&self.doc);
+                }
+                self.drag_action = DragAction::None;
+            }
+            DragAction::Pan | DragAction::Zoom { .. } | DragAction::None => {
+                self.drag_action = DragAction::None;
+            }
+        }
+    }
+
+    fn is_busy_editing(&self) -> bool {
+        self.builder.is_some()
+            || self.lasso_drag.is_some()
+            || self.transform.is_some()
+            || self.eraser.is_some()
+    }
+
     fn undo(&mut self) {
-        if self.builder.is_none() && self.doc.undo() {
+        if !self.is_busy_editing() && self.doc.undo() {
+            self.selection.sync_with_doc(&self.doc);
             self.request_redraw();
         }
     }
 
     fn redo(&mut self) {
-        if self.builder.is_none() && self.doc.redo() {
+        if !self.is_busy_editing() && self.doc.redo() {
+            self.selection.sync_with_doc(&self.doc);
+            self.request_redraw();
+        }
+    }
+
+    fn recolor_selected(&mut self, color: [u8; 4]) {
+        if !self.selection.is_empty() && recolor_selection(&mut self.doc, &self.selection.ids, color)
+        {
+            self.request_redraw();
+        }
+    }
+
+    fn duplicate_selected(&mut self) {
+        if self.selection.is_empty() || self.is_busy_editing() {
+            return;
+        }
+        let offset = DVec2::splat(24.0 * self.scale_factor / self.camera.zoom);
+        let new_ids = duplicate_selection(&mut self.doc, &self.selection.ids, offset);
+        if !new_ids.is_empty() {
+            self.selection.set(new_ids, &self.doc);
+            self.request_redraw();
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        if self.selection.is_empty() || self.is_busy_editing() {
+            return;
+        }
+        if delete_selection(&mut self.doc, &self.selection.ids) {
+            self.selection.clear();
+            self.update_cursor_icon();
             self.request_redraw();
         }
     }
@@ -328,23 +623,43 @@ impl EtchApp {
                         );
                         ui.separator();
 
-                        let inking = !self.is_pan_active();
+                        let tool_active = !self.is_pan_active();
                         let pen = ui
-                            .add(pill_button("Pen  P", inking && self.tool == InkKind::Pen))
+                            .add(pill_button("Pen  P", tool_active && self.tool == ActiveTool::Pen))
                             .on_hover_text("Monoline pen (P)");
                         if pen.clicked() {
-                            self.select_tool(InkKind::Pen);
+                            self.select_tool(ActiveTool::Pen);
                             pen.surrender_focus();
                         }
                         let hl = ui
                             .add(pill_button(
                                 "Highlighter  M",
-                                inking && self.tool == InkKind::Highlighter,
+                                tool_active && self.tool == ActiveTool::Highlighter,
                             ))
                             .on_hover_text("Highlighter — drawn behind ink (M)");
                         if hl.clicked() {
-                            self.select_tool(InkKind::Highlighter);
+                            self.select_tool(ActiveTool::Highlighter);
                             hl.surrender_focus();
+                        }
+                        let lasso = ui
+                            .add(pill_button(
+                                "Lasso  L",
+                                tool_active && self.tool == ActiveTool::Lasso,
+                            ))
+                            .on_hover_text("Lasso select & transform (L or S)");
+                        if lasso.clicked() {
+                            self.select_tool(ActiveTool::Lasso);
+                            lasso.surrender_focus();
+                        }
+                        let eraser = ui
+                            .add(pill_button(
+                                "Eraser  E",
+                                tool_active && self.tool == ActiveTool::Eraser,
+                            ))
+                            .on_hover_text("Stroke / Slice eraser (E)");
+                        if eraser.clicked() {
+                            self.select_tool(ActiveTool::Eraser);
+                            eraser.surrender_focus();
                         }
                         let pan = ui
                             .add(pill_button("Pan  H", self.is_pan_active()))
@@ -389,7 +704,7 @@ impl EtchApp {
                 });
             });
 
-        // ── Left: tool properties (colors, size, smoothing) ───────────────────
+        // ── Left: contextual tool properties ──────────────────────────────────
         egui::Area::new(egui::Id::unique("etch_tool_panel"))
             .anchor(egui::Align2::LEFT_TOP, Vec2::new(14.0, 60.0))
             .show(&ctx, |ui| {
@@ -397,49 +712,132 @@ impl EtchApp {
                     ui.set_width(196.0);
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
 
-                    let palette: &[[u8; 4]] = match self.tool {
-                        InkKind::Pen => &PEN_COLORS,
-                        InkKind::Highlighter => &HIGHLIGHTER_COLORS,
-                    };
-                    let current = self.settings().color;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                        for &c in palette {
-                            if color_swatch(ui, c, c == current).clicked() {
-                                self.settings_mut().color = c;
-                            }
-                        }
-                    });
+                    match self.tool {
+                        ActiveTool::Pen | ActiveTool::Highlighter => {
+                            let palette: &[[u8; 4]] = match self.tool {
+                                ActiveTool::Highlighter => &HIGHLIGHTER_COLORS,
+                                _ => &PEN_COLORS,
+                            };
+                            let current = self.settings().color;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                for &c in palette {
+                                    let sw = color_swatch(ui, c, c == current);
+                                    if sw.clicked() {
+                                        self.settings_mut().color = c;
+                                        sw.surrender_focus();
+                                    }
+                                }
+                            });
 
-                    let (lo, hi) = self.width_range();
-                    let mut width = self.settings().width_pt;
-                    ui.horizontal(|ui| {
-                        ui.label(small_label("Size"));
-                        let r = ui.add(
-                            egui::Slider::new(&mut width, lo..=hi)
-                                .logarithmic(true)
-                                .max_decimals(1)
-                                .trailing_fill(true),
-                        );
-                        if r.changed() {
-                            self.settings_mut().width_pt = width;
-                        }
-                        r.on_hover_text("Stroke size in points at the current zoom ( [ / ] )");
-                    });
+                            let (lo, hi) = self.width_range();
+                            let mut width = self.settings().width_pt;
+                            ui.horizontal(|ui| {
+                                ui.label(small_label("Size"));
+                                let r = ui.add(
+                                    egui::Slider::new(&mut width, lo..=hi)
+                                        .logarithmic(true)
+                                        .max_decimals(1)
+                                        .trailing_fill(true),
+                                );
+                                if r.changed() {
+                                    self.settings_mut().width_pt = width;
+                                }
+                                r.on_hover_text(
+                                    "Stroke size in points at the current zoom ( [ / ] )",
+                                );
+                            });
 
-                    let mut smoothing = self.smoothing;
-                    ui.horizontal(|ui| {
-                        ui.label(small_label("Smooth"));
-                        let r = ui.add(
-                            egui::Slider::new(&mut smoothing, 0.0..=1.0)
-                                .max_decimals(2)
-                                .trailing_fill(true),
-                        );
-                        if r.changed() {
-                            self.smoothing = smoothing;
+                            let mut smoothing = self.smoothing;
+                            ui.horizontal(|ui| {
+                                ui.label(small_label("Smooth"));
+                                let r = ui.add(
+                                    egui::Slider::new(&mut smoothing, 0.0..=1.0)
+                                        .max_decimals(2)
+                                        .trailing_fill(true),
+                                );
+                                if r.changed() {
+                                    self.smoothing = smoothing;
+                                }
+                                r.on_hover_text(
+                                    "Stroke stabilization: 0 = raw pen, 1 = very smooth",
+                                );
+                            });
                         }
-                        r.on_hover_text("Stroke stabilization: 0 = raw pen, 1 = very smooth");
-                    });
+                        ActiveTool::Lasso => {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                                let free = ui
+                                    .add(pill_button(
+                                        "Freeform",
+                                        self.lasso_mode == LassoMode::Freeform,
+                                    ))
+                                    .on_hover_text("Freeform lasso selection");
+                                if free.clicked() {
+                                    self.lasso_mode = LassoMode::Freeform;
+                                    free.surrender_focus();
+                                }
+                                let bx = ui
+                                    .add(pill_button("Box", self.lasso_mode == LassoMode::Box))
+                                    .on_hover_text("Rectangular marquee selection");
+                                if bx.clicked() {
+                                    self.lasso_mode = LassoMode::Box;
+                                    bx.surrender_focus();
+                                }
+                            });
+                            let status = if self.selection.is_empty() {
+                                "Drag to select · Shift adds".to_owned()
+                            } else {
+                                format!(
+                                    "{} stroke{} selected",
+                                    self.selection.len(),
+                                    if self.selection.len() == 1 { "" } else { "s" }
+                                )
+                            };
+                            ui.label(small_label(&status));
+                        }
+                        ActiveTool::Eraser => {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                                let st = ui
+                                    .add(pill_button(
+                                        "Stroke",
+                                        self.eraser_mode == EraserMode::Stroke,
+                                    ))
+                                    .on_hover_text("Delete whole touched strokes");
+                                if st.clicked() {
+                                    self.eraser_mode = EraserMode::Stroke;
+                                    st.surrender_focus();
+                                }
+                                let sl = ui
+                                    .add(pill_button(
+                                        "Slice",
+                                        self.eraser_mode == EraserMode::Slice,
+                                    ))
+                                    .on_hover_text("Cut / split stroke segments cleanly");
+                                if sl.clicked() {
+                                    self.eraser_mode = EraserMode::Slice;
+                                    sl.surrender_focus();
+                                }
+                            });
+
+                            let (lo, hi) = ERASER_WIDTH_RANGE;
+                            let mut width = self.eraser_width_pt;
+                            ui.horizontal(|ui| {
+                                ui.label(small_label("Size"));
+                                let r = ui.add(
+                                    egui::Slider::new(&mut width, lo..=hi)
+                                        .logarithmic(true)
+                                        .max_decimals(0)
+                                        .trailing_fill(true),
+                                );
+                                if r.changed() {
+                                    self.eraser_width_pt = width;
+                                }
+                                r.on_hover_text("Eraser diameter in points ( [ / ] )");
+                            });
+                        }
+                    }
                 });
             });
 
@@ -523,7 +921,7 @@ impl EtchApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "P Pen · M Highlighter · [ ] Size · Ctrl+Z / Ctrl+Y Undo/Redo · Space/H Pan · Scroll or Z+Drag Zoom · G Grid · 0 Reset · F1 Hints  ·  {coords}"
+                                "P Pen · M Highlighter · L Lasso · E Eraser · [ ] Size · Ctrl+D Dup · Del · Ctrl+Z/Y Undo/Redo · Space/H Pan · G Grid · 0 Reset · F1 Hints  ·  {coords}"
                             ))
                             .font(FontId::monospace(11.0))
                             .color(Color32::from_rgb(105, 112, 126)),
@@ -532,6 +930,9 @@ impl EtchApp {
                     );
                 });
         }
+
+        // ── Canvas overlays: active lasso + transform box + selection action bar ─
+        self.draw_canvas_overlays(&ctx);
 
         // ── Hover reticle (exact stroke size & color for screenless tablets) ──
         let over_ui = ctx.is_pointer_over_egui() && self.drag_action == DragAction::None;
@@ -567,32 +968,315 @@ impl EtchApp {
                     Stroke::new(1.25, Color32::from_rgba_unmultiplied(250, 204, 21, 220)),
                 );
             } else {
-                let s = *self.settings();
-                let [r, g, b, _] = s.color;
-                let radius = (s.width_pt * 0.5).max(0.6);
                 match self.tool {
-                    InkKind::Pen => {
-                        painter.circle_filled(pos_pt, radius, Color32::from_rgba_unmultiplied(r, g, b, 235));
+                    ActiveTool::Pen | ActiveTool::Highlighter => {
+                        let s = *self.settings();
+                        let [r, g, b, _] = s.color;
+                        let radius = (s.width_pt * 0.5).max(0.6);
+                        if self.tool == ActiveTool::Pen {
+                            painter.circle_filled(
+                                pos_pt,
+                                radius,
+                                Color32::from_rgba_unmultiplied(r, g, b, 235),
+                            );
+                        } else {
+                            painter.circle_filled(
+                                pos_pt,
+                                radius,
+                                Color32::from_rgba_unmultiplied(r, g, b, 96),
+                            );
+                            painter.circle_stroke(
+                                pos_pt,
+                                radius,
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 190)),
+                            );
+                        }
+                        if self.drag_action != DragAction::Ink {
+                            // Faint locator ring so tiny nibs are easy to find without a screen.
+                            painter.circle_stroke(
+                                pos_pt,
+                                radius + 4.0,
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 248, 255, 60)),
+                            );
+                        }
                     }
-                    InkKind::Highlighter => {
-                        painter.circle_filled(pos_pt, radius, Color32::from_rgba_unmultiplied(r, g, b, 96));
-                        painter.circle_stroke(
+                    ActiveTool::Eraser => {
+                        let radius = (self.eraser_width_pt * 0.5).max(2.0);
+                        let active = self.drag_action == DragAction::Erase;
+                        let fill_alpha = if active { 42 } else { 20 };
+                        let accent = match self.eraser_mode {
+                            EraserMode::Stroke => Color32::from_rgba_unmultiplied(251, 113, 133, 220),
+                            EraserMode::Slice => Color32::from_rgba_unmultiplied(251, 146, 60, 220),
+                        };
+                        painter.circle_filled(
                             pos_pt,
                             radius,
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 190)),
+                            Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                fill_alpha,
+                            ),
                         );
+                        painter.circle_stroke(pos_pt, radius, Stroke::new(1.4, accent));
+                        if self.eraser_mode == EraserMode::Slice {
+                            painter.circle_stroke(
+                                pos_pt,
+                                (radius - 3.5).max(1.0),
+                                Stroke::new(0.8, Color32::from_rgba_unmultiplied(251, 146, 60, 120)),
+                            );
+                        }
                     }
-                }
-                if self.drag_action != DragAction::Ink {
-                    // Faint locator ring so tiny nibs are easy to find without a screen.
-                    painter.circle_stroke(
-                        pos_pt,
-                        radius + 4.0,
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 248, 255, 60)),
-                    );
+                    ActiveTool::Lasso => {
+                        if self.drag_action == DragAction::None
+                            && self.hovered_transform_handle().is_none()
+                        {
+                            painter.circle_stroke(
+                                pos_pt,
+                                5.5,
+                                Stroke::new(1.1, Color32::from_rgba_unmultiplied(56, 189, 248, 170)),
+                            );
+                        }
+                    }
                 }
             }
         }
+    }
+
+    fn draw_canvas_overlays(&mut self, ctx: &egui::Context) {
+        let sf = self.scale_factor.max(1.0) as f32;
+        let world_to_pt = |w: DVec2| {
+            let px = self.camera.world_to_screen(w);
+            Pos2::new(px.x as f32 / sf, px.y as f32 / sf)
+        };
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::unique("etch_selection_overlay"),
+        ));
+        let cyan = Color32::from_rgb(56, 189, 248);
+        let cyan_soft = Color32::from_rgba_unmultiplied(56, 189, 248, 22);
+        let handle_fill = Color32::from_rgb(15, 20, 30);
+
+        // 1. In-progress lasso path / box
+        if let Some(drag) = &self.lasso_drag {
+            match drag {
+                LassoDrag::Freeform(pts) if pts.len() >= 2 => {
+                    let screen_pts: Vec<Pos2> = pts.iter().map(|&p| world_to_pt(p)).collect();
+                    if screen_pts.len() >= 3 {
+                        painter.add(egui::Shape::convex_polygon(
+                            screen_pts.clone(),
+                            cyan_soft,
+                            Stroke::NONE,
+                        ));
+                        // Subtle closing line back to start
+                        painter.line_segment(
+                            [*screen_pts.last().unwrap(), screen_pts[0]],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 110)),
+                        );
+                    }
+                    painter.add(egui::Shape::line(screen_pts, Stroke::new(1.6, cyan)));
+                }
+                LassoDrag::Box { start, current } => {
+                    let a = world_to_pt(*start);
+                    let b = world_to_pt(*current);
+                    let rect = Rect::from_two_pos(a, b);
+                    painter.rect_filled(rect, 2.0, cyan_soft);
+                    painter.rect_stroke(rect, 2.0, Stroke::new(1.5, cyan), egui::StrokeKind::Middle);
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Transform box around active selection
+        if self.selection.is_empty() || self.selection.bounds.is_empty() {
+            return;
+        }
+
+        let hovered = self.hovered_transform_handle();
+
+        if let Some(session) = &self.transform {
+            // Live transformed quad (supports rotation!)
+            let corners_w = session.box_corners_world();
+            let mut c: [Pos2; 4] = [
+                world_to_pt(corners_w[0]),
+                world_to_pt(corners_w[1]),
+                world_to_pt(corners_w[2]),
+                world_to_pt(corners_w[3]),
+            ];
+            // Expand slightly outward along local axes so box never hugs ink tightly.
+            let pad = BOX_PAD_PT as f32;
+            let ex = (c[1] - c[0]).normalized();
+            let ey = (c[3] - c[0]).normalized();
+            if ex.length_sq() > 0.5 && ey.length_sq() > 0.5 {
+                c[0] += (-ex - ey) * pad;
+                c[1] += (ex - ey) * pad;
+                c[2] += (ex + ey) * pad;
+                c[3] += (-ex + ey) * pad;
+            }
+            painter.add(egui::Shape::closed_line(
+                c.to_vec(),
+                Stroke::new(1.5, cyan),
+            ));
+            for pt in c {
+                let r = Rect::from_center_size(pt, Vec2::splat(7.5));
+                painter.rect_filled(r, 1.5, handle_fill);
+                painter.rect_stroke(r, 1.5, Stroke::new(1.5, cyan), egui::StrokeKind::Middle);
+            }
+            // Rotation stem + knob
+            let top_mid = Pos2::new((c[0].x + c[1].x) * 0.5, (c[0].y + c[1].y) * 0.5);
+            let up = if ey.length_sq() > 0.5 { -ey } else { Vec2::new(0.0, -1.0) };
+            let rot_pos = top_mid + up * ROTATE_STEM_PT as f32;
+            painter.line_segment([top_mid, rot_pos], Stroke::new(1.2, cyan));
+            painter.circle_filled(rot_pos, 5.0, cyan);
+
+            // Tiny live readout badge
+            let badge = match session.handle {
+                TransformHandle::Rotate => {
+                    let deg = session.transform.angle.to_degrees();
+                    format!("{deg:+.0}°")
+                }
+                TransformHandle::CornerNW
+                | TransformHandle::CornerNE
+                | TransformHandle::CornerSE
+                | TransformHandle::CornerSW => format!("{:.2}×", session.transform.scale.x),
+                TransformHandle::EdgeE | TransformHandle::EdgeW => {
+                    format!("X {:.2}×", session.transform.scale.x)
+                }
+                TransformHandle::EdgeN | TransformHandle::EdgeS => {
+                    format!("Y {:.2}×", session.transform.scale.y)
+                }
+                TransformHandle::Interior => format!(
+                    "{:+.0}, {:+.0}",
+                    session.transform.translation.x, session.transform.translation.y
+                ),
+            };
+            let badge_pos = Pos2::new(
+                (c[2].x + c[3].x) * 0.5,
+                c[2].y.max(c[3].y) + 18.0,
+            );
+            let galley = painter.layout_no_wrap(
+                badge,
+                FontId::monospace(11.0),
+                Color32::from_rgb(236, 240, 248),
+            );
+            let bg = Rect::from_center_size(badge_pos, galley.size() + Vec2::new(12.0, 6.0));
+            painter.rect_filled(bg, 5.0, Color32::from_rgba_unmultiplied(16, 16, 20, 235));
+            painter.rect_stroke(
+                bg,
+                5.0,
+                Stroke::new(1.0, Color32::from_rgb(56, 189, 248)),
+                egui::StrokeKind::Middle,
+            );
+            painter.galley(bg.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+            return;
+        }
+
+        // Idle selection transform box
+        let (min_px, max_px) =
+            padded_screen_rect(self.selection.bounds, &self.camera, self.scale_factor);
+        let rect = Rect::from_min_max(
+            Pos2::new(min_px.x as f32 / sf, min_px.y as f32 / sf),
+            Pos2::new(max_px.x as f32 / sf, max_px.y as f32 / sf),
+        );
+        let mid_x = rect.center().x;
+        let mid_y = rect.center().y;
+
+        painter.rect_filled(rect, 2.0, Color32::from_rgba_unmultiplied(56, 189, 248, 12));
+        painter.rect_stroke(rect, 2.0, Stroke::new(1.4, cyan), egui::StrokeKind::Middle);
+
+        // Rotation stem + knob
+        let top_mid = Pos2::new(mid_x, rect.min.y);
+        let rot_pos = Pos2::new(mid_x, rect.min.y - ROTATE_STEM_PT as f32);
+        painter.line_segment([top_mid, rot_pos], Stroke::new(1.2, cyan));
+        let rot_hot = hovered == Some(TransformHandle::Rotate);
+        painter.circle_filled(rot_pos, if rot_hot { 6.0 } else { 5.0 }, if rot_hot { cyan } else { handle_fill });
+        painter.circle_stroke(rot_pos, if rot_hot { 6.0 } else { 5.0 }, Stroke::new(1.5, cyan));
+
+        // 4 Corner handles (Uniform Resize)
+        let corners = [
+            (TransformHandle::CornerNW, rect.left_top()),
+            (TransformHandle::CornerNE, rect.right_top()),
+            (TransformHandle::CornerSE, rect.right_bottom()),
+            (TransformHandle::CornerSW, rect.left_bottom()),
+        ];
+        for (h, pos) in corners {
+            let hot = hovered == Some(h);
+            let sz = if hot { 9.5 } else { 8.0 };
+            let r = Rect::from_center_size(pos, Vec2::splat(sz));
+            painter.rect_filled(r, 1.5, if hot { cyan } else { handle_fill });
+            painter.rect_stroke(r, 1.5, Stroke::new(1.5, cyan), egui::StrokeKind::Middle);
+        }
+
+        // 4 Side handles (Stretch X / Y)
+        let edges = [
+            (TransformHandle::EdgeN, Pos2::new(mid_x, rect.min.y), Vec2::new(14.0, 5.5)),
+            (TransformHandle::EdgeS, Pos2::new(mid_x, rect.max.y), Vec2::new(14.0, 5.5)),
+            (TransformHandle::EdgeE, Pos2::new(rect.max.x, mid_y), Vec2::new(5.5, 14.0)),
+            (TransformHandle::EdgeW, Pos2::new(rect.min.x, mid_y), Vec2::new(5.5, 14.0)),
+        ];
+        for (h, pos, size) in edges {
+            let hot = hovered == Some(h);
+            let r = Rect::from_center_size(pos, if hot { size + Vec2::splat(1.5) } else { size });
+            painter.rect_filled(r, 2.5, if hot { cyan } else { handle_fill });
+            painter.rect_stroke(r, 2.5, Stroke::new(1.4, cyan), egui::StrokeKind::Middle);
+        }
+
+        // 3. Floating Selection Action Bar (Recolor · Duplicate · Delete)
+        let vp_pt = Vec2::new(
+            self.camera.viewport.x as f32 / sf,
+            self.camera.viewport.y as f32 / sf,
+        );
+        let bar_w = 296.0f32;
+        let bar_x = (mid_x - bar_w * 0.5).clamp(14.0, (vp_pt.x - bar_w - 14.0).max(14.0));
+        let bar_y = if rect.max.y + 54.0 < vp_pt.y - 34.0 {
+            rect.max.y + 12.0
+        } else {
+            (rect.min.y - ROTATE_STEM_PT as f32 - 48.0).max(60.0)
+        };
+
+        let all_highlighters = self
+            .selection
+            .ids
+            .iter()
+            .all(|&id| self.doc.stroke(id).is_some_and(|s| s.kind == InkKind::Highlighter));
+        let recolor_palette: &[[u8; 4]] = if all_highlighters {
+            &HIGHLIGHTER_COLORS
+        } else {
+            &PEN_COLORS
+        };
+
+        egui::Area::new(egui::Id::unique("etch_selection_bar"))
+            .fixed_pos(Pos2::new(bar_x, bar_y))
+            .show(ctx, |ui| {
+                hud_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                        for &c in recolor_palette {
+                            let sw = color_swatch(ui, c, false)
+                                .on_hover_text("Recolor selection");
+                            if sw.clicked() {
+                                self.recolor_selected(c);
+                                sw.surrender_focus();
+                            }
+                        }
+                        ui.separator();
+                        let dup = ui
+                            .add(pill_button("Dup", false))
+                            .on_hover_text("Duplicate selection (Ctrl+D)");
+                        if dup.clicked() {
+                            self.duplicate_selected();
+                            dup.surrender_focus();
+                        }
+                        let del = ui
+                            .add(pill_button("Del", false))
+                            .on_hover_text("Delete selection (Del / Backspace)");
+                        if del.clicked() {
+                            self.delete_selected();
+                            del.surrender_focus();
+                        }
+                    });
+                });
+            });
     }
 
     /// Builds the HUD, syncs ink to the GPU, and renders either to the swapchain or a PNG.
@@ -621,12 +1305,23 @@ impl EtchApp {
         renderer.sync_document(&mut self.doc, &self.camera);
 
         let live: Option<InkStroke> = self.builder.as_ref().map(|b| b.preview());
+        let (hidden_ids, preview_strokes): (&HashSet<u64>, &[InkStroke]) =
+            if let Some(t) = &self.transform {
+                (&t.hidden_ids, &t.preview)
+            } else if let Some(e) = &self.eraser {
+                (&e.hidden_ids, &e.preview)
+            } else {
+                (&self.empty_hidden, &[])
+            };
+
         let scene = Scene {
             camera: &self.camera,
             scale_factor: self.scale_factor,
             grid_enabled: self.grid_enabled,
             doc: &self.doc,
             live: live.as_ref(),
+            hidden_ids,
+            preview_strokes,
         };
 
         if let Some(path) = png_path {
@@ -694,7 +1389,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 self.cursor_pos = Some(current);
                 self.last_cursor_pos = Some(current);
                 forward_move_to_egui(&mut self.egui_state);
-                if entered {
+                if entered || (self.tool == ActiveTool::Lasso && !self.selection.is_empty()) {
                     self.update_cursor_icon();
                 }
 
@@ -730,12 +1425,8 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                     self.active_touch_id = Some(event.id as u64);
                     if event.barrel {
                         self.drag_action = DragAction::Pan;
-                    } else if self.is_zoom_drag_modifier_active() {
-                        self.drag_action = DragAction::zoom(current);
-                    } else if self.is_pan_active() {
-                        self.drag_action = DragAction::Pan;
                     } else {
-                        self.begin_stroke(current);
+                        self.begin_primary_action(current);
                     }
                 }
                 self.update_cursor_icon();
@@ -754,28 +1445,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
 
                 if self.active_touch_id == Some(event.id as u64) {
-                    match self.drag_action {
-                        DragAction::Ink => {
-                            let world = self.camera.screen_to_world(current);
-                            if let Some(builder) = &mut self.builder {
-                                builder.push(world);
-                            }
-                        }
-                        DragAction::Pan => {
-                            self.camera.pan_by_screen_delta(delta);
-                            if self.space_held {
-                                self.space_panned = true;
-                            }
-                        }
-                        DragAction::Zoom { .. } => {
-                            if let Some(anchor) = self.drag_action.zoom_anchor() {
-                                let zoom_factor =
-                                    (-delta.y * 0.006 / self.scale_factor.max(1.0)).exp();
-                                self.camera.zoom_at(anchor, zoom_factor);
-                            }
-                        }
-                        DragAction::None => {}
-                    }
+                    self.move_primary_action(current, delta);
                 }
                 self.request_redraw();
             }
@@ -793,16 +1463,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
 
                 if self.active_touch_id == Some(event.id as u64) {
                     self.active_touch_id = None;
-                    if self.drag_action == DragAction::Ink {
-                        if event.phase == PenPhase::Up
-                            && let Some(builder) = &mut self.builder
-                        {
-                            builder.push(self.camera.screen_to_world(current));
-                        }
-                        self.finish_stroke();
-                    } else if self.drag_action != DragAction::None {
-                        self.drag_action = DragAction::None;
-                    }
+                    self.end_primary_action(Some(current), event.phase == PenPhase::Cancel);
                     self.update_cursor_icon();
                     self.request_redraw();
                 }
@@ -853,8 +1514,26 @@ impl ApplicationHandler<PenEvent> for EtchApp {
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
 
-        if self.startup.demo {
+        if self.startup.demo || self.startup.demo_m2 {
             add_demo_strokes(&mut self.doc);
+        }
+        if self.startup.demo_m2 {
+            // Demonstrate slice-eraser cleanly splitting the top wavy stroke + lasso transform box.
+            let mut slice = EraserSession::begin(
+                EraserMode::Slice,
+                22.0,
+                DVec2::new(-220.0, -240.0),
+                &self.doc,
+            );
+            slice.step(DVec2::new(-220.0, -110.0), &self.doc);
+            slice.commit(&mut self.doc);
+
+            let selected = select_by_box(
+                &self.doc,
+                Aabb::from_corners(DVec2::new(120.0, -80.0), DVec2::new(660.0, 320.0)),
+            );
+            self.tool = ActiveTool::Lasso;
+            self.selection.set(selected, &self.doc);
         }
         if self.startup.stress > 0 {
             self.doc.generate_stress(DVec2::ZERO, self.startup.stress);
@@ -910,8 +1589,8 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 self.request_redraw();
             }
             WindowEvent::Focused(false) => {
-                // Never leave a half-drawn stroke or a stuck spring-pan when alt-tabbing away.
-                self.finish_stroke();
+                // Never leave a half-drawn stroke, drag, or stuck spring-pan when alt-tabbing away.
+                self.end_primary_action(None, true);
                 self.active_touch_id = None;
                 self.pen_down_on_ui = false;
                 self.space_held = false;
@@ -982,6 +1661,23 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                                 self.redo();
                             }
                         }
+                        KeyCode::KeyD if ctrl && pressed && !event.repeat => {
+                            self.duplicate_selected();
+                        }
+                        KeyCode::Delete | KeyCode::Backspace if pressed && !event.repeat => {
+                            self.delete_selected();
+                        }
+                        KeyCode::Escape if pressed && !event.repeat => {
+                            if !self.selection.is_empty() {
+                                self.selection.clear();
+                                self.update_cursor_icon();
+                                self.request_redraw();
+                            } else if self.pan_mode_toggled {
+                                self.pan_mode_toggled = false;
+                                self.update_cursor_icon();
+                                self.request_redraw();
+                            }
+                        }
                         KeyCode::KeyZ => {
                             if self.zoom_key_held != pressed {
                                 self.zoom_key_held = pressed;
@@ -990,10 +1686,16 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                             }
                         }
                         KeyCode::KeyP if pressed && !event.repeat => {
-                            self.select_tool(InkKind::Pen);
+                            self.select_tool(ActiveTool::Pen);
                         }
                         KeyCode::KeyM if pressed && !event.repeat => {
-                            self.select_tool(InkKind::Highlighter);
+                            self.select_tool(ActiveTool::Highlighter);
+                        }
+                        KeyCode::KeyL | KeyCode::KeyS if pressed && !event.repeat => {
+                            self.select_tool(ActiveTool::Lasso);
+                        }
+                        KeyCode::KeyE if pressed && !event.repeat => {
+                            self.select_tool(ActiveTool::Eraser);
                         }
                         KeyCode::BracketLeft if pressed => self.scale_width(1.0 / 1.15),
                         KeyCode::BracketRight if pressed => self.scale_width(1.15),
@@ -1030,7 +1732,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                             self.show_hints = !self.show_hints;
                             self.request_redraw();
                         }
-                        KeyCode::F9 if pressed && !event.repeat && self.builder.is_none() => {
+                        KeyCode::F9 if pressed && !event.repeat && !self.is_busy_editing() => {
                             // Stress test: 50k handwriting-like strokes (undoable as one step).
                             let t = Instant::now();
                             self.doc.generate_stress(self.camera.center, 50_000);
@@ -1062,13 +1764,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
 
                         if self.drag_action == DragAction::None {
                             self.active_touch_id = Some(touch.id);
-                            if self.is_zoom_drag_modifier_active() {
-                                self.drag_action = DragAction::zoom(current);
-                            } else if self.is_pan_active() {
-                                self.drag_action = DragAction::Pan;
-                            } else {
-                                self.begin_stroke(current);
-                            }
+                            self.begin_primary_action(current);
                         }
                         self.update_cursor_icon();
                         self.request_redraw();
@@ -1084,28 +1780,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                         }
 
                         if self.active_touch_id == Some(touch.id) {
-                            match self.drag_action {
-                                DragAction::Ink => {
-                                    let world = self.camera.screen_to_world(current);
-                                    if let Some(builder) = &mut self.builder {
-                                        builder.push(world);
-                                    }
-                                }
-                                DragAction::Pan => {
-                                    self.camera.pan_by_screen_delta(delta);
-                                    if self.space_held {
-                                        self.space_panned = true;
-                                    }
-                                }
-                                DragAction::Zoom { .. } => {
-                                    if let Some(anchor) = self.drag_action.zoom_anchor() {
-                                        let zoom_factor =
-                                            (-delta.y * 0.006 / self.scale_factor.max(1.0)).exp();
-                                        self.camera.zoom_at(anchor, zoom_factor);
-                                    }
-                                }
-                                DragAction::None => {}
-                            }
+                            self.move_primary_action(current, delta);
                         } else if self.drag_action == DragAction::None && self.space_held {
                             // Pen hovering while holding Space / barrel button: spring-pan.
                             let origin = *self.space_press_origin.get_or_insert(current);
@@ -1127,16 +1802,10 @@ impl ApplicationHandler<PenEvent> for EtchApp {
 
                         if self.active_touch_id == Some(touch.id) {
                             self.active_touch_id = None;
-                            if self.drag_action == DragAction::Ink {
-                                if touch.phase == TouchPhase::Ended
-                                    && let Some(builder) = &mut self.builder
-                                {
-                                    builder.push(self.camera.screen_to_world(current));
-                                }
-                                self.finish_stroke();
-                            } else if self.drag_action != DragAction::None {
-                                self.drag_action = DragAction::None;
-                            }
+                            self.end_primary_action(
+                                Some(current),
+                                touch.phase == TouchPhase::Cancelled,
+                            );
                             self.update_cursor_icon();
                             self.request_redraw();
                         }
@@ -1153,8 +1822,14 @@ impl ApplicationHandler<PenEvent> for EtchApp {
 
                 match state {
                     ElementState::Pressed => {
-                        if self.drag_action == DragAction::Ink {
-                            return; // ignore extra buttons while the pen is down
+                        if matches!(
+                            self.drag_action,
+                            DragAction::Ink
+                                | DragAction::Lasso
+                                | DragAction::Transform
+                                | DragAction::Erase
+                        ) {
+                            return; // ignore extra buttons while an edit drag is active
                         }
                         let cursor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
                         self.last_cursor_pos = Some(cursor);
@@ -1165,13 +1840,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                                 self.drag_action = DragAction::Pan;
                             }
                             MouseButton::Left => {
-                                if self.is_zoom_drag_modifier_active() {
-                                    self.drag_action = DragAction::zoom(cursor);
-                                } else if self.is_pan_active() {
-                                    self.drag_action = DragAction::Pan;
-                                } else {
-                                    self.begin_stroke(cursor);
-                                }
+                                self.begin_primary_action(cursor);
                             }
                             _ => {}
                         }
@@ -1179,9 +1848,15 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                         self.request_redraw();
                     }
                     ElementState::Released => {
-                        if self.drag_action == DragAction::Ink {
+                        if matches!(
+                            self.drag_action,
+                            DragAction::Ink
+                                | DragAction::Lasso
+                                | DragAction::Transform
+                                | DragAction::Erase
+                        ) {
                             if button == MouseButton::Left {
-                                self.finish_stroke();
+                                self.end_primary_action(self.cursor_pos, false);
                                 self.update_cursor_icon();
                                 self.request_redraw();
                             }
@@ -1204,45 +1879,28 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 let entered = self.cursor_pos.is_none();
                 self.cursor_pos = Some(current);
                 self.last_cursor_pos = Some(current);
-                if entered {
+                if entered
+                    || (self.drag_action == DragAction::None
+                        && self.tool == ActiveTool::Lasso
+                        && !self.selection.is_empty())
+                {
                     self.update_cursor_icon();
                 }
 
-                match self.drag_action {
-                    DragAction::Ink => {
-                        let world = self.camera.screen_to_world(current);
-                        if let Some(builder) = &mut self.builder {
-                            builder.push(world);
-                        }
-                    }
-                    DragAction::Pan => {
+                if self.drag_action != DragAction::None {
+                    self.move_primary_action(current, delta);
+                } else if self.space_held {
+                    // Spring-loaded hover-pan: hold Space (e.g. Huion pen barrel button)
+                    // and glide the pen without even touching the tablet surface!
+                    let origin = *self.space_press_origin.get_or_insert(current);
+                    let deadzone = 4.0 * self.scale_factor.max(1.0);
+                    if self.space_panned {
                         self.camera.pan_by_screen_delta(delta);
-                        if self.space_held {
-                            self.space_panned = true;
-                        }
-                    }
-                    DragAction::Zoom { .. } => {
-                        if let Some(anchor) = self.drag_action.zoom_anchor() {
-                            // Dragging up zooms in, dragging down zooms out (smooth exponential).
-                            let zoom_factor = (-delta.y * 0.006 / self.scale_factor.max(1.0)).exp();
-                            self.camera.zoom_at(anchor, zoom_factor);
-                        }
-                    }
-                    DragAction::None => {
-                        // Spring-loaded hover-pan: hold Space (e.g. Huion pen barrel button)
-                        // and glide the pen without even touching the tablet surface!
-                        if self.space_held {
-                            let origin = *self.space_press_origin.get_or_insert(current);
-                            let deadzone = 4.0 * self.scale_factor.max(1.0);
-                            if self.space_panned {
-                                self.camera.pan_by_screen_delta(delta);
-                            } else if (current - origin).length() > deadzone {
-                                self.space_panned = true;
-                                // Apply full delta from press origin so there's zero lost motion.
-                                self.camera.pan_by_screen_delta(current - origin);
-                                self.update_cursor_icon();
-                            }
-                        }
+                    } else if (current - origin).length() > deadzone {
+                        self.space_panned = true;
+                        // Apply full delta from press origin so there's zero lost motion.
+                        self.camera.pan_by_screen_delta(current - origin);
+                        self.update_cursor_icon();
                     }
                 }
 

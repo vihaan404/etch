@@ -1,8 +1,10 @@
 mod app;
 mod camera;
 mod document;
+mod eraser;
 mod ink;
 mod renderer;
+mod selection;
 mod stroke_gpu;
 mod win_pen;
 
@@ -23,6 +25,7 @@ fn main() {
         match arg.as_str() {
             "--screenshot" => opts.screenshot_path = args.next().map(std::path::PathBuf::from),
             "--demo" => opts.demo = true,
+            "--demo-m2" => opts.demo_m2 = true,
             "--stress" => opts.stress = args.next().and_then(|n| n.parse().ok()).unwrap_or(50_000),
             "--zoom" => opts.zoom_percent = args.next().and_then(|z| z.parse().ok()),
             _ => {}
