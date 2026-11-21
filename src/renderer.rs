@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -7,6 +8,14 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::camera::Camera;
+use crate::document::{DocChange, Document};
+use crate::ink::{Aabb, InkKind, Stroke};
+use crate::stroke_gpu::{InkBuffer, merge_ranges};
+
+/// When the camera drifts this far (world units) from the GPU render origin, all ink buffers are
+/// re-encoded relative to a new origin so f32 vertex precision never degrades.
+const REBASE_DISTANCE: f64 = 65_536.0;
+const HIGHLIGHT_LAYER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Uniform buffer layout matching `src/shaders/grid.wgsl`.
 #[repr(C)]
@@ -43,7 +52,6 @@ impl GridUniforms {
 
         // Smoothly fade minor dots in [min_px, 4 * min_px] so zoom transitions never pop.
         let t = ((minor_step_px - min_px) / ((SUBDIV - 1.0) * min_px)).clamp(0.0, 1.0);
-        // Smoothstep curve for gentle visual fade.
         let minor_fade = (t * t * (3.0 - 2.0 * t)) as f32;
 
         // Compute modular offsets in f64 so distant world coordinates have zero f32 drift.
@@ -82,6 +90,40 @@ impl GridUniforms {
     }
 }
 
+/// Uniform buffer layout matching `src/shaders/stroke.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct StrokeUniforms {
+    center_rel: [f32; 2],
+    viewport: [f32; 2],
+    zoom: f32,
+    min_radius_px: f32,
+    _pad: [f32; 2],
+}
+
+/// Everything the renderer needs to draw one frame.
+pub struct Scene<'a> {
+    pub camera: &'a Camera,
+    pub scale_factor: f64,
+    pub grid_enabled: bool,
+    pub doc: &'a Document,
+    pub live: Option<&'a Stroke>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InkStats {
+    pub visible_strokes: usize,
+    pub draw_calls: usize,
+    pub gpu_points: usize,
+}
+
+#[derive(Default)]
+struct DrawLists {
+    pen: Vec<Range<u32>>,
+    highlight: Vec<Range<u32>>,
+    live: Option<(InkKind, Range<u32>)>,
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -95,6 +137,25 @@ pub struct Renderer {
     grid_uniform_buffer: wgpu::Buffer,
     grid_bind_group: wgpu::BindGroup,
 
+    // Ink
+    stroke_uniform_buffer: wgpu::Buffer,
+    stroke_bind_group: wgpu::BindGroup,
+    points_layout: wgpu::BindGroupLayout,
+    pen_pipeline: wgpu::RenderPipeline,
+    highlight_pipeline: wgpu::RenderPipeline,
+    ink_pen: InkBuffer,
+    ink_highlight: InkBuffer,
+    ink_live: InkBuffer,
+    render_origin: DVec2,
+    visible_scratch: Vec<u64>,
+    stats: InkStats,
+
+    // Highlighter layer (MAX-blended offscreen target, composited behind ink)
+    composite_layout: wgpu::BindGroupLayout,
+    composite_pipeline: wgpu::RenderPipeline,
+    highlight_view: wgpu::TextureView,
+    composite_bind_group: wgpu::BindGroup,
+
     egui_renderer: egui_wgpu::Renderer,
 }
 
@@ -104,7 +165,6 @@ impl Renderer {
         let width = size.width.max(1);
         let height = size.height.max(1);
 
-        // Prefer native DX12 / Vulkan on Windows for minimum latency.
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
             Box::new(window.clone()),
         ));
@@ -125,10 +185,21 @@ impl Renderer {
         let adapter_name = adapter_info.name.clone();
         let backend_name = format!("{:?}", adapter_info.backend);
 
+        // Ask for the adapter's full storage-buffer size so huge mindmaps fit in one ink buffer.
+        let adapter_limits = adapter.limits();
+        let required_limits = wgpu::Limits {
+            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+            max_buffer_size: adapter_limits.max_buffer_size,
+            ..wgpu::Limits::default()
+        };
+        let max_binding_bytes = required_limits
+            .max_storage_buffer_binding_size
+            .min(required_limits.max_buffer_size);
+
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("etch_device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            required_limits,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -136,7 +207,6 @@ impl Renderer {
         .expect("failed to request wgpu device");
 
         let caps = surface.get_capabilities(&adapter);
-        // Prefer standard non-sRGB or sRGB format supported by egui-wgpu cleanly.
         let surface_format = caps
             .formats
             .iter()
@@ -164,34 +234,19 @@ impl Renderer {
         };
         surface.configure(&device, &config);
 
-        // Grid shader & pipeline.
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        // ---------------------------------------------------------------- Grid
+        let grid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("etch_grid_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/grid.wgsl").into()),
         });
 
-        let initial_uniforms = GridUniforms::zeroed();
         let grid_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("etch_grid_uniforms"),
-            contents: bytemuck::bytes_of(&initial_uniforms),
+            contents: bytemuck::bytes_of(&GridUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let grid_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("etch_grid_bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-
+        let grid_bind_group_layout = uniform_layout(&device, "etch_grid_bgl", wgpu::ShaderStages::FRAGMENT);
         let grid_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("etch_grid_bg"),
             layout: &grid_bind_group_layout,
@@ -201,40 +256,141 @@ impl Renderer {
             }],
         });
 
-        let grid_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("etch_grid_pipeline_layout"),
-            bind_group_layouts: &[Some(&grid_bind_group_layout)],
+        let grid_pipeline = fullscreen_pipeline(
+            &device,
+            "etch_grid_pipeline",
+            &grid_shader,
+            &grid_bind_group_layout,
+            surface_format,
+            wgpu::BlendState::REPLACE,
+        );
+
+        // ---------------------------------------------------------------- Ink
+        let stroke_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("etch_stroke_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/stroke.wgsl").into()),
+        });
+
+        let stroke_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("etch_stroke_uniforms"),
+            contents: bytemuck::bytes_of(&StrokeUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let stroke_uniform_layout = uniform_layout(&device, "etch_stroke_bgl", wgpu::ShaderStages::VERTEX);
+        let stroke_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("etch_stroke_bg"),
+            layout: &stroke_uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: stroke_uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let points_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("etch_points_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let stroke_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("etch_stroke_pipeline_layout"),
+            bind_group_layouts: &[Some(&stroke_uniform_layout), Some(&points_layout)],
             immediate_size: 0,
         });
 
-        let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("etch_grid_pipeline"),
-            layout: Some(&grid_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+        let make_stroke_pipeline = |label: &str, fs: &str, format: wgpu::TextureFormat, blend: wgpu::BlendState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&stroke_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &stroke_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &stroke_shader,
+                    entry_point: Some(fs),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let pen_pipeline = make_stroke_pipeline(
+            "etch_pen_pipeline",
+            "fs_pen",
+            surface_format,
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+        let max_blend = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Max,
+        };
+        let highlight_pipeline = make_stroke_pipeline(
+            "etch_highlight_pipeline",
+            "fs_highlight",
+            HIGHLIGHT_LAYER_FORMAT,
+            wgpu::BlendState {
+                color: max_blend,
+                alpha: max_blend,
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
+        );
+
+        let ink_pen = InkBuffer::new(&device, &points_layout, "etch_ink_pen", max_binding_bytes);
+        let ink_highlight =
+            InkBuffer::new(&device, &points_layout, "etch_ink_highlight", max_binding_bytes);
+        let ink_live = InkBuffer::new(&device, &points_layout, "etch_ink_live", max_binding_bytes);
+
+        // ---------------------------------------------------------------- Highlighter composite
+        let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("etch_composite_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/composite.wgsl").into()),
         });
+        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("etch_composite_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let composite_pipeline = fullscreen_pipeline(
+            &device,
+            "etch_composite_pipeline",
+            &composite_shader,
+            &composite_layout,
+            surface_format,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
+        let (highlight_view, composite_bind_group) =
+            create_highlight_layer(&device, &composite_layout, width, height);
 
         let egui_renderer = egui_wgpu::Renderer::new(
             &device,
@@ -253,12 +409,31 @@ impl Renderer {
             grid_pipeline,
             grid_uniform_buffer,
             grid_bind_group,
+            stroke_uniform_buffer,
+            stroke_bind_group,
+            points_layout,
+            pen_pipeline,
+            highlight_pipeline,
+            ink_pen,
+            ink_highlight,
+            ink_live,
+            render_origin: DVec2::ZERO,
+            visible_scratch: Vec::new(),
+            stats: InkStats::default(),
+            composite_layout,
+            composite_pipeline,
+            highlight_view,
+            composite_bind_group,
             egui_renderer,
         }
     }
 
     pub fn gpu_label(&self) -> String {
         format!("{} ({})", self.adapter_name, self.backend_name)
+    }
+
+    pub fn stats(&self) -> InkStats {
+        self.stats
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -270,84 +445,151 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        let (view, bg) = create_highlight_layer(&self.device, &self.composite_layout, width, height);
+        self.highlight_view = view;
+        self.composite_bind_group = bg;
     }
 
-    pub fn render(
-        &mut self,
-        camera: &Camera,
-        scale_factor: f64,
-        grid_enabled: bool,
-        egui_ctx: &egui::Context,
-        mut full_output: egui::FullOutput,
-    ) -> Result<(), wgpu::CurrentSurfaceTexture> {
-        // Always apply texture uploads immediately so font/UI atlas updates are never lost
-        // even if the window is minimized or the swapchain needs reconfiguration.
-        for (id, image_deltas) in full_output.textures_delta.set.drain() {
-            for image_delta in &image_deltas {
-                self.egui_renderer
-                    .update_texture(&self.device, &self.queue, id, image_delta);
-            }
+    fn buffer_for(&mut self, kind: InkKind) -> &mut InkBuffer {
+        match kind {
+            InkKind::Pen => &mut self.ink_pen,
+            InkKind::Highlighter => &mut self.ink_highlight,
         }
-        let textures_to_free: Vec<_> = full_output.textures_delta.free.drain().collect();
-        full_output.textures_delta.clear();
+    }
 
-        if self.size.0 == 0 || self.size.1 == 0 {
-            for id in textures_to_free {
-                self.egui_renderer.free_texture(&id);
+    /// Applies document changes to the GPU ink caches (only new/removed strokes are touched).
+    pub fn sync_document(&mut self, doc: &mut Document, camera: &Camera) {
+        let drift = (camera.center - self.render_origin).abs().max_element();
+        if drift > REBASE_DISTANCE {
+            self.render_origin = camera.center.round();
+            self.ink_pen.clear();
+            self.ink_highlight.clear();
+            let origin = self.render_origin;
+            for stroke in doc.strokes() {
+                self.buffer_for(stroke.kind).push_stroke(stroke, origin);
             }
-            return Ok(());
-        }
-
-        let output = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(tex)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
-            other => {
-                for id in textures_to_free {
-                    self.egui_renderer.free_texture(&id);
+            doc.clear_changes();
+        } else {
+            let origin = self.render_origin;
+            for change in doc.take_changes() {
+                match change {
+                    DocChange::Added(id) => {
+                        if let Some(stroke) = doc.stroke(id) {
+                            self.buffer_for(stroke.kind).push_stroke(stroke, origin);
+                        }
+                    }
+                    DocChange::Removed(id) => {
+                        if !self.ink_pen.remove(id) {
+                            self.ink_highlight.remove(id);
+                        }
+                    }
                 }
-                return Err(other);
             }
-        };
+        }
+        self.ink_pen.flush(&self.device, &self.queue, &self.points_layout);
+        self.ink_highlight
+            .flush(&self.device, &self.queue, &self.points_layout);
+    }
 
-        let view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+    /// Uploads per-frame uniforms + live stroke and computes culled draw ranges.
+    fn prepare(&mut self, scene: &Scene) -> DrawLists {
+        let cam = scene.camera;
 
-        // Update infinite dot-grid uniforms.
-        let uniforms = GridUniforms::from_camera(camera, scale_factor, grid_enabled);
+        let grid = GridUniforms::from_camera(cam, scene.scale_factor, scene.grid_enabled);
         self.queue
-            .write_buffer(&self.grid_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+            .write_buffer(&self.grid_uniform_buffer, 0, bytemuck::bytes_of(&grid));
 
-        // Update egui vertex buffers.
-        let screen_descriptor = ScreenDescriptor {
-            size_in_pixels: [self.config.width, self.config.height],
-            pixels_per_point: scale_factor as f32,
+        let center_rel = cam.center - self.render_origin;
+        let stroke_uniforms = StrokeUniforms {
+            center_rel: [center_rel.x as f32, center_rel.y as f32],
+            viewport: [cam.viewport.x as f32, cam.viewport.y as f32],
+            zoom: cam.zoom as f32,
+            min_radius_px: (0.6 * scene.scale_factor.max(1.0)) as f32,
+            _pad: [0.0; 2],
         };
-
-        let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("etch_frame_encoder"),
-            });
-
-        let egui_cmd_buffers = self.egui_renderer.update_buffers(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &paint_jobs,
-            &screen_descriptor,
+        self.queue.write_buffer(
+            &self.stroke_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&stroke_uniforms),
         );
 
-        {
-            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("etch_main_pass"),
+        // Viewport culling via the document R-tree.
+        let mut lists = DrawLists::default();
+        let view = Aabb::from_corners(cam.screen_to_world(DVec2::ZERO), cam.screen_to_world(cam.viewport))
+            .expand(2.0 / cam.zoom);
+        let doc_bounds = scene.doc.bounds();
+        let visible_strokes;
+        if doc_bounds.is_empty() {
+            visible_strokes = 0;
+        } else if view.contains(&doc_bounds) {
+            // Whole map on screen: skip the query, draw each layer in one call.
+            visible_strokes = scene.doc.len();
+            lists.pen.extend(self.ink_pen.full_range());
+            lists.highlight.extend(self.ink_highlight.full_range());
+        } else {
+            let mut ids = std::mem::take(&mut self.visible_scratch);
+            scene.doc.query_visible(view, &mut ids);
+            visible_strokes = ids.len();
+            let mut pen = Vec::with_capacity(ids.len());
+            let mut hl = Vec::new();
+            for &id in &ids {
+                if let Some(r) = self.ink_pen.segment_range(id) {
+                    pen.push(r);
+                } else if let Some(r) = self.ink_highlight.segment_range(id) {
+                    hl.push(r);
+                }
+            }
+            lists.pen = merge_ranges(pen);
+            lists.highlight = merge_ranges(hl);
+            self.visible_scratch = ids;
+        }
+
+        // Live (in-progress) stroke: tiny buffer rewritten every frame.
+        self.ink_live.clear();
+        if let Some(live) = scene.live {
+            self.ink_live.push_stroke(live, self.render_origin);
+            if let Some(r) = self.ink_live.full_range() {
+                lists.live = Some((live.kind, r));
+            }
+        }
+        self.ink_live
+            .flush(&self.device, &self.queue, &self.points_layout);
+
+        self.stats = InkStats {
+            visible_strokes,
+            draw_calls: lists.pen.len() + lists.highlight.len() + usize::from(lists.live.is_some()),
+            gpu_points: self.ink_pen.point_count() + self.ink_highlight.point_count(),
+        };
+        lists
+    }
+
+    fn encode(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        lists: &DrawLists,
+        paint_jobs: &[egui::ClippedPrimitive],
+        screen_descriptor: &ScreenDescriptor,
+    ) {
+        let live_hl = match &lists.live {
+            Some((InkKind::Highlighter, r)) => Some(r.clone()),
+            _ => None,
+        };
+        let live_pen = match &lists.live {
+            Some((InkKind::Pen, r)) => Some(r.clone()),
+            _ => None,
+        };
+        let highlight_active = !lists.highlight.is_empty() || live_hl.is_some();
+
+        // Pass 1: highlighter strokes → offscreen layer (MAX blend, no double-darkening).
+        if highlight_active {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("etch_highlight_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.highlight_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -357,30 +599,157 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-
-            let mut render_pass = render_pass.forget_lifetime();
-
-            // 1. Pitch-black canvas + multi-scale GPU dot grid + origin anchor.
-            render_pass.set_pipeline(&self.grid_pipeline);
-            render_pass.set_bind_group(0, &self.grid_bind_group, &[]);
-            render_pass.draw(0..3, 0..1);
-
-            // 2. Minimal dark HUD & hover reticle.
-            self.egui_renderer
-                .render(&mut render_pass, &paint_jobs, &screen_descriptor);
+            pass.set_pipeline(&self.highlight_pipeline);
+            pass.set_bind_group(0, &self.stroke_bind_group, &[]);
+            if !lists.highlight.is_empty() {
+                pass.set_bind_group(1, self.ink_highlight.bind_group(), &[]);
+                for r in &lists.highlight {
+                    pass.draw(0..6, r.clone());
+                }
+            }
+            if let Some(r) = live_hl {
+                pass.set_bind_group(1, self.ink_live.bind_group(), &[]);
+                pass.draw(0..6, r);
+            }
         }
+
+        // Pass 2: canvas + grid → highlighter composite → ink → HUD.
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("etch_main_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let mut pass = pass.forget_lifetime();
+
+        pass.set_pipeline(&self.grid_pipeline);
+        pass.set_bind_group(0, &self.grid_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+
+        if highlight_active {
+            pass.set_pipeline(&self.composite_pipeline);
+            pass.set_bind_group(0, &self.composite_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        if !lists.pen.is_empty() || live_pen.is_some() {
+            pass.set_pipeline(&self.pen_pipeline);
+            pass.set_bind_group(0, &self.stroke_bind_group, &[]);
+            if !lists.pen.is_empty() {
+                pass.set_bind_group(1, self.ink_pen.bind_group(), &[]);
+                for r in &lists.pen {
+                    pass.draw(0..6, r.clone());
+                }
+            }
+            if let Some(r) = live_pen {
+                pass.set_bind_group(1, self.ink_live.bind_group(), &[]);
+                pass.draw(0..6, r);
+            }
+        }
+
+        self.egui_renderer
+            .render(&mut pass, paint_jobs, screen_descriptor);
+    }
+
+    /// Uploads egui texture deltas immediately; returns textures to free after submission.
+    fn apply_egui_textures(&mut self, full_output: &mut egui::FullOutput) -> Vec<egui::TextureId> {
+        for (id, image_deltas) in full_output.textures_delta.set.drain() {
+            for image_delta in &image_deltas {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, id, image_delta);
+            }
+        }
+        let free: Vec<_> = full_output.textures_delta.free.drain().collect();
+        full_output.textures_delta.clear();
+        free
+    }
+
+    fn render_frame_to(
+        &mut self,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        scene: &Scene,
+        egui_ctx: &egui::Context,
+        full_output: egui::FullOutput,
+        extra: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) {
+        let lists = self.prepare(scene);
+
+        let screen_descriptor = ScreenDescriptor {
+            size_in_pixels: [width, height],
+            pixels_per_point: scene.scale_factor as f32,
+        };
+        let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("etch_frame_encoder"),
+            });
+        let egui_cmd_buffers = self.egui_renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen_descriptor,
+        );
+
+        self.encode(&mut encoder, target, &lists, &paint_jobs, &screen_descriptor);
+        extra(&mut encoder);
 
         self.queue.submit(
             egui_cmd_buffers
                 .into_iter()
                 .chain(std::iter::once(encoder.finish())),
         );
-        self.queue.present(output);
+    }
 
-        for id in textures_to_free {
-            self.egui_renderer.free_texture(&id);
+    pub fn render(
+        &mut self,
+        scene: &Scene,
+        egui_ctx: &egui::Context,
+        mut full_output: egui::FullOutput,
+    ) -> Result<(), wgpu::CurrentSurfaceTexture> {
+        let textures_to_free = self.apply_egui_textures(&mut full_output);
+        let free_all = |r: &mut Self| {
+            for id in &textures_to_free {
+                r.egui_renderer.free_texture(id);
+            }
+        };
+
+        if self.size.0 == 0 || self.size.1 == 0 {
+            free_all(self);
+            return Ok(());
         }
 
+        let output = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            other => {
+                free_all(self);
+                return Err(other);
+            }
+        };
+
+        let view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let (w, h) = (self.config.width, self.config.height);
+        self.render_frame_to(&view, w, h, scene, egui_ctx, full_output, |_| {});
+        self.queue.present(output);
+
+        free_all(self);
         Ok(())
     }
 
@@ -389,23 +758,13 @@ impl Renderer {
     pub fn render_to_png(
         &mut self,
         path: &std::path::Path,
-        camera: &Camera,
-        scale_factor: f64,
-        grid_enabled: bool,
+        scene: &Scene,
         egui_ctx: &egui::Context,
         mut full_output: egui::FullOutput,
     ) -> Result<(), String> {
         let width = self.config.width.max(1);
         let height = self.config.height.max(1);
-
-        for (id, image_deltas) in full_output.textures_delta.set.drain() {
-            for image_delta in &image_deltas {
-                self.egui_renderer
-                    .update_texture(&self.device, &self.queue, id, image_delta);
-            }
-        }
-        let textures_to_free: Vec<_> = full_output.textures_delta.free.drain().collect();
-        full_output.textures_delta.clear();
+        let textures_to_free = self.apply_egui_textures(&mut full_output);
 
         let offscreen = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("etch_screenshot_tex"),
@@ -423,56 +782,6 @@ impl Renderer {
         });
         let view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let uniforms = GridUniforms::from_camera(camera, scale_factor, grid_enabled);
-        self.queue
-            .write_buffer(&self.grid_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-
-        let screen_descriptor = ScreenDescriptor {
-            size_in_pixels: [width, height],
-            pixels_per_point: scale_factor as f32,
-        };
-        let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("etch_screenshot_encoder"),
-            });
-
-        let egui_cmd_buffers = self.egui_renderer.update_buffers(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &paint_jobs,
-            &screen_descriptor,
-        );
-
-        {
-            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("etch_screenshot_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            let mut render_pass = render_pass.forget_lifetime();
-            render_pass.set_pipeline(&self.grid_pipeline);
-            render_pass.set_bind_group(0, &self.grid_bind_group, &[]);
-            render_pass.draw(0..3, 0..1);
-            self.egui_renderer
-                .render(&mut render_pass, &paint_jobs, &screen_descriptor);
-        }
-
         let bytes_per_pixel = 4u32;
         let unpadded_bytes_per_row = width * bytes_per_pixel;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -485,33 +794,29 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &offscreen,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
+        self.render_frame_to(&view, width, height, scene, egui_ctx, full_output, |encoder| {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &offscreen,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
                 },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        self.queue.submit(
-            egui_cmd_buffers
-                .into_iter()
-                .chain(std::iter::once(encoder.finish())),
-        );
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bytes_per_row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        });
 
         let slice = readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -566,4 +871,95 @@ impl Renderer {
 
         Ok(())
     }
+}
+
+fn uniform_layout(device: &wgpu::Device, label: &str, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    })
+}
+
+fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_highlight_layer(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    width: u32,
+    height: u32,
+) -> (wgpu::TextureView, wgpu::BindGroup) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("etch_highlight_layer"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HIGHLIGHT_LAYER_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("etch_composite_bg"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view),
+        }],
+    });
+    (view, bind_group)
 }

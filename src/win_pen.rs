@@ -1,0 +1,256 @@
+//! Native Windows Ink (`WM_POINTER*`) pen handler.
+//!
+//! Why this exists:
+//! `winit 0.30` intercepts `WM_POINTERDOWN/UPDATE/UP` and calls `GetPointerDeviceRects`
+//! on every pen packet. For screenless tablet drivers (Huion, Wacom, XP-Pen),
+//! `GetPointerDeviceRects` often returns `FALSE`, causing `winit` to silently drop every
+//! pen event while STILL returning `0` (suppressing Windows' mouse fallback).
+//!
+//! By subclassing our window and handling `PT_PEN` directly:
+//! - We read the full 200–300Hz `GetPointerPenInfoHistory` queue.
+//! - We use sub-pixel himetric coordinates when `GetPointerDeviceRects` succeeds and
+//!   automatically fall back to `ptPixelLocation` when it fails.
+//! - Non-pen events (mouse, touch, keyboard) pass untouched to `winit`.
+
+#[cfg(not(windows))]
+use winit::event_loop::EventLoopProxy;
+#[cfg(not(windows))]
+use winit::window::Window;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PenPhase {
+    Hover,
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PenEvent {
+    pub id: u32,
+    pub phase: PenPhase,
+    /// Client-area physical pixels.
+    pub x: f64,
+    pub y: f64,
+    /// Normalized pen pressure in `0.0..=1.0` (1.0 if unavailable).
+    #[allow(dead_code)]
+    pub pressure: f32,
+    /// True if the pen's secondary (barrel) button is held.
+    pub barrel: bool,
+}
+
+#[cfg(not(windows))]
+pub fn install(_window: &Window, _proxy: EventLoopProxy<PenEvent>) {}
+
+#[cfg(windows)]
+pub use imp::install;
+
+#[cfg(windows)]
+mod imp {
+    use std::mem::MaybeUninit;
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::Input::Pointer::{
+        GetPointerDeviceRects, GetPointerInfo, GetPointerPenInfo, GetPointerPenInfoHistory,
+        POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
+        POINTER_FLAG_SECONDBUTTON, POINTER_FLAG_UP, POINTER_INFO, POINTER_PEN_INFO,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, GWLP_WNDPROC, PT_PEN, SetWindowLongPtrW, WM_POINTERCAPTURECHANGED,
+        WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WNDPROC,
+    };
+    use winit::event_loop::EventLoopProxy;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+
+    use super::{PenEvent, PenPhase};
+
+    struct HookState {
+        orig_proc: WNDPROC,
+        proxy: EventLoopProxy<PenEvent>,
+    }
+
+    // Etch has a single main window; OnceLock gives lock-free reads inside WndProc.
+    static HOOK: OnceLock<HookState> = OnceLock::new();
+
+    pub fn install(window: &Window, proxy: EventLoopProxy<PenEvent>) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win32.hwnd.get() as HWND;
+
+        unsafe {
+            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, pen_wndproc as *const () as isize);
+            if prev != 0 {
+                let orig_proc: WNDPROC = std::mem::transmute(prev);
+                let _ = HOOK.set(HookState { orig_proc, proxy });
+            }
+        }
+    }
+
+    fn pointer_to_client(hwnd: HWND, info: &POINTER_INFO) -> Option<(f64, f64)> {
+        // Prefer sub-pixel himetric conversion when the tablet driver supports GetPointerDeviceRects.
+        let mut dev_rect = MaybeUninit::<RECT>::uninit();
+        let mut disp_rect = MaybeUninit::<RECT>::uninit();
+        let ok = unsafe {
+            GetPointerDeviceRects(
+                info.sourceDevice,
+                dev_rect.as_mut_ptr(),
+                disp_rect.as_mut_ptr(),
+            )
+        };
+        if ok != 0 {
+            let dev = unsafe { dev_rect.assume_init() };
+            let disp = unsafe { disp_rect.assume_init() };
+            let dev_w = (dev.right - dev.left) as f64;
+            let dev_h = (dev.bottom - dev.top) as f64;
+            if dev_w > 0.0 && dev_h > 0.0 {
+                let sx = disp.left as f64
+                    + (info.ptHimetricLocation.x as f64 - dev.left as f64)
+                        * ((disp.right - disp.left) as f64 / dev_w);
+                let sy = disp.top as f64
+                    + (info.ptHimetricLocation.y as f64 - dev.top as f64)
+                        * ((disp.bottom - disp.top) as f64 / dev_h);
+                let mut pt = POINT {
+                    x: sx.floor() as i32,
+                    y: sy.floor() as i32,
+                };
+                if unsafe { ScreenToClient(hwnd, &mut pt) } != 0 {
+                    return Some((pt.x as f64 + sx.fract(), pt.y as f64 + sy.fract()));
+                }
+            }
+        }
+
+        // Universal fallback (always works for Huion / virtual HID drivers).
+        let mut pt = info.ptPixelLocation;
+        if unsafe { ScreenToClient(hwnd, &mut pt) } != 0 {
+            Some((pt.x as f64, pt.y as f64))
+        } else {
+            None
+        }
+    }
+
+    fn classify_phase(msg: u32, flags: u32, is_latest: bool) -> PenPhase {
+        if (flags & POINTER_FLAG_CANCELED) != 0 || (is_latest && msg == WM_POINTERCAPTURECHANGED) {
+            PenPhase::Cancel
+        } else if (flags & POINTER_FLAG_DOWN) != 0 || (is_latest && msg == WM_POINTERDOWN) {
+            PenPhase::Down
+        } else if (flags & POINTER_FLAG_UP) != 0 || (is_latest && msg == WM_POINTERUP) {
+            PenPhase::Up
+        } else if (flags & POINTER_FLAG_INCONTACT) != 0 {
+            PenPhase::Move
+        } else {
+            PenPhase::Hover
+        }
+    }
+
+    fn handle_pen_message(hwnd: HWND, msg: u32, wparam: WPARAM, proxy: &EventLoopProxy<PenEvent>) -> bool {
+        let pointer_id = (wparam & 0xFFFF) as u32;
+        let mut info = MaybeUninit::<POINTER_INFO>::uninit();
+        if unsafe { GetPointerInfo(pointer_id, info.as_mut_ptr()) } == 0 {
+            return false;
+        }
+        let info = unsafe { info.assume_init() };
+        if info.pointerType != PT_PEN {
+            return false;
+        }
+
+        // Try to pull the full coalesced 200-300Hz history for this frame.
+        let mut count: u32 = 0;
+        let has_history =
+            unsafe { GetPointerPenInfoHistory(pointer_id, &mut count, std::ptr::null_mut()) } != 0
+                && count > 0;
+
+        if has_history {
+            let mut history = vec![MaybeUninit::<POINTER_PEN_INFO>::uninit(); count as usize];
+            if unsafe {
+                GetPointerPenInfoHistory(
+                    pointer_id,
+                    &mut count,
+                    history.as_mut_ptr() as *mut POINTER_PEN_INFO,
+                )
+            } != 0
+                && count > 0
+            {
+                let entries = &history[..count as usize];
+                // History is returned newest-first; replay oldest-first.
+                for (idx, raw) in entries.iter().rev().enumerate() {
+                    let pen = unsafe { raw.assume_init() };
+                    let is_latest = idx + 1 == entries.len();
+                    if let Some((x, y)) = pointer_to_client(hwnd, &pen.pointerInfo) {
+                        let flags = pen.pointerInfo.pointerFlags;
+                        let pressure = if pen.pressure > 0 {
+                            (pen.pressure as f32 / 1024.0).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let _ = proxy.send_event(PenEvent {
+                            id: pointer_id,
+                            phase: classify_phase(msg, flags, is_latest),
+                            x,
+                            y,
+                            pressure,
+                            barrel: (flags & POINTER_FLAG_SECONDBUTTON) != 0,
+                        });
+                    }
+                }
+                return true;
+            }
+        }
+
+        // Single-packet fallback.
+        let mut pen_info = MaybeUninit::<POINTER_PEN_INFO>::uninit();
+        let (pinfo, pressure) = if unsafe { GetPointerPenInfo(pointer_id, pen_info.as_mut_ptr()) } != 0 {
+            let pen = unsafe { pen_info.assume_init() };
+            let p = if pen.pressure > 0 {
+                (pen.pressure as f32 / 1024.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (pen.pointerInfo, p)
+        } else {
+            (info, 1.0)
+        };
+
+        if let Some((x, y)) = pointer_to_client(hwnd, &pinfo) {
+            let flags = pinfo.pointerFlags;
+            let _ = proxy.send_event(PenEvent {
+                id: pointer_id,
+                phase: classify_phase(msg, flags, true),
+                x,
+                y,
+                pressure,
+                barrel: (flags & POINTER_FLAG_SECONDBUTTON) != 0,
+            });
+        }
+        true
+    }
+
+    unsafe extern "system" fn pen_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let Some(state) = HOOK.get() else {
+            return 0;
+        };
+
+        match msg {
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+                if handle_pen_message(hwnd, msg, wparam, &state.proxy) {
+                    return 0;
+                }
+            }
+            _ => {}
+        }
+
+        unsafe { CallWindowProcW(state.orig_proc, hwnd, msg, wparam, lparam) }
+    }
+}

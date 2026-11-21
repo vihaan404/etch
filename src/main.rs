@@ -1,25 +1,42 @@
 mod app;
 mod camera;
+mod document;
+mod ink;
 mod renderer;
+mod stroke_gpu;
+mod win_pen;
 
 use winit::event_loop::{ControlFlow, EventLoop};
 
-use crate::app::EtchApp;
+use crate::app::{EtchApp, StartupOptions};
+use crate::win_pen::PenEvent;
 
 fn main() {
+    // Flags (verification / stress testing):
+    //   --screenshot <path.png>   render offscreen and save a PNG, then exit
+    //   --demo                    load a small demo ink scene
+    //   --stress <n>              load n generated handwriting-like strokes
+    //   --zoom <percent>          initial zoom level
+    let mut opts = StartupOptions::default();
     let mut args = std::env::args().skip(1);
-    let mut screenshot_path = None;
     while let Some(arg) = args.next() {
-        if arg == "--screenshot" {
-            screenshot_path = args.next().map(std::path::PathBuf::from);
+        match arg.as_str() {
+            "--screenshot" => opts.screenshot_path = args.next().map(std::path::PathBuf::from),
+            "--demo" => opts.demo = true,
+            "--stress" => opts.stress = args.next().and_then(|n| n.parse().ok()).unwrap_or(50_000),
+            "--zoom" => opts.zoom_percent = args.next().and_then(|z| z.parse().ok()),
+            _ => {}
         }
     }
 
-    let event_loop = EventLoop::new().expect("failed to create event loop");
+    let event_loop = EventLoop::<PenEvent>::with_user_event()
+        .build()
+        .expect("failed to create event loop");
     // Event-driven: zero idle CPU/GPU usage when you aren't moving the pen,
     // instant sub-frame redraw on every pointer/scroll/key event.
     event_loop.set_control_flow(ControlFlow::Wait);
 
-    let mut app = EtchApp::new(screenshot_path);
+    let proxy = event_loop.create_proxy();
+    let mut app = EtchApp::new(opts, proxy);
     event_loop.run_app(&mut app).expect("event loop error");
 }

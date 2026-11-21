@@ -12,8 +12,17 @@ egui-winit = "0.37"
 glam = "0.30"
 png = "0.18"
 pollster = "0.4"
+rstar = "0.14.0"
 wgpu = "30.0"
 winit = "0.30"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # Keep dependencies fast even in debug builds so wgpu/egui run at full frame rate while developing.
 [profile.dev.package."*"]
