@@ -1,5 +1,7 @@
 use glam::DVec2;
 
+use crate::ink::Aabb;
+
 /// Minimum zoom level (2% — lets you inspect huge GATE mindmaps at a glance).
 pub const MIN_ZOOM: f64 = 0.02;
 /// Maximum zoom level (2000% — crisp detail for tiny subscripts & formulas).
@@ -75,6 +77,22 @@ impl Camera {
         self.zoom = 1.0;
     }
 
+    /// Fits `bounds` cleanly inside the viewport with `padding_frac` margin on each side.
+    pub fn fit_bounds(&mut self, bounds: Aabb, padding_frac: f64) {
+        if bounds.is_empty() {
+            self.reset();
+            return;
+        }
+        let size = bounds.max - bounds.min;
+        let w = size.x.max(40.0);
+        let h = size.y.max(40.0);
+        let pad = padding_frac.clamp(0.0, 0.4);
+        let avail_w = (self.viewport.x * (1.0 - 2.0 * pad)).max(1.0);
+        let avail_h = (self.viewport.y * (1.0 - 2.0 * pad)).max(1.0);
+        self.zoom = (avail_w / w).min(avail_h / h).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.center = (bounds.min + bounds.max) * 0.5;
+    }
+
     /// Human-readable zoom percentage (e.g., `12.0` for 12%, `100.0` for 100%).
     #[inline]
     pub fn zoom_percent(&self) -> f64 {
@@ -146,5 +164,51 @@ mod tests {
 
         cam.zoom_at(center_px, 1e6);
         assert_eq!(cam.zoom, MAX_ZOOM);
+    }
+
+    #[test]
+    fn fit_bounds_empty_resets_camera() {
+        let mut cam = Camera::new(1440, 900);
+        cam.center = DVec2::new(500.0, -300.0);
+        cam.zoom = 2.5;
+        cam.fit_bounds(Aabb::EMPTY, 0.08);
+        assert_eq!(cam.center, DVec2::ZERO);
+        assert_eq!(cam.zoom, 1.0);
+    }
+
+    #[test]
+    fn fit_bounds_centers_and_fits_wide_and_tall_maps() {
+        let mut cam = Camera::new(1440, 900);
+        let wide = Aabb::from_corners(DVec2::new(-1000.0, -100.0), DVec2::new(2000.0, 300.0));
+        cam.fit_bounds(wide, 0.1);
+        assert_eq!(cam.center, DVec2::new(500.0, 100.0));
+        assert!((MIN_ZOOM..=MAX_ZOOM).contains(&cam.zoom));
+        for corner in [
+            wide.min,
+            DVec2::new(wide.max.x, wide.min.y),
+            wide.max,
+            DVec2::new(wide.min.x, wide.max.y),
+        ] {
+            let p = cam.world_to_screen(corner);
+            assert!(p.x >= 1440.0 * 0.1 - 1e-6 && p.x <= 1440.0 * 0.9 + 1e-6);
+            assert!(p.y >= 900.0 * 0.1 - 1e-6 && p.y <= 900.0 * 0.9 + 1e-6);
+        }
+
+        let tall = Aabb::from_corners(DVec2::new(-100.0, -1200.0), DVec2::new(100.0, 1200.0));
+        cam.fit_bounds(tall, 0.08);
+        assert_eq!(cam.center, DVec2::ZERO);
+        let top = cam.world_to_screen(DVec2::new(0.0, -1200.0));
+        let bot = cam.world_to_screen(DVec2::new(0.0, 1200.0));
+        assert!(top.y >= 900.0 * 0.08 - 1e-6);
+        assert!(bot.y <= 900.0 * 0.92 + 1e-6);
+    }
+
+    #[test]
+    fn fit_bounds_single_point_does_not_explode_zoom() {
+        let mut cam = Camera::new(1440, 900);
+        let dot = Aabb::from_corners(DVec2::new(10.0, 20.0), DVec2::new(10.0, 20.0));
+        cam.fit_bounds(dot, 0.1);
+        assert_eq!(cam.center, DVec2::new(10.0, 20.0));
+        assert!(cam.zoom <= MAX_ZOOM && (cam.zoom - 18.0).abs() < 1e-6);
     }
 }

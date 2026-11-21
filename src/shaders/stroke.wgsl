@@ -117,5 +117,6 @@ fn fs_highlight(in: VOut) -> @location(0) vec4<f32> {
     if (cov <= 0.0) {
         discard;
     }
-    return vec4<f32>(in.color.rgb * cov, cov);
+    let a = cov * in.color.a;
+    return vec4<f32>(in.color.rgb * a, a);
 }

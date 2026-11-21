@@ -9,6 +9,7 @@ mod renderer;
 mod selection;
 mod shapes;
 mod stroke_gpu;
+mod ui;
 mod win_pen;
 mod win_touchpad;
 
@@ -31,6 +32,11 @@ fn main() {
             "--demo" => opts.demo = true,
             "--demo-m2" => opts.demo_m2 = true,
             "--demo-m3" => opts.demo_m3 = true,
+            "--wheel" => opts.wheel = Some(true),
+            "--no-wheel" => opts.wheel = Some(false),
+            "--color-picker" => opts.color_picker = true,
+            "--collapsed" => opts.collapsed = true,
+            "--fit" => opts.fit = true,
             "--stress" => opts.stress = args.next().and_then(|n| n.parse().ok()).unwrap_or(50_000),
             "--zoom" => opts.zoom_percent = args.next().and_then(|z| z.parse().ok()),
             _ => {}

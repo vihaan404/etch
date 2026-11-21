@@ -6,7 +6,9 @@ use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
 use glam::DVec2;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::event::{
+    ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowId};
@@ -18,6 +20,7 @@ use crate::images::{
     CanvasImage, ImageData, generate_demo_textbook_card, load_from_clipboard, load_from_path,
 };
 use crate::ink::{Aabb, InkKind, Stroke as InkStroke, StrokeBuilder};
+use crate::raw_touchpad::RawTouchpad;
 use crate::renderer::{Renderer, Scene};
 use crate::selection::{
     BOX_PAD_PT, LassoDrag, LassoMode, ROTATE_STEM_PT, Selection, TransformHandle, TransformSession,
@@ -25,33 +28,23 @@ use crate::selection::{
     select_at_point, select_by_box, select_by_freeform,
 };
 use crate::shapes::{ShapeBuilder, ShapeKind, build_shape_points};
-use crate::raw_touchpad::RawTouchpad;
+use crate::ui::color_wheel::{PICKER_WIDTH, show_color_picker};
+use crate::ui::compact_palette::{
+    COMPACT_PALETTE_WIDTH, CompactPaletteView, show_compact_palette,
+};
+use crate::ui::presets::{
+    COMPACT_PALETTE_COLORS, ERASER_WIDTH_RANGE, HIGHLIGHTER_QUICK_COLORS,
+    HIGHLIGHTER_WIDTH_RANGE, PEN_WIDTH_RANGE, ToolPreset,
+};
+use crate::ui::radial_wheel::{
+    RadialWheelView, WHEEL_DIAMETER, WHEEL_INNER_R, WHEEL_OUTER_R, clamp_wheel_center,
+    show_radial_wheel, wedge_index_at,
+};
+use crate::ui::{ActiveToolKind, ColorPickerAnchor, UiAction, UiState, WheelPopupState};
 use crate::win_pen::{self, PenEvent, PenPhase};
 use crate::win_touchpad::TouchpadController;
 
-/// Dark-canvas pen palette (crisp, high-contrast on #000).
-const PEN_COLORS: [[u8; 4]; 7] = [
-    [245, 247, 250, 255], // paper white
-    [56, 189, 248, 255],  // sky
-    [250, 204, 21, 255],  // amber
-    [251, 113, 133, 255], // rose
-    [74, 222, 128, 255],  // green
-    [192, 132, 252, 255], // violet
-    [251, 146, 60, 255],  // orange
-];
-
-/// Marker palette (rendered at fixed opacity behind ink).
-const HIGHLIGHTER_COLORS: [[u8; 4]; 5] = [
-    [253, 224, 71, 255],  // yellow
-    [134, 239, 172, 255], // green
-    [249, 168, 212, 255], // pink
-    [125, 211, 252, 255], // blue
-    [253, 186, 116, 255], // orange
-];
-
-const PEN_WIDTH_RANGE: (f32, f32) = (0.5, 16.0);
-const HIGHLIGHTER_WIDTH_RANGE: (f32, f32) = (6.0, 64.0);
-const ERASER_WIDTH_RANGE: (f32, f32) = (4.0, 64.0);
+type ActiveTool = ActiveToolKind;
 
 /// Command-line options used for automated verification and stress testing.
 #[derive(Debug, Default, Clone)]
@@ -60,17 +53,12 @@ pub struct StartupOptions {
     pub demo: bool,
     pub demo_m2: bool,
     pub demo_m3: bool,
+    pub wheel: Option<bool>,
+    pub color_picker: bool,
+    pub collapsed: bool,
+    pub fit: bool,
     pub stress: usize,
     pub zoom_percent: Option<f64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveTool {
-    Pen,
-    Highlighter,
-    Shape,
-    Lasso,
-    Eraser,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,10 +98,11 @@ impl DragAction {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ToolSettings {
-    color: [u8; 4],
-    /// Stroke width in logical points at the zoom level where the stroke is drawn.
-    width_pt: f32,
+struct TempToolKey {
+    key: KeyCode,
+    prev_tool: ActiveTool,
+    pressed_at: Instant,
+    used: bool,
 }
 
 pub struct EtchApp {
@@ -128,10 +117,10 @@ pub struct EtchApp {
     // Document & tools
     doc: Document,
     tool: ActiveTool,
-    pen: ToolSettings,
-    highlighter: ToolSettings,
-    smoothing: f32,
+    ui: UiState,
     builder: Option<StrokeBuilder>,
+    temp_tool: Option<TempToolKey>,
+    revert_tool_after_drag: Option<ActiveTool>,
 
     // Selection, transform & eraser state (M2)
     lasso_mode: LassoMode,
@@ -194,16 +183,10 @@ impl EtchApp {
             scale_factor: 1.0,
             doc: Document::new(),
             tool: ActiveTool::Pen,
-            pen: ToolSettings {
-                color: PEN_COLORS[0],
-                width_pt: 2.0,
-            },
-            highlighter: ToolSettings {
-                color: HIGHLIGHTER_COLORS[0],
-                width_pt: 20.0,
-            },
-            smoothing: 0.35,
+            ui: UiState::default(),
             builder: None,
+            temp_tool: None,
+            revert_tool_after_drag: None,
             lasso_mode: LassoMode::Freeform,
             lasso_drag: None,
             selection: Selection::default(),
@@ -258,32 +241,50 @@ impl EtchApp {
         }
     }
 
-    fn settings(&self) -> &ToolSettings {
-        match self.tool {
-            ActiveTool::Highlighter => &self.highlighter,
-            _ => &self.pen,
-        }
+    fn active_preset(&self) -> &ToolPreset {
+        &self.ui.presets[self.ui.active_preset]
     }
 
-    fn settings_mut(&mut self) -> &mut ToolSettings {
-        match self.tool {
-            ActiveTool::Highlighter => &mut self.highlighter,
-            _ => &mut self.pen,
-        }
+    fn active_preset_mut(&mut self) -> &mut ToolPreset {
+        &mut self.ui.presets[self.ui.active_preset]
     }
 
-    fn width_range(&self) -> (f32, f32) {
-        match self.tool {
-            ActiveTool::Pen | ActiveTool::Shape => PEN_WIDTH_RANGE,
-            ActiveTool::Highlighter => HIGHLIGHTER_WIDTH_RANGE,
-            ActiveTool::Eraser => ERASER_WIDTH_RANGE,
-            ActiveTool::Lasso => PEN_WIDTH_RANGE,
+    fn select_preset(&mut self, idx: usize) {
+        let idx = idx.min(self.ui.presets.len() - 1);
+        self.ui.active_preset = idx;
+        let kind = self.ui.presets[idx].kind;
+        match kind {
+            InkKind::Pen => self.ui.last_pen_preset = idx,
+            InkKind::Highlighter => self.ui.last_hl_preset = idx,
         }
+        self.tool = match kind {
+            InkKind::Pen => ActiveTool::Pen,
+            InkKind::Highlighter => ActiveTool::Highlighter,
+        };
+        self.selection.clear();
+        self.pan_mode_toggled = false;
+        self.temp_tool = None;
+        self.revert_tool_after_drag = None;
+        self.update_cursor_icon();
+        self.request_redraw();
     }
 
     fn select_tool(&mut self, tool: ActiveTool) {
         if self.tool != tool && tool != ActiveTool::Lasso {
             self.selection.clear();
+        }
+        match tool {
+            ActiveTool::Pen => {
+                if self.active_preset().kind != InkKind::Pen {
+                    self.ui.active_preset = self.ui.last_pen_preset;
+                }
+            }
+            ActiveTool::Highlighter => {
+                if self.active_preset().kind != InkKind::Highlighter {
+                    self.ui.active_preset = self.ui.last_hl_preset;
+                }
+            }
+            _ => {}
         }
         self.tool = tool;
         self.pan_mode_toggled = false;
@@ -291,12 +292,23 @@ impl EtchApp {
         self.request_redraw();
     }
 
+    fn zoom_to_fit(&mut self) {
+        let bounds = self.doc.bounds();
+        if bounds.is_empty() {
+            self.camera.reset();
+            self.set_toast("Canvas is empty — reset to 100%");
+        } else {
+            self.camera.fit_bounds(bounds, 0.08);
+            self.request_redraw();
+        }
+    }
+
     fn scale_width(&mut self, factor: f32) {
         match self.tool {
             ActiveTool::Pen | ActiveTool::Highlighter | ActiveTool::Shape => {
-                let (lo, hi) = self.width_range();
-                let s = self.settings_mut();
-                s.width_pt = (s.width_pt * factor).clamp(lo, hi);
+                let (lo, hi) = self.active_preset().width_range();
+                let p = self.active_preset_mut();
+                p.width_pt = (p.width_pt * factor).clamp(lo, hi);
                 self.request_redraw();
             }
             ActiveTool::Eraser => {
@@ -323,6 +335,9 @@ impl EtchApp {
 
     /// True when our custom reticle replaces the OS cursor (pen, highlighter, eraser over canvas).
     fn reticle_hides_os_cursor(&self) -> bool {
+        if self.ui.wheel_popup.is_some() {
+            return false;
+        }
         if matches!(self.drag_action, DragAction::Ink | DragAction::Erase) {
             return true;
         }
@@ -399,14 +414,14 @@ impl EtchApp {
             return;
         };
         let world = self.camera.screen_to_world(cursor);
-        let settings = *self.settings();
-        let width = settings.width_pt as f64 * self.scale_factor / self.camera.zoom;
+        let preset = *self.active_preset();
+        let width = preset.width_pt as f64 * self.scale_factor / self.camera.zoom;
         let mut builder = StrokeBuilder::begin(
             world,
             kind,
-            settings.color,
+            preset.color,
             width,
-            self.smoothing as f64,
+            preset.smoothing as f64,
             1.0 / self.camera.zoom,
         );
         builder.set_straight(self.modifiers.shift_key());
@@ -426,13 +441,13 @@ impl EtchApp {
 
     fn begin_shape(&mut self, cursor: DVec2) {
         let world = self.camera.screen_to_world(cursor);
-        let settings = self.pen;
-        let width = settings.width_pt as f64 * self.scale_factor / self.camera.zoom;
+        let preset = self.ui.presets[self.ui.last_pen_preset];
+        let width = preset.width_pt as f64 * self.scale_factor / self.camera.zoom;
         let mut builder = ShapeBuilder::begin(
             self.shape_kind,
             world,
             InkKind::Pen,
-            settings.color,
+            preset.color,
             width,
         );
         builder.constrained = self.modifiers.shift_key();
@@ -526,6 +541,11 @@ impl EtchApp {
                     && let Some(session) =
                         TransformSession::begin(&self.selection, &self.doc, handle, world)
                 {
+                    if let Some(t) = &mut self.temp_tool
+                        && t.key == KeyCode::KeyL
+                    {
+                        t.used = true;
+                    }
                     self.transform = Some(session);
                     self.drag_action = DragAction::Transform;
                     return;
@@ -534,6 +554,11 @@ impl EtchApp {
                 self.drag_action = DragAction::Lasso;
             }
             ActiveTool::Eraser => {
+                if let Some(t) = &mut self.temp_tool
+                    && t.key == KeyCode::KeyE
+                {
+                    t.used = true;
+                }
                 let radius_world =
                     (self.eraser_width_pt * 0.5) as f64 * self.scale_factor / self.camera.zoom;
                 self.eraser = Some(EraserSession::begin(
@@ -687,6 +712,9 @@ impl EtchApp {
                 self.drag_action = DragAction::None;
             }
         }
+        if let Some(prev) = self.revert_tool_after_drag.take() {
+            self.select_tool(prev);
+        }
     }
 
     fn is_busy_editing(&self) -> bool {
@@ -741,8 +769,152 @@ impl EtchApp {
         }
     }
 
+    fn apply_ui_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::SetPaletteCollapsed(c) => {
+                self.ui.palette_collapsed = c;
+                self.request_redraw();
+            }
+            UiAction::SelectTool(tool) => self.select_tool(tool),
+            UiAction::SelectShape(kind) => {
+                self.shape_kind = kind;
+                self.select_tool(ActiveTool::Shape);
+            }
+            UiAction::SelectPreset(idx) => {
+                self.select_preset(idx);
+                self.ui.wheel_popup = None;
+            }
+            UiAction::TogglePresetKind(idx) => {
+                if let Some(p) = self.ui.presets.get_mut(idx) {
+                    p.kind = match p.kind {
+                        InkKind::Pen => {
+                            p.width_pt = p.width_pt.max(12.0).clamp(HIGHLIGHTER_WIDTH_RANGE.0, HIGHLIGHTER_WIDTH_RANGE.1);
+                            InkKind::Highlighter
+                        }
+                        InkKind::Highlighter => {
+                            p.width_pt = p.width_pt.min(8.0).clamp(PEN_WIDTH_RANGE.0, PEN_WIDTH_RANGE.1);
+                            InkKind::Pen
+                        }
+                    };
+                    self.select_preset(idx);
+                }
+            }
+            UiAction::TogglePan => {
+                self.pan_mode_toggled = !self.pan_mode_toggled;
+                self.update_cursor_icon();
+                self.request_redraw();
+            }
+            UiAction::ToggleLassoMode => {
+                self.lasso_mode = match self.lasso_mode {
+                    LassoMode::Freeform => LassoMode::Box,
+                    LassoMode::Box => LassoMode::Freeform,
+                };
+                self.request_redraw();
+            }
+            UiAction::SetLassoMode(m) => {
+                self.lasso_mode = m;
+                self.request_redraw();
+            }
+            UiAction::ToggleEraserMode => {
+                self.eraser_mode = match self.eraser_mode {
+                    EraserMode::Stroke => EraserMode::Slice,
+                    EraserMode::Slice => EraserMode::Stroke,
+                };
+                self.request_redraw();
+            }
+            UiAction::SetEraserMode(m) => {
+                self.eraser_mode = m;
+                self.request_redraw();
+            }
+            UiAction::ToggleGrid => {
+                self.grid_enabled = !self.grid_enabled;
+                self.request_redraw();
+            }
+            UiAction::ToggleWheelPinned => {
+                self.ui.wheel_pinned = !self.ui.wheel_pinned;
+                self.request_redraw();
+            }
+            UiAction::ToggleColorPicker(anchor) => {
+                if self.ui.color_picker_open && self.ui.color_picker_anchor == anchor {
+                    self.ui.color_picker_open = false;
+                } else {
+                    self.ui.color_picker_open = true;
+                    self.ui.color_picker_anchor = anchor;
+                }
+                self.request_redraw();
+            }
+            UiAction::CloseColorPicker => {
+                self.ui.color_picker_open = false;
+                self.request_redraw();
+            }
+            UiAction::SetColorRgb(rgb) => {
+                if self.tool == ActiveTool::Shape {
+                    let idx = self.ui.last_pen_preset;
+                    self.ui.presets[idx].set_rgb(rgb);
+                } else {
+                    self.active_preset_mut().set_rgb(rgb);
+                }
+                self.request_redraw();
+            }
+            UiAction::SetWidthPt(w) => {
+                match self.tool {
+                    ActiveTool::Eraser => {
+                        self.eraser_width_pt = w.clamp(ERASER_WIDTH_RANGE.0, ERASER_WIDTH_RANGE.1);
+                    }
+                    ActiveTool::Shape => {
+                        let idx = self.ui.last_pen_preset;
+                        let (lo, hi) = PEN_WIDTH_RANGE;
+                        self.ui.presets[idx].width_pt = w.clamp(lo, hi);
+                    }
+                    _ => {
+                        let (lo, hi) = self.active_preset().width_range();
+                        self.active_preset_mut().width_pt = w.clamp(lo, hi);
+                    }
+                }
+                self.request_redraw();
+            }
+            UiAction::ScaleActiveWidth(factor) => self.scale_width(factor),
+            UiAction::SetActiveSmoothing(s) => {
+                self.active_preset_mut().smoothing = s.clamp(0.0, 1.0);
+                self.request_redraw();
+            }
+            UiAction::SetActiveOpacity(pct) => {
+                self.active_preset_mut().set_opacity_percent(pct);
+                self.request_redraw();
+            }
+            UiAction::ZoomToFit => self.zoom_to_fit(),
+            UiAction::ResetCamera => {
+                self.camera.reset();
+                self.request_redraw();
+            }
+            UiAction::Undo => self.undo(),
+            UiAction::Redo => self.redo(),
+        }
+    }
+
+    fn update_wheel_popup_hover(&mut self, pos_px: DVec2) {
+        let Some(popup) = &mut self.ui.wheel_popup else {
+            return;
+        };
+        if !popup.key_held {
+            return;
+        }
+        let sf = self.scale_factor.max(1.0) as f32;
+        let pos_pt = Pos2::new(pos_px.x as f32 / sf, pos_px.y as f32 / sf);
+        let slot = wedge_index_at(popup.center_pt, pos_pt, WHEEL_INNER_R, WHEEL_OUTER_R + 18.0);
+        popup.hovered_slot = slot;
+        if slot.is_some() {
+            popup.dragged_to_slot = true;
+        }
+    }
+
     fn build_hud(&mut self, gpu_label: &str) {
         let ctx = self.egui_ctx.clone();
+        let sf = self.scale_factor.max(1.0) as f32;
+        let vp_pt = Vec2::new(
+            self.camera.viewport.x as f32 / sf,
+            self.camera.viewport.y as f32 / sf,
+        );
         let zoom_pct = self.camera.zoom_percent();
         let fps = if self.smoothed_frame_ms > 0.01 {
             1000.0 / self.smoothed_frame_ms
@@ -751,316 +923,88 @@ impl EtchApp {
         };
         let stats = self.renderer.as_ref().map(|r| r.stats()).unwrap_or_default();
 
-        // ── Top-left: tool bar ────────────────────────────────────────────────
-        egui::Area::new(egui::Id::unique("etch_top_left_bar"))
-            .anchor(egui::Align2::LEFT_TOP, Vec2::new(14.0, 14.0))
-            .show(&ctx, |ui| {
-                hud_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                        ui.label(
-                            egui::RichText::new("ETCH")
-                                .font(FontId::proportional(12.5))
-                                .strong()
-                                .color(Color32::from_rgb(225, 232, 240)),
-                        );
-                        ui.separator();
+        // ── Top-left: Justin Sung–style collapsible compact palette ───────────
+        let palette_view = CompactPaletteView {
+            collapsed: self.ui.palette_collapsed,
+            tool: self.tool,
+            shape_kind: self.shape_kind,
+            lasso_mode: self.lasso_mode,
+            eraser_mode: self.eraser_mode,
+            selection_len: self.selection.len(),
+            is_pan_active: self.is_pan_active(),
+            grid_enabled: self.grid_enabled,
+            wheel_pinned: self.ui.wheel_pinned,
+            color_picker_open: self.ui.color_picker_open,
+            can_undo: self.doc.can_undo(),
+            can_redo: self.doc.can_redo(),
+            active_preset: self.active_preset(),
+            eraser_width_pt: self.eraser_width_pt,
+            zoom_pct,
+        };
+        if let Some(act) = show_compact_palette(&ctx, &palette_view) {
+            self.apply_ui_action(act);
+        }
 
-                        let tool_active = !self.is_pan_active();
-                        let pen = ui
-                            .add(pill_button("Pen  P", tool_active && self.tool == ActiveTool::Pen))
-                            .on_hover_text("Monoline pen (P)");
-                        if pen.clicked() {
-                            self.select_tool(ActiveTool::Pen);
-                            pen.surrender_focus();
-                        }
-                        let hl = ui
-                            .add(pill_button(
-                                "Highlighter  M",
-                                tool_active && self.tool == ActiveTool::Highlighter,
-                            ))
-                            .on_hover_text("Highlighter — drawn behind ink (M)");
-                        if hl.clicked() {
-                            self.select_tool(ActiveTool::Highlighter);
-                            hl.surrender_focus();
-                        }
-                        let shape = ui
-                            .add(pill_button(
-                                "Shapes  R",
-                                tool_active && self.tool == ActiveTool::Shape,
-                            ))
-                            .on_hover_text("Quick shapes: Line, Arrow, Box, Diamond, Circle (R)");
-                        if shape.clicked() {
-                            self.select_tool(ActiveTool::Shape);
-                            shape.surrender_focus();
-                        }
-                        let lasso = ui
-                            .add(pill_button(
-                                "Lasso  L",
-                                tool_active && self.tool == ActiveTool::Lasso,
-                            ))
-                            .on_hover_text("Lasso select & transform (L or S)");
-                        if lasso.clicked() {
-                            self.select_tool(ActiveTool::Lasso);
-                            lasso.surrender_focus();
-                        }
-                        let eraser = ui
-                            .add(pill_button(
-                                "Eraser  E",
-                                tool_active && self.tool == ActiveTool::Eraser,
-                            ))
-                            .on_hover_text("Stroke / Slice eraser (E)");
-                        if eraser.clicked() {
-                            self.select_tool(ActiveTool::Eraser);
-                            eraser.surrender_focus();
-                        }
-                        let pan = ui
-                            .add(pill_button("Pan  H", self.is_pan_active()))
-                            .on_hover_text(
-                                "Toggle Pan mode (H or tap Space) · Hold Space + move pen to spring-pan",
-                            );
-                        if pan.clicked() {
-                            self.pan_mode_toggled = !self.pan_mode_toggled;
-                            self.update_cursor_icon();
-                            pan.surrender_focus();
-                        }
+        // ── Concepts-style Radial Wheel (cursor popup OR pinned bottom-left) ──
+        if let Some(popup) = self.ui.wheel_popup {
+            let wheel_view = RadialWheelView {
+                presets: &self.ui.presets,
+                active_preset: self.ui.active_preset,
+                center_pt: popup.center_pt,
+                is_popup: true,
+                hovered_slot_override: popup.hovered_slot,
+            };
+            if let Some(act) = show_radial_wheel(&ctx, &wheel_view) {
+                self.apply_ui_action(act);
+            }
+        } else if self.ui.wheel_pinned {
+            let pinned_center = Pos2::new(
+                16.0 + WHEEL_DIAMETER * 0.5,
+                (vp_pt.y - 16.0 - WHEEL_DIAMETER * 0.5).max(WHEEL_DIAMETER * 0.5 + 16.0),
+            );
+            let wheel_view = RadialWheelView {
+                presets: &self.ui.presets,
+                active_preset: self.ui.active_preset,
+                center_pt: pinned_center,
+                is_popup: false,
+                hovered_slot_override: None,
+            };
+            if let Some(act) = show_radial_wheel(&ctx, &wheel_view) {
+                self.apply_ui_action(act);
+            }
+        }
 
-                        ui.separator();
-
-                        let grid = ui
-                            .add(pill_button("Grid  G", self.grid_enabled))
-                            .on_hover_text("Toggle dot grid (G)");
-                        if grid.clicked() {
-                            self.grid_enabled = !self.grid_enabled;
-                            grid.surrender_focus();
-                        }
-
-                        ui.separator();
-
-                        let can_undo = self.doc.can_undo();
-                        let can_redo = self.doc.can_redo();
-                        let undo = ui
-                            .add_enabled(can_undo, pill_button("Undo", false))
-                            .on_hover_text("Undo (Ctrl+Z)");
-                        if undo.clicked() {
-                            self.undo();
-                            undo.surrender_focus();
-                        }
-                        let redo = ui
-                            .add_enabled(can_redo, pill_button("Redo", false))
-                            .on_hover_text("Redo (Ctrl+Y / Ctrl+Shift+Z)");
-                        if redo.clicked() {
-                            self.redo();
-                            redo.surrender_focus();
-                        }
-                    });
-                });
-            });
-
-        // ── Left: contextual tool properties ──────────────────────────────────
-        egui::Area::new(egui::Id::unique("etch_tool_panel"))
-            .anchor(egui::Align2::LEFT_TOP, Vec2::new(14.0, 60.0))
-            .show(&ctx, |ui| {
-                hud_frame().show(ui, |ui| {
-                    ui.set_width(196.0);
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
-
-                    match self.tool {
-                        ActiveTool::Pen | ActiveTool::Highlighter => {
-                            let palette: &[[u8; 4]] = match self.tool {
-                                ActiveTool::Highlighter => &HIGHLIGHTER_COLORS,
-                                _ => &PEN_COLORS,
-                            };
-                            let current = self.settings().color;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                                for &c in palette {
-                                    let sw = color_swatch(ui, c, c == current);
-                                    if sw.clicked() {
-                                        self.settings_mut().color = c;
-                                        sw.surrender_focus();
-                                    }
-                                }
-                            });
-
-                            let (lo, hi) = self.width_range();
-                            let mut width = self.settings().width_pt;
-                            ui.horizontal(|ui| {
-                                ui.label(small_label("Size"));
-                                let r = ui.add(
-                                    egui::Slider::new(&mut width, lo..=hi)
-                                        .logarithmic(true)
-                                        .max_decimals(1)
-                                        .trailing_fill(true),
-                                );
-                                if r.changed() {
-                                    self.settings_mut().width_pt = width;
-                                }
-                                r.on_hover_text(
-                                    "Stroke size in points at the current zoom ( [ / ] )",
-                                );
-                            });
-
-                            let mut smoothing = self.smoothing;
-                            ui.horizontal(|ui| {
-                                ui.label(small_label("Smooth"));
-                                let r = ui.add(
-                                    egui::Slider::new(&mut smoothing, 0.0..=1.0)
-                                        .max_decimals(2)
-                                        .trailing_fill(true),
-                                );
-                                if r.changed() {
-                                    self.smoothing = smoothing;
-                                }
-                                r.on_hover_text(
-                                    "Stroke stabilization: 0 = raw pen, 1 = very smooth",
-                                );
-                            });
-                        }
-                        ActiveTool::Shape => {
-                            let kinds = [
-                                ShapeKind::Line,
-                                ShapeKind::Arrow,
-                                ShapeKind::Box,
-                                ShapeKind::Diamond,
-                                ShapeKind::Circle,
-                            ];
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                                for kind in kinds {
-                                    let btn = ui
-                                        .add(pill_button(kind.label(), self.shape_kind == kind))
-                                        .on_hover_text("Drag to draw · Hold Shift to constrain");
-                                    if btn.clicked() {
-                                        self.shape_kind = kind;
-                                        btn.surrender_focus();
-                                    }
-                                }
-                            });
-
-                            let current = self.pen.color;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                                for &c in &PEN_COLORS {
-                                    let sw = color_swatch(ui, c, c == current);
-                                    if sw.clicked() {
-                                        self.pen.color = c;
-                                        sw.surrender_focus();
-                                    }
-                                }
-                            });
-
-                            let (lo, hi) = PEN_WIDTH_RANGE;
-                            let mut width = self.pen.width_pt;
-                            ui.horizontal(|ui| {
-                                ui.label(small_label("Size"));
-                                let r = ui.add(
-                                    egui::Slider::new(&mut width, lo..=hi)
-                                        .logarithmic(true)
-                                        .max_decimals(1)
-                                        .trailing_fill(true),
-                                );
-                                if r.changed() {
-                                    self.pen.width_pt = width;
-                                }
-                                r.on_hover_text(
-                                    "Shape stroke size in points at the current zoom ( [ / ] )",
-                                );
-                            });
-                        }
-                        ActiveTool::Lasso => {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                                let free = ui
-                                    .add(pill_button(
-                                        "Freeform",
-                                        self.lasso_mode == LassoMode::Freeform,
-                                    ))
-                                    .on_hover_text("Freeform lasso selection");
-                                if free.clicked() {
-                                    self.lasso_mode = LassoMode::Freeform;
-                                    free.surrender_focus();
-                                }
-                                let bx = ui
-                                    .add(pill_button("Box", self.lasso_mode == LassoMode::Box))
-                                    .on_hover_text("Rectangular marquee selection");
-                                if bx.clicked() {
-                                    self.lasso_mode = LassoMode::Box;
-                                    bx.surrender_focus();
-                                }
-                            });
-                            let status = if self.selection.is_empty() {
-                                "Drag to select · Shift adds".to_owned()
-                            } else {
-                                let img_n = self
-                                    .selection
-                                    .ids
-                                    .iter()
-                                    .filter(|&&id| self.doc.image(id).is_some())
-                                    .count();
-                                let stroke_n = self.selection.len() - img_n;
-                                match (stroke_n, img_n) {
-                                    (s, 0) => format!(
-                                        "{s} stroke{} selected",
-                                        if s == 1 { "" } else { "s" }
-                                    ),
-                                    (0, i) => format!(
-                                        "{i} image{} selected",
-                                        if i == 1 { "" } else { "s" }
-                                    ),
-                                    (s, i) => format!(
-                                        "{s} stroke{} + {i} image{}",
-                                        if s == 1 { "" } else { "s" },
-                                        if i == 1 { "" } else { "s" }
-                                    ),
-                                }
-                            };
-                            ui.label(small_label(&status));
-                        }
-                        ActiveTool::Eraser => {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                                let st = ui
-                                    .add(pill_button(
-                                        "Stroke",
-                                        self.eraser_mode == EraserMode::Stroke,
-                                    ))
-                                    .on_hover_text("Delete whole touched strokes");
-                                if st.clicked() {
-                                    self.eraser_mode = EraserMode::Stroke;
-                                    st.surrender_focus();
-                                }
-                                let sl = ui
-                                    .add(pill_button(
-                                        "Slice",
-                                        self.eraser_mode == EraserMode::Slice,
-                                    ))
-                                    .on_hover_text("Cut / split stroke segments cleanly");
-                                if sl.clicked() {
-                                    self.eraser_mode = EraserMode::Slice;
-                                    sl.surrender_focus();
-                                }
-                            });
-
-                            let (lo, hi) = ERASER_WIDTH_RANGE;
-                            let mut width = self.eraser_width_pt;
-                            ui.horizontal(|ui| {
-                                ui.label(small_label("Size"));
-                                let r = ui.add(
-                                    egui::Slider::new(&mut width, lo..=hi)
-                                        .logarithmic(true)
-                                        .max_decimals(0)
-                                        .trailing_fill(true),
-                                );
-                                if r.changed() {
-                                    self.eraser_width_pt = width;
-                                }
-                                r.on_hover_text("Eraser diameter in points ( [ / ] )");
-                            });
-                        }
+        // ── Copic Perceptual Color Picker ─────────────────────────────────────
+        if self.ui.color_picker_open {
+            let anchor_pos = match self.ui.color_picker_anchor {
+                ColorPickerAnchor::CompactPalette => {
+                    let x = if self.ui.palette_collapsed {
+                        162.0
+                    } else {
+                        14.0 + COMPACT_PALETTE_WIDTH + 10.0
+                    };
+                    Pos2::new(x.min((vp_pt.x - PICKER_WIDTH - 14.0).max(14.0)), 14.0)
+                }
+                ColorPickerAnchor::RadialWheel => {
+                    if let Some(popup) = self.ui.wheel_popup {
+                        let x = (popup.center_pt.x + WHEEL_OUTER_R + 16.0)
+                            .min((vp_pt.x - PICKER_WIDTH - 14.0).max(14.0));
+                        let y = (popup.center_pt.y - 140.0)
+                            .clamp(14.0, (vp_pt.y - 310.0).max(14.0));
+                        Pos2::new(x, y)
+                    } else {
+                        let x = (16.0 + WHEEL_DIAMETER + 12.0)
+                            .min((vp_pt.x - PICKER_WIDTH - 14.0).max(14.0));
+                        let y = (vp_pt.y - 305.0).max(14.0);
+                        Pos2::new(x, y)
                     }
-                });
-            });
+                }
+            };
+            let active_col = self.active_preset().color;
+            if let Some(act) = show_color_picker(&ctx, anchor_pos, active_col) {
+                self.apply_ui_action(act);
+            }
+        }
 
         // ── Top-right: zoom %, perf, ink stats ────────────────────────────────
         egui::Area::new(egui::Id::unique("etch_top_right_hud"))
@@ -1138,10 +1082,10 @@ impl EtchApp {
                     });
             });
 
-        // ── Bottom-left: shortcut strip + live world coordinates ──────────────
+        // ── Bottom-right: shortcut strip + live world coordinates ─────────────
         if self.show_hints {
             egui::Area::new(egui::Id::unique("etch_bottom_hints"))
-                .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(14.0, -12.0))
+                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -12.0))
                 .interactable(false)
                 .show(&ctx, |ui| {
                     let coords = if let Some(cp) = self.cursor_pos {
@@ -1153,7 +1097,7 @@ impl EtchApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "P Pen (Shift=Line) · M Highlight · R Shapes · L Lasso · E Eraser · Ctrl+V Paste · Ctrl+D Dup · Ctrl+Z/Y Undo · Space/H Pan · G Grid · 0 Reset · F1 Hints  ·  {coords}"
+                                "1-8 Presets · Q/W Wheel · C Colors · Tab Palette · Space/H Pan · E Eraser · L Lasso · F Fit · G Grid · F1 Hints  ·  {coords}"
                             ))
                             .font(FontId::monospace(11.0))
                             .color(Color32::from_rgb(105, 112, 126)),
@@ -1223,7 +1167,7 @@ impl EtchApp {
             self.update_cursor_icon();
         }
 
-        if !over_ui && let Some(pos_px) = self.cursor_pos {
+        if !over_ui && self.ui.wheel_popup.is_none() && let Some(pos_px) = self.cursor_pos {
             let pos_pt = Pos2::new(
                 (pos_px.x / self.scale_factor) as f32,
                 (pos_px.y / self.scale_factor) as f32,
@@ -1252,20 +1196,21 @@ impl EtchApp {
             } else {
                 match self.tool {
                     ActiveTool::Pen | ActiveTool::Highlighter => {
-                        let s = *self.settings();
-                        let [r, g, b, _] = s.color;
-                        let radius = (s.width_pt * 0.5).max(0.6);
+                        let p = *self.active_preset();
+                        let [r, g, b, a] = p.color;
+                        let radius = (p.width_pt * 0.5).max(0.6);
                         if self.tool == ActiveTool::Pen {
                             painter.circle_filled(
                                 pos_pt,
                                 radius,
-                                Color32::from_rgba_unmultiplied(r, g, b, 235),
+                                Color32::from_rgba_unmultiplied(r, g, b, a.min(235)),
                             );
                         } else {
+                            let hl_a = ((a as f32 / 255.0) * 96.0).round() as u8;
                             painter.circle_filled(
                                 pos_pt,
                                 radius,
-                                Color32::from_rgba_unmultiplied(r, g, b, 96),
+                                Color32::from_rgba_unmultiplied(r, g, b, hl_a),
                             );
                             painter.circle_stroke(
                                 pos_pt,
@@ -1310,7 +1255,7 @@ impl EtchApp {
                         }
                     }
                     ActiveTool::Shape => {
-                        let [r, g, b, _] = self.pen.color;
+                        let [r, g, b, _] = self.ui.presets[self.ui.last_pen_preset].color;
                         painter.circle_filled(
                             pos_pt,
                             2.2,
@@ -1535,9 +1480,9 @@ impl EtchApp {
                 .filter_map(|&id| self.doc.stroke(id))
                 .all(|s| s.kind == InkKind::Highlighter);
         let recolor_palette: &[[u8; 4]] = if all_highlighters {
-            &HIGHLIGHTER_COLORS
+            &HIGHLIGHTER_QUICK_COLORS
         } else {
-            &PEN_COLORS
+            &COMPACT_PALETTE_COLORS[..7]
         };
 
         let bar_w = if has_strokes { 296.0f32 } else { 116.0f32 };
@@ -1697,6 +1642,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 self.cursor_pos = Some(current);
                 self.last_cursor_pos = Some(current);
                 forward_move_to_egui(&mut self.egui_state);
+                self.update_wheel_popup_hover(current);
                 if entered || (self.tool == ActiveTool::Lasso && !self.selection.is_empty()) {
                     self.update_cursor_icon();
                 }
@@ -1727,6 +1673,13 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                     self.pen_down_on_ui = true;
                     forward_move_to_egui(&mut self.egui_state);
                     forward_btn_to_egui(&mut self.egui_state, true);
+                    self.request_redraw();
+                    return;
+                }
+
+                if self.ui.wheel_popup.is_some() {
+                    self.ui.wheel_popup = None;
+                    self.update_cursor_icon();
                     self.request_redraw();
                     return;
                 }
@@ -1856,9 +1809,21 @@ impl ApplicationHandler<PenEvent> for EtchApp {
         if self.startup.stress > 0 {
             self.doc.generate_stress(DVec2::ZERO, self.startup.stress);
         }
+        if let Some(wheel) = self.startup.wheel {
+            self.ui.wheel_pinned = wheel;
+        }
+        if self.startup.color_picker {
+            self.ui.color_picker_open = true;
+        }
+        if self.startup.collapsed {
+            self.ui.palette_collapsed = true;
+        }
         if let Some(pct) = self.startup.zoom_percent {
             let center = self.camera.viewport * 0.5;
             self.camera.zoom_at(center, pct / 100.0);
+        }
+        if self.startup.fit {
+            self.zoom_to_fit();
         }
         self.update_cursor_icon();
 
@@ -1882,8 +1847,19 @@ impl ApplicationHandler<PenEvent> for EtchApp {
         event: WindowEvent,
     ) {
         // Forward events to egui first so HUD clicks never leak to the canvas.
+        // Never forward Space or Tab to egui when it isn't editing text, so egui cannot steal focus.
+        let skip_egui_key = matches!(
+            &event,
+            WindowEvent::KeyboardInput { event: ke, .. }
+                if !self.egui_ctx.egui_wants_keyboard_input()
+                    && (is_space_key(ke)
+                        || matches!(ke.physical_key, PhysicalKey::Code(KeyCode::Tab))
+                        || matches!(ke.logical_key, Key::Named(NamedKey::Tab)))
+        );
         let mut egui_consumed = false;
-        if let (Some(window), Some(egui_state)) = (&self.window, &mut self.egui_state) {
+        if !skip_egui_key
+            && let (Some(window), Some(egui_state)) = (&self.window, &mut self.egui_state)
+        {
             let response = egui_state.on_window_event(window, &event);
             egui_consumed = response.consumed;
             if response.repaint {
@@ -1917,6 +1893,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 self.space_held = false;
                 self.space_panned = false;
                 self.zoom_key_held = false;
+                self.temp_tool = None;
+                self.revert_tool_after_drag = None;
+                self.ui.wheel_popup = None;
                 self.drag_action = DragAction::None;
                 self.update_cursor_icon();
                 self.request_redraw();
@@ -1951,11 +1930,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
 
                 // Match Space via BOTH physical_key and logical_key: tablet drivers (like Huion)
                 // inject synthetic keys with scancode 0, which winit exposes only via logical_key.
-                let is_space = matches!(event.physical_key, PhysicalKey::Code(KeyCode::Space))
-                    || matches!(event.logical_key, Key::Named(NamedKey::Space))
-                    || matches!(&event.logical_key, Key::Character(s) if s.as_str() == " ");
-
-                if is_space {
+                if is_space_key(&event) {
                     if pressed && !self.space_held {
                         self.space_held = true;
                         self.space_press_time = Some(Instant::now());
@@ -1989,7 +1964,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 let ctrl = self.modifiers.control_key();
                 let shift = self.modifiers.shift_key();
 
-                if let PhysicalKey::Code(code) = event.physical_key {
+                if let Some(code) = resolve_key_code(&event) {
                     match code {
                         // Undo / Redo (key-repeat allowed so holding Ctrl+Z rewinds quickly).
                         KeyCode::KeyZ if ctrl => {
@@ -2012,7 +1987,13 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                             self.delete_selected();
                         }
                         KeyCode::Escape if pressed && !event.repeat => {
-                            if !self.selection.is_empty() {
+                            if self.ui.wheel_popup.take().is_some() {
+                                self.update_cursor_icon();
+                                self.request_redraw();
+                            } else if self.ui.color_picker_open {
+                                self.ui.color_picker_open = false;
+                                self.request_redraw();
+                            } else if !self.selection.is_empty() {
                                 self.selection.clear();
                                 self.update_cursor_icon();
                                 self.request_redraw();
@@ -2029,35 +2010,203 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                                 self.request_redraw();
                             }
                         }
-                        KeyCode::KeyP if pressed && !event.repeat => {
+                        // 1–8: Instant preset slots
+                        KeyCode::Digit1
+                        | KeyCode::Digit2
+                        | KeyCode::Digit3
+                        | KeyCode::Digit4
+                        | KeyCode::Digit5
+                        | KeyCode::Digit6
+                        | KeyCode::Digit7
+                        | KeyCode::Digit8
+                            if !ctrl && pressed && !event.repeat =>
+                        {
+                            let idx = match code {
+                                KeyCode::Digit1 => 0,
+                                KeyCode::Digit2 => 1,
+                                KeyCode::Digit3 => 2,
+                                KeyCode::Digit4 => 3,
+                                KeyCode::Digit5 => 4,
+                                KeyCode::Digit6 => 5,
+                                KeyCode::Digit7 => 6,
+                                _ => 7,
+                            };
+                            self.ui.wheel_popup = None;
+                            self.select_preset(idx);
+                        }
+                        // Q: Cursor-popped Concepts radial wheel (tap to pin, or hold-drag-release)
+                        KeyCode::KeyQ if !ctrl => {
+                            if pressed && !event.repeat && self.drag_action == DragAction::None {
+                                if let Some(popup) = self.ui.wheel_popup {
+                                    if !popup.key_held {
+                                        self.ui.wheel_popup = None;
+                                        self.update_cursor_icon();
+                                        self.request_redraw();
+                                    }
+                                } else {
+                                    let sf = self.scale_factor.max(1.0) as f32;
+                                    let vp_pt = Vec2::new(
+                                        self.camera.viewport.x as f32 / sf,
+                                        self.camera.viewport.y as f32 / sf,
+                                    );
+                                    let cursor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
+                                    let center_pt = clamp_wheel_center(
+                                        Pos2::new(cursor.x as f32 / sf, cursor.y as f32 / sf),
+                                        vp_pt,
+                                    );
+                                    self.ui.wheel_popup = Some(WheelPopupState {
+                                        center_pt,
+                                        opened_at: Instant::now(),
+                                        key_held: true,
+                                        hovered_slot: None,
+                                        dragged_to_slot: false,
+                                    });
+                                    self.update_cursor_icon();
+                                    self.request_redraw();
+                                }
+                            } else if !pressed
+                                && let Some(mut popup) = self.ui.wheel_popup
+                                && popup.key_held
+                            {
+                                let hold_ms = popup.opened_at.elapsed().as_millis();
+                                if popup.dragged_to_slot || hold_ms >= 240 {
+                                    if let Some(slot) = popup.hovered_slot {
+                                        self.select_preset(slot);
+                                    }
+                                    self.ui.wheel_popup = None;
+                                } else {
+                                    popup.key_held = false;
+                                    self.ui.wheel_popup = Some(popup);
+                                }
+                                self.update_cursor_icon();
+                                self.request_redraw();
+                            }
+                        }
+                        // W: Toggle pinned corner radial wheel
+                        KeyCode::KeyW if !ctrl && pressed && !event.repeat => {
+                            self.ui.wheel_pinned = !self.ui.wheel_pinned;
+                            self.request_redraw();
+                        }
+                        // C: Toggle Copic perceptual color wheel
+                        KeyCode::KeyC if !ctrl && pressed && !event.repeat => {
+                            self.ui.color_picker_open = !self.ui.color_picker_open;
+                            self.request_redraw();
+                        }
+                        // Tab: Collapse / expand Justin Sung compact palette
+                        KeyCode::Tab if !ctrl && pressed && !event.repeat => {
+                            self.ui.palette_collapsed = !self.ui.palette_collapsed;
+                            self.request_redraw();
+                        }
+                        // X: Context mode toggle (Eraser Stroke<->Slice, Lasso Free<->Box, Shape cycle)
+                        KeyCode::KeyX if !ctrl && pressed && !event.repeat => {
+                            match self.tool {
+                                ActiveTool::Eraser => self.apply_ui_action(UiAction::ToggleEraserMode),
+                                ActiveTool::Lasso => self.apply_ui_action(UiAction::ToggleLassoMode),
+                                ActiveTool::Shape => {
+                                    self.shape_kind = match self.shape_kind {
+                                        ShapeKind::Line => ShapeKind::Arrow,
+                                        ShapeKind::Arrow => ShapeKind::Box,
+                                        ShapeKind::Box => ShapeKind::Diamond,
+                                        ShapeKind::Diamond => ShapeKind::Circle,
+                                        ShapeKind::Circle => ShapeKind::Line,
+                                    };
+                                    self.request_redraw();
+                                }
+                                _ => {}
+                            }
+                        }
+                        KeyCode::KeyP if !ctrl && pressed && !event.repeat => {
+                            self.temp_tool = None;
                             self.select_tool(ActiveTool::Pen);
                         }
-                        KeyCode::KeyM if pressed && !event.repeat => {
+                        KeyCode::KeyM if !ctrl && pressed && !event.repeat => {
+                            self.temp_tool = None;
                             self.select_tool(ActiveTool::Highlighter);
                         }
-                        KeyCode::KeyR if pressed && !event.repeat => {
+                        KeyCode::KeyR if !ctrl && pressed && !event.repeat => {
+                            self.temp_tool = None;
                             self.select_tool(ActiveTool::Shape);
                         }
-                        KeyCode::KeyL | KeyCode::KeyS if pressed && !event.repeat => {
-                            self.select_tool(ActiveTool::Lasso);
+                        // E: Smart tap-vs-hold Eraser
+                        KeyCode::KeyE if !ctrl => {
+                            if pressed && !event.repeat {
+                                if self.tool != ActiveTool::Eraser {
+                                    self.temp_tool = Some(TempToolKey {
+                                        key: KeyCode::KeyE,
+                                        prev_tool: self.tool,
+                                        pressed_at: Instant::now(),
+                                        used: false,
+                                    });
+                                    self.select_tool(ActiveTool::Eraser);
+                                } else {
+                                    self.temp_tool = None;
+                                }
+                            } else if !pressed
+                                && let Some(t) = self.temp_tool
+                                && t.key == KeyCode::KeyE
+                            {
+                                self.temp_tool = None;
+                                if t.used || t.pressed_at.elapsed().as_millis() >= 260 {
+                                    if self.drag_action == DragAction::Erase {
+                                        self.revert_tool_after_drag = Some(t.prev_tool);
+                                    } else {
+                                        self.select_tool(t.prev_tool);
+                                    }
+                                }
+                            }
                         }
-                        KeyCode::KeyE if pressed && !event.repeat => {
-                            self.select_tool(ActiveTool::Eraser);
+                        // L: Smart tap-vs-hold Lasso
+                        KeyCode::KeyL if !ctrl => {
+                            if pressed && !event.repeat {
+                                if self.tool != ActiveTool::Lasso {
+                                    self.temp_tool = Some(TempToolKey {
+                                        key: KeyCode::KeyL,
+                                        prev_tool: self.tool,
+                                        pressed_at: Instant::now(),
+                                        used: false,
+                                    });
+                                    self.select_tool(ActiveTool::Lasso);
+                                } else {
+                                    self.temp_tool = None;
+                                }
+                            } else if !pressed
+                                && let Some(t) = self.temp_tool
+                                && t.key == KeyCode::KeyL
+                            {
+                                self.temp_tool = None;
+                                if t.used
+                                    || (t.pressed_at.elapsed().as_millis() >= 260
+                                        && self.selection.is_empty())
+                                {
+                                    if matches!(
+                                        self.drag_action,
+                                        DragAction::Lasso | DragAction::Transform
+                                    ) {
+                                        self.revert_tool_after_drag = Some(t.prev_tool);
+                                    } else {
+                                        self.select_tool(t.prev_tool);
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::KeyS if !ctrl && pressed && !event.repeat => {
+                            self.temp_tool = None;
+                            self.select_tool(ActiveTool::Lasso);
                         }
                         KeyCode::BracketLeft if pressed => self.scale_width(1.0 / 1.15),
                         KeyCode::BracketRight if pressed => self.scale_width(1.15),
-                        KeyCode::KeyH if pressed && !event.repeat => {
+                        KeyCode::KeyH if !ctrl && pressed && !event.repeat => {
                             self.pan_mode_toggled = !self.pan_mode_toggled;
                             self.update_cursor_icon();
                             self.request_redraw();
                         }
-                        KeyCode::KeyG if pressed && !event.repeat => {
+                        KeyCode::KeyG if !ctrl && pressed && !event.repeat => {
                             self.grid_enabled = !self.grid_enabled;
                             self.request_redraw();
                         }
-                        KeyCode::KeyF if pressed && !event.repeat => {
-                            self.camera.reset();
-                            self.request_redraw();
+                        // F: Zoom-to-fit whole map
+                        KeyCode::KeyF if !ctrl && pressed && !event.repeat => {
+                            self.zoom_to_fit();
                         }
                         KeyCode::Digit0 | KeyCode::Numpad0 | KeyCode::Home
                             if pressed && !event.repeat =>
@@ -2169,6 +2318,12 @@ impl ApplicationHandler<PenEvent> for EtchApp {
 
                 match state {
                     ElementState::Pressed => {
+                        if self.ui.wheel_popup.is_some() {
+                            self.ui.wheel_popup = None;
+                            self.update_cursor_icon();
+                            self.request_redraw();
+                            return;
+                        }
                         if matches!(
                             self.drag_action,
                             DragAction::Ink
@@ -2228,6 +2383,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 let entered = self.cursor_pos.is_none();
                 self.cursor_pos = Some(current);
                 self.last_cursor_pos = Some(current);
+                self.update_wheel_popup_hover(current);
                 if entered
                     || (self.drag_action == DragAction::None
                         && self.tool == ActiveTool::Lasso
@@ -2381,10 +2537,48 @@ fn pill_button(text: &str, active: bool) -> egui::Button<'static> {
     .corner_radius(CornerRadius::same(7))
 }
 
-fn small_label(text: &str) -> egui::RichText {
-    egui::RichText::new(text)
-        .font(FontId::proportional(11.5))
-        .color(Color32::from_rgb(138, 150, 168))
+fn is_space_key(event: &KeyEvent) -> bool {
+    matches!(event.physical_key, PhysicalKey::Code(KeyCode::Space))
+        || matches!(event.logical_key, Key::Named(NamedKey::Space))
+        || matches!(&event.logical_key, Key::Character(s) if s.as_str() == " ")
+}
+
+/// Resolves both hardware keycodes and synthetic driver keys (e.g. Huion pen buttons with scancode 0).
+fn resolve_key_code(event: &KeyEvent) -> Option<KeyCode> {
+    if let PhysicalKey::Code(code) = event.physical_key {
+        return Some(code);
+    }
+    match &event.logical_key {
+        Key::Named(NamedKey::Tab) => Some(KeyCode::Tab),
+        Key::Named(NamedKey::Escape) => Some(KeyCode::Escape),
+        Key::Character(s) => match s.to_ascii_lowercase().as_str() {
+            "1" => Some(KeyCode::Digit1),
+            "2" => Some(KeyCode::Digit2),
+            "3" => Some(KeyCode::Digit3),
+            "4" => Some(KeyCode::Digit4),
+            "5" => Some(KeyCode::Digit5),
+            "6" => Some(KeyCode::Digit6),
+            "7" => Some(KeyCode::Digit7),
+            "8" => Some(KeyCode::Digit8),
+            "0" => Some(KeyCode::Digit0),
+            "h" => Some(KeyCode::KeyH),
+            "e" => Some(KeyCode::KeyE),
+            "l" => Some(KeyCode::KeyL),
+            "s" => Some(KeyCode::KeyS),
+            "f" => Some(KeyCode::KeyF),
+            "q" => Some(KeyCode::KeyQ),
+            "w" => Some(KeyCode::KeyW),
+            "c" => Some(KeyCode::KeyC),
+            "p" => Some(KeyCode::KeyP),
+            "m" => Some(KeyCode::KeyM),
+            "r" => Some(KeyCode::KeyR),
+            "g" => Some(KeyCode::KeyG),
+            "x" => Some(KeyCode::KeyX),
+            "z" => Some(KeyCode::KeyZ),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn color_swatch(ui: &mut egui::Ui, c: [u8; 4], selected: bool) -> egui::Response {
@@ -2423,20 +2617,20 @@ fn add_demo_strokes(doc: &mut Document) {
     };
 
     // Highlighters first (drawn behind ink regardless of order anyway).
-    add(doc, InkKind::Highlighter, HIGHLIGHTER_COLORS[0], 28.0,
+    add(doc, InkKind::Highlighter, HIGHLIGHTER_QUICK_COLORS[0], 28.0,
         vec![DVec2::new(-520.0, -175.0), DVec2::new(260.0, -175.0)]);
-    add(doc, InkKind::Highlighter, HIGHLIGHTER_COLORS[0], 28.0,
+    add(doc, InkKind::Highlighter, HIGHLIGHTER_QUICK_COLORS[0], 28.0,
         (0..=40).map(|i| {
             let t = i as f64 / 40.0;
             DVec2::new(-480.0 + t * 520.0, -40.0 + ((t * 18.0).sin() * 14.0))
         }).collect());
-    add(doc, InkKind::Highlighter, HIGHLIGHTER_COLORS[1], 34.0,
+    add(doc, InkKind::Highlighter, HIGHLIGHTER_QUICK_COLORS[1], 34.0,
         vec![DVec2::new(-120.0, -260.0), DVec2::new(-60.0, 220.0)]);
-    add(doc, InkKind::Highlighter, HIGHLIGHTER_COLORS[2], 24.0,
+    add(doc, InkKind::Highlighter, HIGHLIGHTER_QUICK_COLORS[2], 24.0,
         vec![DVec2::new(-520.0, 95.0), DVec2::new(120.0, 95.0)]);
 
     // Wavy handwriting-like lines.
-    for (row, &color) in PEN_COLORS.iter().enumerate().take(5) {
+    for (row, &color) in COMPACT_PALETTE_COLORS.iter().enumerate().take(5) {
         let y = -180.0 + row as f64 * 68.0;
         let freq = 0.045 + row as f64 * 0.012;
         let pts = (0..=260)
@@ -2455,18 +2649,18 @@ fn add_demo_strokes(doc: &mut Document) {
             DVec2::new(470.0, 120.0) + DVec2::new(a.cos(), a.sin()) * (4.0 + a * 4.6)
         })
         .collect();
-    add(doc, InkKind::Pen, PEN_COLORS[1], 1.6, spiral);
+    add(doc, InkKind::Pen, COMPACT_PALETTE_COLORS[1], 1.6, spiral);
 
     // Dots of increasing size + a hairline (tests min-radius fade).
     for i in 0..6 {
         let p = DVec2::new(-520.0 + i as f64 * 34.0, 260.0);
-        add(doc, InkKind::Pen, PEN_COLORS[6], 2.0 + i as f64 * 2.5, vec![p]);
+        add(doc, InkKind::Pen, COMPACT_PALETTE_COLORS[5], 2.0 + i as f64 * 2.5, vec![p]);
     }
-    add(doc, InkKind::Pen, PEN_COLORS[0], 0.4,
+    add(doc, InkKind::Pen, COMPACT_PALETTE_COLORS[0], 0.4,
         vec![DVec2::new(-520.0, 320.0), DVec2::new(200.0, 300.0)]);
 
     // Bold arrow (round joins).
-    add(doc, InkKind::Pen, PEN_COLORS[3], 5.0,
+    add(doc, InkKind::Pen, COMPACT_PALETTE_COLORS[3], 5.0,
         vec![DVec2::new(140.0, 230.0), DVec2::new(300.0, 230.0), DVec2::new(270.0, 205.0),
              DVec2::new(300.0, 230.0), DVec2::new(270.0, 255.0)]);
 
@@ -2520,7 +2714,7 @@ fn add_demo_m3_scene(doc: &mut Document) -> Vec<u64> {
     strokes.push(InkStroke::from_positions(
         hl1,
         InkKind::Highlighter,
-        HIGHLIGHTER_COLORS[2], // pink heading highlight
+        HIGHLIGHTER_QUICK_COLORS[2], // pink heading highlight
         34.0,
         &[DVec2::new(-490.0, -215.0), DVec2::new(220.0, -215.0)],
     ));
@@ -2528,28 +2722,28 @@ fn add_demo_m3_scene(doc: &mut Document) -> Vec<u64> {
     strokes.push(InkStroke::from_positions(
         hl2,
         InkKind::Highlighter,
-        HIGHLIGHTER_COLORS[0], // yellow highlight directly on top of pasted screenshot row
+        HIGHLIGHTER_QUICK_COLORS[0], // yellow highlight directly on top of pasted screenshot row
         20.0,
         &[DVec2::new(-485.0, 32.0), DVec2::new(-180.0, 32.0)],
     ));
 
     // 3. ER Diagram built with M3 Quick Shapes (Box, Diamond, Circle, Arrow, Line).
-    push_shape(doc, &mut strokes, ShapeKind::Box, DVec2::new(-100.0, -145.0), DVec2::new(50.0, -75.0), PEN_COLORS[1], 2.5);
-    push_shape(doc, &mut strokes, ShapeKind::Diamond, DVec2::new(115.0, -155.0), DVec2::new(255.0, -65.0), PEN_COLORS[2], 2.5);
-    push_shape(doc, &mut strokes, ShapeKind::Box, DVec2::new(320.0, -145.0), DVec2::new(470.0, -75.0), PEN_COLORS[4], 2.5);
+    push_shape(doc, &mut strokes, ShapeKind::Box, DVec2::new(-100.0, -145.0), DVec2::new(50.0, -75.0), COMPACT_PALETTE_COLORS[1], 2.5);
+    push_shape(doc, &mut strokes, ShapeKind::Diamond, DVec2::new(115.0, -155.0), DVec2::new(255.0, -65.0), COMPACT_PALETTE_COLORS[2], 2.5);
+    push_shape(doc, &mut strokes, ShapeKind::Box, DVec2::new(320.0, -145.0), DVec2::new(470.0, -75.0), COMPACT_PALETTE_COLORS[4], 2.5);
 
     // Connectors (straight lines & arrows)
-    push_shape(doc, &mut strokes, ShapeKind::Arrow, DVec2::new(50.0, -110.0), DVec2::new(115.0, -110.0), PEN_COLORS[0], 2.2);
-    push_shape(doc, &mut strokes, ShapeKind::Arrow, DVec2::new(255.0, -110.0), DVec2::new(320.0, -110.0), PEN_COLORS[0], 2.2);
+    push_shape(doc, &mut strokes, ShapeKind::Arrow, DVec2::new(50.0, -110.0), DVec2::new(115.0, -110.0), COMPACT_PALETTE_COLORS[0], 2.2);
+    push_shape(doc, &mut strokes, ShapeKind::Arrow, DVec2::new(255.0, -110.0), DVec2::new(320.0, -110.0), COMPACT_PALETTE_COLORS[0], 2.2);
 
     // Attribute ovals (Circle/Ellipse) + straight lines
-    push_shape(doc, &mut strokes, ShapeKind::Circle, DVec2::new(-125.0, -250.0), DVec2::new(-25.0, -195.0), PEN_COLORS[5], 2.0);
-    push_shape(doc, &mut strokes, ShapeKind::Line, DVec2::new(-65.0, -195.0), DVec2::new(-40.0, -145.0), PEN_COLORS[5], 1.8);
-    push_shape(doc, &mut strokes, ShapeKind::Circle, DVec2::new(15.0, -250.0), DVec2::new(115.0, -195.0), PEN_COLORS[5], 2.0);
-    push_shape(doc, &mut strokes, ShapeKind::Line, DVec2::new(55.0, -195.0), DVec2::new(20.0, -145.0), PEN_COLORS[5], 1.8);
+    push_shape(doc, &mut strokes, ShapeKind::Circle, DVec2::new(-125.0, -250.0), DVec2::new(-25.0, -195.0), COMPACT_PALETTE_COLORS[6], 2.0);
+    push_shape(doc, &mut strokes, ShapeKind::Line, DVec2::new(-65.0, -195.0), DVec2::new(-40.0, -145.0), COMPACT_PALETTE_COLORS[6], 1.8);
+    push_shape(doc, &mut strokes, ShapeKind::Circle, DVec2::new(15.0, -250.0), DVec2::new(115.0, -195.0), COMPACT_PALETTE_COLORS[6], 2.0);
+    push_shape(doc, &mut strokes, ShapeKind::Line, DVec2::new(55.0, -195.0), DVec2::new(20.0, -145.0), COMPACT_PALETTE_COLORS[6], 1.8);
 
     // Pen annotation arrow pointing from ER diagram into the pasted textbook screenshot.
-    push_shape(doc, &mut strokes, ShapeKind::Arrow, DVec2::new(-80.0, -65.0), DVec2::new(-185.0, 20.0), PEN_COLORS[3], 2.4);
+    push_shape(doc, &mut strokes, ShapeKind::Arrow, DVec2::new(-80.0, -65.0), DVec2::new(-185.0, 20.0), COMPACT_PALETTE_COLORS[3], 2.4);
 
     // Handwritten-style notes under the left screenshot.
     let note_id = doc.alloc_id();
@@ -2559,7 +2753,7 @@ fn add_demo_m3_scene(doc: &mut Document) -> Vec<u64> {
             DVec2::new(x, 215.0 + (x * 0.06).sin() * 9.0 + (x * 0.14).cos() * 3.5)
         })
         .collect();
-    strokes.push(InkStroke::from_positions(note_id, InkKind::Pen, PEN_COLORS[0], 2.0, &note_pts));
+    strokes.push(InkStroke::from_positions(note_id, InkKind::Pen, COMPACT_PALETTE_COLORS[0], 2.0, &note_pts));
 
     // Quick shape + arrow grouped with the right rotated image for a MIXED selection demo!
     let sel_box = push_shape(
@@ -2568,7 +2762,7 @@ fn add_demo_m3_scene(doc: &mut Document) -> Vec<u64> {
         ShapeKind::Box,
         DVec2::new(235.0, 245.0),
         DVec2::new(475.0, 305.0),
-        PEN_COLORS[6],
+        COMPACT_PALETTE_COLORS[5],
         2.5,
     );
     let sel_arrow = push_shape(
@@ -2577,7 +2771,7 @@ fn add_demo_m3_scene(doc: &mut Document) -> Vec<u64> {
         ShapeKind::Arrow,
         DVec2::new(355.0, 245.0),
         DVec2::new(355.0, 212.0),
-        PEN_COLORS[2],
+        COMPACT_PALETTE_COLORS[2],
         2.4,
     );
 
