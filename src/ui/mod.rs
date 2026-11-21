@@ -28,16 +28,16 @@ impl CanvasBg {
     pub fn rgb(self) -> [u8; 3] {
         match self {
             Self::PitchBlack => [0, 0, 0],
-            Self::AhmniSlate => [22, 29, 41],
-            Self::Charcoal => [18, 20, 26],
+            Self::AhmniSlate => [22, 29, 38],
+            Self::Charcoal => [20, 21, 24],
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::PitchBlack => "Pitch Black (#000000)",
-            Self::AhmniSlate => "Ahmni Slate (#161D29)",
-            Self::Charcoal => "Charcoal (#12141A)",
+            Self::AhmniSlate => "Ahmni Slate (#161D26)",
+            Self::Charcoal => "Justin Charcoal (#141518)",
         }
     }
 
@@ -96,7 +96,11 @@ pub struct UiState {
     pub last_pen_preset: usize,
     pub last_hl_preset: usize,
     pub palette_collapsed: bool,
+    pub tools_expanded: bool,
+    pub colors_expanded: bool,
+    #[allow(dead_code)]
     pub wheel_pinned: bool,
+    #[allow(dead_code)]
     pub wheel_popup: Option<WheelPopupState>,
     pub color_picker_open: bool,
     pub color_picker_anchor: ColorPickerAnchor,
@@ -110,6 +114,8 @@ impl Default for UiState {
             last_pen_preset: 0,
             last_hl_preset: 6,
             palette_collapsed: false,
+            tools_expanded: false,
+            colors_expanded: false,
             wheel_pinned: false,
             wheel_popup: None,
             color_picker_open: false,
@@ -121,10 +127,14 @@ impl Default for UiState {
 #[derive(Debug, Clone, Copy)]
 pub enum UiAction {
     SetPaletteCollapsed(bool),
+    ToggleToolsExpanded,
+    ToggleColorsExpanded,
+    ToggleFullscreen,
     SelectTool(ActiveToolKind),
     SelectShape(ShapeKind),
     SelectPreset(usize),
     TogglePresetKind(usize),
+    #[allow(dead_code)]
     TogglePan,
     ToggleLassoMode,
     SetLassoMode(LassoMode),

@@ -4,11 +4,14 @@ use egui::{Color32, Pos2, Rect, Shape, Stroke, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolIcon {
+    #[allow(dead_code)]
     Pan,
     Lasso,
     Eraser,
+    SliceEraser,
     Pen,
     Highlighter,
+    #[allow(dead_code)]
     Line,
     Arrow,
     Box,
@@ -26,14 +29,18 @@ pub enum ToolIcon {
     Lock,
     Unlock,
     ChevronUp,
+    ChevronDown,
     Export,
+    Fullscreen,
+    FullscreenExit,
+    ColorWheel,
 }
 
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Color32) {
     let c = rect.center();
-    let s = rect.size().min_elem() * 0.34;
-    let stroke = Stroke::new(1.25, color);
-    let thin = Stroke::new(1.1, color);
+    let s = rect.size().min_elem() * 0.36;
+    let stroke = Stroke::new(1.55, color);
+    let thin = Stroke::new(1.3, color);
 
     match icon {
         ToolIcon::Pan => {
@@ -267,11 +274,42 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Col
         }
         ToolIcon::ChevronUp => {
             let pts = vec![
-                Pos2::new(c.x - s * 0.58, c.y + s * 0.26),
-                Pos2::new(c.x, c.y - s * 0.32),
-                Pos2::new(c.x + s * 0.58, c.y + s * 0.26),
+                Pos2::new(c.x - s * 0.58, c.y + s * 0.24),
+                Pos2::new(c.x, c.y - s * 0.30),
+                Pos2::new(c.x + s * 0.58, c.y + s * 0.24),
             ];
             painter.add(Shape::line(pts, stroke));
+        }
+        ToolIcon::ChevronDown => {
+            let pts = vec![
+                Pos2::new(c.x - s * 0.58, c.y - s * 0.24),
+                Pos2::new(c.x, c.y + s * 0.30),
+                Pos2::new(c.x + s * 0.58, c.y - s * 0.24),
+            ];
+            painter.add(Shape::line(pts, stroke));
+        }
+        ToolIcon::SliceEraser => {
+            // Ahmni-style eraser with dashed slice line underneath
+            let poly = vec![
+                Pos2::new(c.x - s * 0.14, c.y - s * 0.72),
+                Pos2::new(c.x + s * 0.80, c.y - s * 0.14),
+                Pos2::new(c.x + s * 0.18, c.y + s * 0.66),
+                Pos2::new(c.x - s * 0.76, c.y + s * 0.10),
+            ];
+            painter.add(Shape::closed_line(poly, stroke));
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.44, c.y - s * 0.22), Pos2::new(c.x + s * 0.38, c.y + s * 0.28)],
+                thin,
+            );
+            // Dashed baseline distinguishes Slice from Whole-Stroke Eraser
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.74, c.y + s * 0.80), Pos2::new(c.x - s * 0.22, c.y + s * 0.80)],
+                thin,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + s * 0.10, c.y + s * 0.80), Pos2::new(c.x + s * 0.82, c.y + s * 0.80)],
+                thin,
+            );
         }
         ToolIcon::Export => {
             // Clean upward share/export arrow out of a subtle tray
@@ -286,6 +324,47 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Col
                 Pos2::new(c.x + s * 0.72, c.y + s * 0.18),
             ];
             painter.add(Shape::line(tray, thin));
+        }
+        ToolIcon::Fullscreen => {
+            // Crisp 4 outward corner brackets
+            let e = s * 0.78;
+            let k = s * 0.34;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let corner = Pos2::new(c.x + sx * e, c.y + sy * e);
+                painter.line_segment([corner, Pos2::new(corner.x - sx * k, corner.y)], stroke);
+                painter.line_segment([corner, Pos2::new(corner.x, corner.y - sy * k)], stroke);
+            }
+        }
+        ToolIcon::FullscreenExit => {
+            // Crisp 4 inward corner brackets
+            let e = s * 0.36;
+            let k = s * 0.42;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let corner = Pos2::new(c.x + sx * e, c.y + sy * e);
+                painter.line_segment([corner, Pos2::new(corner.x + sx * k, corner.y)], stroke);
+                painter.line_segment([corner, Pos2::new(corner.x, corner.y + sy * k)], stroke);
+            }
+        }
+        ToolIcon::ColorWheel => {
+            // Mini vibrant 6-hue ring icon for opening the Copic/OKLCH color picker
+            let hues = [
+                Color32::from_rgb(255, 79, 139),
+                Color32::from_rgb(255, 212, 0),
+                Color32::from_rgb(56, 229, 27),
+                Color32::from_rgb(56, 189, 248),
+                Color32::from_rgb(0, 136, 255),
+                Color32::from_rgb(192, 132, 252),
+            ];
+            let r = s * 0.72;
+            for (i, &col) in hues.iter().enumerate() {
+                let a0 = (i as f32 / 6.0) * std::f32::consts::TAU;
+                let a1 = ((i + 1) as f32 / 6.0) * std::f32::consts::TAU;
+                let am = (a0 + a1) * 0.5;
+                let p0 = Pos2::new(c.x + a0.cos() * r, c.y + a0.sin() * r);
+                let pm = Pos2::new(c.x + am.cos() * r, c.y + am.sin() * r);
+                let p1 = Pos2::new(c.x + a1.cos() * r, c.y + a1.sin() * r);
+                painter.add(Shape::line(vec![p0, pm, p1], Stroke::new(2.2, col)));
+            }
         }
     }
 }

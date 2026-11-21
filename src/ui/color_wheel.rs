@@ -147,10 +147,11 @@ pub fn show_color_picker(
     egui::Area::new(egui::Id::unique("etch_copic_color_picker"))
         .order(egui::Order::Foreground)
         .fixed_pos(anchor_pos)
+        .fade_in(false)
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(16, 16, 22, 240))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(44, 44, 58)))
+                .fill(Color32::from_rgba_unmultiplied(24, 30, 40, 250))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(76, 90, 114)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {

@@ -228,10 +228,11 @@ pub fn show_gallery(
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new(state.library_root.to_string_lossy())
-                    .font(FontId::monospace(9.5))
+                RichText::new("Local Library")
+                    .font(FontId::proportional(11.0))
                     .color(FG_DIM),
-            );
+            )
+            .on_hover_text(state.library_root.to_string_lossy().to_string());
             ui.add_space(14.0);
 
             ui.label(
@@ -568,21 +569,22 @@ pub fn show_gallery(
             }
         });
 
-    // ── Bottom Floating "+ New Drawing" Pill (Concepts signature!) ───────────
+    // ── Bottom Floating "+ New Drawing" Primary CTA Pill ─────────────────────
     if let Some(folder) = state.selected_folder.clone() {
         egui::Area::new(egui::Id::unique("etch_gallery_new_drawing_pill"))
-            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(118.0, -20.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(118.0, -22.0))
+            .fade_in(false)
             .show(&ctx, |ui| {
                 let btn = egui::Button::new(
                     RichText::new("+   New Drawing")
                         .font(FontId::proportional(13.5))
                         .strong()
-                        .color(FG_PRIMARY),
+                        .color(Color32::WHITE),
                 )
-                .fill(Color32::from_rgba_unmultiplied(24, 29, 40, 245))
-                .stroke(Stroke::new(1.2, Color32::from_rgb(54, 66, 86)))
+                .fill(Color32::from_rgb(38, 118, 226))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(86, 156, 248)))
                 .corner_radius(CornerRadius::same(20))
-                .min_size(Vec2::new(164.0, 38.0));
+                .min_size(Vec2::new(172.0, 40.0));
                 let resp = ui.add(btn);
                 if resp.clicked() {
                     action = Some(GalleryAction::CreateCanvas(folder));

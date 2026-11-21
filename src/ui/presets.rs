@@ -6,22 +6,38 @@ pub const PEN_WIDTH_RANGE: (f32, f32) = (0.5, 24.0);
 pub const HIGHLIGHTER_WIDTH_RANGE: (f32, f32) = (6.0, 64.0);
 pub const ERASER_WIDTH_RANGE: (f32, f32) = (4.0, 64.0);
 
-pub const PEN_WIDTH_PRESETS: [f32; 6] = [2.0, 3.0, 4.0, 8.0, 12.0, 20.0];
+pub const PEN_WIDTH_PRESETS: [f32; 6] = [1.0, 2.0, 4.0, 8.0, 12.0, 20.0];
 pub const HIGHLIGHTER_WIDTH_PRESETS: [f32; 6] = [12.0, 20.0, 28.0, 36.0, 42.0, 56.0];
 pub const ERASER_WIDTH_PRESETS: [f32; 6] = [8.0, 14.0, 20.0, 28.0, 40.0, 56.0];
 
-/// 2-row × 6-column high-contrast ink palette on pitch-black `#000000`.
-pub const COMPACT_PALETTE_COLORS: [[u8; 4]; 12] = [
-    // Row 1: Core study mindmapping colors
-    [248, 250, 252, 255], // Crisp White
+/// Ahmni-inspired primary 5 vivid colors (Row 1) + 5 secondary vivid colors (Row 2).
+/// All 100% luminous sRGB tuned to pop cleanly on Pitch Black, Ahmni Slate, and Justin Charcoal.
+pub const AHMNI_PRIMARY_COLORS: [[u8; 4]; 5] = [
+    [255, 79, 139, 255],  // Hot Pink
+    [255, 212, 0, 255],   // Bright Yellow
+    [56, 229, 27, 255],   // Neon Green
+    [0, 136, 255, 255],   // Electric Blue
+    [255, 255, 255, 255], // Pure White
+];
+
+pub const AHMNI_SECONDARY_COLORS: [[u8; 4]; 5] = [
     [56, 189, 248, 255],  // Cyan
-    [250, 204, 21, 255],  // Warm Yellow
-    [251, 113, 133, 255], // Coral Pink
-    [74, 222, 128, 255],  // Mint Green
     [251, 146, 60, 255],  // Orange
-    // Row 2: Secondary / accent colors
     [192, 132, 252, 255], // Violet
-    [96, 165, 250, 255],  // Sky Blue
+    [248, 113, 113, 255], // Crimson Red
+    [45, 212, 191, 255],  // Teal
+];
+
+/// Full 12-color palette (used by lasso recolor bar and presets).
+pub const COMPACT_PALETTE_COLORS: [[u8; 4]; 12] = [
+    [255, 255, 255, 255], // Pure White
+    [56, 189, 248, 255],  // Cyan
+    [255, 212, 0, 255],   // Bright Yellow
+    [255, 79, 139, 255],  // Hot Pink
+    [56, 229, 27, 255],   // Neon Green
+    [251, 146, 60, 255],  // Orange
+    [192, 132, 252, 255], // Violet
+    [0, 136, 255, 255],   // Electric Blue
     [248, 113, 113, 255], // Crimson Red
     [45, 212, 191, 255],  // Teal
     [163, 230, 53, 255],  // Lime

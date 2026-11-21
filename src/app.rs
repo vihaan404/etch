@@ -273,7 +273,7 @@ impl EtchApp {
             grid_enabled: true,
             zoom_locked: false,
             canvas_bg: CanvasBg::PitchBlack,
-            show_hints: true,
+            show_hints: false,
             show_telemetry: startup.show_telemetry,
             cursor_pos: None,
             last_cursor_pos: None,
@@ -868,6 +868,28 @@ impl EtchApp {
             UiAction::SetPaletteCollapsed(c) => {
                 self.ui.palette_collapsed = c;
                 self.request_redraw();
+            }
+            UiAction::ToggleToolsExpanded => {
+                self.ui.tools_expanded = !self.ui.tools_expanded;
+                self.request_redraw();
+            }
+            UiAction::ToggleColorsExpanded => {
+                self.ui.colors_expanded = !self.ui.colors_expanded;
+                if !self.ui.colors_expanded {
+                    self.ui.color_picker_open = false;
+                }
+                self.request_redraw();
+            }
+            UiAction::ToggleFullscreen => {
+                if let Some(window) = &self.window {
+                    let next = if window.fullscreen().is_some() {
+                        None
+                    } else {
+                        Some(winit::window::Fullscreen::Borderless(None))
+                    };
+                    window.set_fullscreen(next);
+                    self.request_redraw();
+                }
             }
             UiAction::SelectTool(tool) => self.select_tool(tool),
             UiAction::SelectShape(kind) => {
@@ -1475,9 +1497,16 @@ impl EtchApp {
         };
         let stats = self.renderer.as_ref().map(|r| r.stats()).unwrap_or_default();
 
-        // ── Top-left: Justin Sung–style collapsible compact palette ───────────
+        // ── Top-left & Top-right: Full Ahmni Dock + Utility Pill ─────────────
+        let is_fullscreen = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.fullscreen().is_some());
         let palette_view = CompactPaletteView {
             collapsed: self.ui.palette_collapsed,
+            tools_expanded: self.ui.tools_expanded,
+            colors_expanded: self.ui.colors_expanded,
+            is_fullscreen,
             tool: self.tool,
             shape_kind: self.shape_kind,
             lasso_mode: self.lasso_mode,
@@ -1498,34 +1527,14 @@ impl EtchApp {
             self.apply_ui_action(act);
         }
 
-        // ── Concepts-style Radial Wheel (cursor popup OR pinned bottom-left) ──
-        if let Some(popup) = self.ui.wheel_popup {
-            let wheel_view = RadialWheelView {
-                presets: &self.ui.presets,
-                active_preset: self.ui.active_preset,
-                center_pt: popup.center_pt,
-                is_popup: true,
-                hovered_slot_override: popup.hovered_slot,
-            };
-            if let Some(act) = show_radial_wheel(&ctx, &wheel_view) {
-                self.apply_ui_action(act);
-            }
-        } else if self.ui.wheel_pinned {
-            let pinned_center = Pos2::new(
-                16.0 + WHEEL_DIAMETER * 0.5,
-                (vp_pt.y - 16.0 - WHEEL_DIAMETER * 0.5).max(WHEEL_DIAMETER * 0.5 + 16.0),
-            );
-            let wheel_view = RadialWheelView {
-                presets: &self.ui.presets,
-                active_preset: self.ui.active_preset,
-                center_pt: pinned_center,
-                is_popup: false,
-                hovered_slot_override: None,
-            };
-            if let Some(act) = show_radial_wheel(&ctx, &wheel_view) {
-                self.apply_ui_action(act);
-            }
-        }
+        // Concepts radial wheel removed from active UI for a single unified Ahmni identity.
+        let _ = (show_radial_wheel, RadialWheelView {
+            presets: &self.ui.presets,
+            active_preset: self.ui.active_preset,
+            center_pt: Pos2::ZERO,
+            is_popup: false,
+            hovered_slot_override: None,
+        });
 
         // ── Copic Perceptual Color Picker ─────────────────────────────────────
         if self.ui.color_picker_open {
@@ -1568,7 +1577,8 @@ impl EtchApp {
             let doc_ram_mb = self.doc.estimated_ram_bytes() as f64 / (1024.0 * 1024.0);
 
             egui::Area::new(egui::Id::unique("etch_dev_telemetry_hud"))
-                .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-14.0, 14.0))
+                .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-14.0, 52.0))
+                .fade_in(false)
                 .show(&ctx, |ui| {
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(14, 14, 18, 230))
@@ -1662,6 +1672,7 @@ impl EtchApp {
             egui::Area::new(egui::Id::unique("etch_bottom_hints"))
                 .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -12.0))
                 .interactable(false)
+                .fade_in(false)
                 .show(&ctx, |ui| {
                     let coords = if let Some(cp) = self.cursor_pos {
                         let w = self.camera.screen_to_world(cp);
@@ -2052,6 +2063,7 @@ impl EtchApp {
 
         egui::Area::new(egui::Id::unique("etch_selection_bar"))
             .fixed_pos(Pos2::new(bar_x, bar_y))
+            .fade_in(false)
             .show(ctx, |ui| {
                 hud_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -2100,6 +2112,7 @@ impl EtchApp {
                 egui::Area::new(egui::Id::unique("etch_status_toast"))
                     .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 16.0))
                     .interactable(false)
+                    .fade_in(false)
                     .show(ctx, |ui| {
                         hud_frame().show(ui, |ui| {
                             ui.label(
@@ -3269,6 +3282,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                             self.show_telemetry = !self.show_telemetry;
                             self.request_redraw();
                         }
+                        KeyCode::F11 if pressed && !event.repeat => {
+                            self.apply_ui_action(UiAction::ToggleFullscreen);
+                        }
                         KeyCode::F9 if pressed && !event.repeat && !self.is_busy_editing() => {
                             // Stress test: 50k handwriting-like strokes (undoable as one step).
                             let t = Instant::now();
@@ -3626,6 +3642,7 @@ fn resolve_key_code(event: &KeyEvent) -> Option<KeyCode> {
         Key::Named(NamedKey::F1) => Some(KeyCode::F1),
         Key::Named(NamedKey::F3) => Some(KeyCode::F3),
         Key::Named(NamedKey::F9) => Some(KeyCode::F9),
+        Key::Named(NamedKey::F11) => Some(KeyCode::F11),
         Key::Character(s) => match s.to_ascii_lowercase().as_str() {
             "1" => Some(KeyCode::Digit1),
             "2" => Some(KeyCode::Digit2),
