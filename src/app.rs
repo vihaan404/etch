@@ -1916,15 +1916,42 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                     return;
                 }
 
-                let scroll_y = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y as f64 * 40.0,
-                    MouseScrollDelta::PixelDelta(pos) => pos.y,
+                let scale = self.scale_factor.max(1.0);
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        let px_per_line = 48.0 * scale;
+                        (x as f64 * px_per_line, y as f64 * px_per_line)
+                    }
+                    MouseScrollDelta::PixelDelta(pos) => (pos.x, pos.y),
                 };
 
-                if scroll_y.abs() > 1e-6 {
+                if self.modifiers.control_key() {
+                    // Two-finger touchpad pinch (Windows reports pinch as Ctrl + MouseWheel)
+                    // or Ctrl + Scroll wheel -> smooth cursor-anchored zoom.
+                    if dy.abs() > 1e-6 {
+                        let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
+                        let factor = (dy * 0.0032 / scale).exp();
+                        self.camera.zoom_at(anchor, factor);
+                        self.request_redraw();
+                    }
+                } else if dx.abs() > 1e-6 || dy.abs() > 1e-6 {
+                    // Excalidraw/Figma-style 2D panning via two-finger touchpad swipe (or Shift+Scroll).
+                    let pan_delta = if self.modifiers.shift_key() && dx.abs() <= 1e-6 {
+                        DVec2::new(dy, 0.0)
+                    } else {
+                        DVec2::new(dx, dy)
+                    };
+                    self.camera.pan_by_screen_delta(pan_delta);
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                if egui_consumed {
+                    return;
+                }
+                if delta.abs() > 1e-6 {
                     let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
-                    // Smooth exponential zoom anchored exactly at cursor.
-                    let factor = (scroll_y * 0.0028).exp();
+                    let factor = (delta * 1.5).exp();
                     self.camera.zoom_at(anchor, factor);
                     self.request_redraw();
                 }
