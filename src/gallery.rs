@@ -19,16 +19,16 @@ use crate::storage::{
     EtchSummary, FolderEntry, SortMode, THUMB_HEIGHT, THUMB_WIDTH, format_unix_date,
 };
 
-const SIDEBAR_BG: Color32 = Color32::from_rgb(17, 20, 27);
-const MAIN_BG: Color32 = Color32::from_rgb(12, 14, 19);
-const CARD_BG: Color32 = Color32::from_rgb(20, 24, 33);
-const ROW_SELECTED: Color32 = Color32::from_rgb(29, 36, 49);
-const ROW_HOVER: Color32 = Color32::from_rgb(23, 28, 38);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(35, 41, 54);
-const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-const FG_PRIMARY: Color32 = Color32::from_rgb(238, 242, 248);
-const FG_MUTED: Color32 = Color32::from_rgb(130, 142, 162);
-const FG_DIM: Color32 = Color32::from_rgb(88, 98, 116);
+const SIDEBAR_BG: Color32 = Color32::from_rgb(15, 15, 17);
+const MAIN_BG: Color32 = Color32::from_rgb(9, 9, 11);
+const CARD_BG: Color32 = Color32::from_rgb(20, 20, 23);
+const ROW_SELECTED: Color32 = Color32::from_rgb(31, 32, 36);
+const ROW_HOVER: Color32 = Color32::from_rgb(24, 24, 28);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 35, 40);
+const ACCENT_CYAN: Color32 = Color32::from_rgb(228, 230, 236);
+const FG_PRIMARY: Color32 = Color32::from_rgb(242, 243, 246);
+const FG_MUTED: Color32 = Color32::from_rgb(144, 146, 154);
+const FG_DIM: Color32 = Color32::from_rgb(94, 96, 104);
 const DANGER_RED: Color32 = Color32::from_rgb(244, 63, 94);
 
 #[derive(Debug, Clone)]
@@ -579,10 +579,10 @@ pub fn show_gallery(
                     RichText::new("+   New Drawing")
                         .font(FontId::proportional(13.5))
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(Color32::from_rgb(12, 13, 16)),
                 )
-                .fill(Color32::from_rgb(38, 118, 226))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(86, 156, 248)))
+                .fill(Color32::from_rgb(238, 240, 244))
+                .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(20))
                 .min_size(Vec2::new(172.0, 40.0));
                 let resp = ui.add(btn);

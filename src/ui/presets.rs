@@ -6,7 +6,7 @@ pub const PEN_WIDTH_RANGE: (f32, f32) = (0.5, 24.0);
 pub const HIGHLIGHTER_WIDTH_RANGE: (f32, f32) = (6.0, 64.0);
 pub const ERASER_WIDTH_RANGE: (f32, f32) = (4.0, 64.0);
 
-pub const PEN_WIDTH_PRESETS: [f32; 6] = [1.0, 2.0, 4.0, 8.0, 12.0, 20.0];
+pub const PEN_WIDTH_PRESETS: [f32; 6] = [1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
 pub const HIGHLIGHTER_WIDTH_PRESETS: [f32; 6] = [12.0, 20.0, 28.0, 36.0, 42.0, 56.0];
 pub const ERASER_WIDTH_PRESETS: [f32; 6] = [8.0, 14.0, 20.0, 28.0, 40.0, 56.0];
 

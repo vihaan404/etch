@@ -27,15 +27,43 @@ use super::{ActiveToolKind, CanvasBg, ColorPickerAnchor, UiAction};
 
 pub const COMPACT_PALETTE_WIDTH: f32 = 228.0;
 
-// Rich Ahmni slate-blue glass keycap palette (high contrast, tactile, zero muddy graying).
-const BAR_BG: Color32 = Color32::from_rgba_premultiplied(36, 45, 59, 236);
-const BAR_HOVER: Color32 = Color32::from_rgba_premultiplied(50, 63, 82, 244);
-const BAR_ACTIVE: Color32 = Color32::from_rgba_premultiplied(68, 86, 114, 252);
-const BAR_DIVIDER: Color32 = Color32::from_rgba_premultiplied(74, 88, 112, 175);
-const BAR_OUTLINE: Color32 = Color32::from_rgba_premultiplied(88, 104, 130, 180);
-const FG_NORMAL: Color32 = Color32::from_rgb(220, 229, 242);
-const FG_ACTIVE: Color32 = Color32::from_rgb(255, 255, 255);
-const FG_DISABLED: Color32 = Color32::from_rgb(92, 102, 118);
+/// Adaptive borderless glass palette matched to the active canvas background.
+#[derive(Clone, Copy)]
+struct DockTheme {
+    bg: Color32,
+    hover: Color32,
+    active: Color32,
+    divider: Color32,
+    fg_normal: Color32,
+    fg_active: Color32,
+    fg_disabled: Color32,
+}
+
+impl DockTheme {
+    fn for_bg(canvas_bg: CanvasBg) -> Self {
+        match canvas_bg {
+            CanvasBg::AhmniSlate => Self {
+                bg: Color32::from_rgba_unmultiplied(33, 41, 53, 232),
+                hover: Color32::from_rgba_unmultiplied(45, 55, 71, 244),
+                active: Color32::from_rgba_unmultiplied(61, 75, 96, 252),
+                divider: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                fg_normal: Color32::from_rgb(208, 216, 228),
+                fg_active: Color32::from_rgb(255, 255, 255),
+                fg_disabled: Color32::from_rgb(90, 100, 115),
+            },
+            // Neutral modern dark charcoal for Pitch Black & Justin Charcoal (zero blueish cast).
+            CanvasBg::PitchBlack | CanvasBg::Charcoal => Self {
+                bg: Color32::from_rgba_unmultiplied(27, 28, 32, 234),
+                hover: Color32::from_rgba_unmultiplied(40, 42, 48, 244),
+                active: Color32::from_rgba_unmultiplied(58, 60, 68, 252),
+                divider: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                fg_normal: Color32::from_rgb(208, 210, 216),
+                fg_active: Color32::from_rgb(255, 255, 255),
+                fg_disabled: Color32::from_rgb(88, 90, 98),
+            },
+        }
+    }
+}
 
 pub struct CompactPaletteView<'a> {
     pub collapsed: bool,
@@ -78,6 +106,7 @@ pub fn show_compact_palette(
     view: &CompactPaletteView<'_>,
 ) -> Option<UiAction> {
     let mut action: Option<UiAction> = None;
+    let theme = DockTheme::for_bg(view.canvas_bg);
 
     // ── Top-Right Ahmni Utility Pill: [Grid | BG | Export | Fullscreen] ──────
     egui::Area::new(egui::Id::unique("etch_top_right_pill"))
@@ -124,7 +153,9 @@ pub fn show_compact_palette(
                     action: UiAction::ToggleFullscreen,
                 },
             ];
-            if let Some(a) = draw_segmented_bar(ui, "top_right", 152.0, 30.0, 7.0, &right_items) {
+            if let Some(a) =
+                draw_segmented_bar(ui, "top_right", 152.0, 30.0, 7.0, theme, &right_items)
+            {
                 action = Some(a);
             }
         });
@@ -134,7 +165,7 @@ pub fn show_compact_palette(
         .anchor(egui::Align2::LEFT_TOP, Vec2::new(14.0, 14.0))
         .fade_in(false)
         .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
 
             // Top-left micro pill: [< Gallery | Eye Hide/Show]
             let top_left_items = [
@@ -157,7 +188,9 @@ pub fn show_compact_palette(
                     action: UiAction::SetPaletteCollapsed(!view.collapsed),
                 },
             ];
-            if let Some(a) = draw_segmented_bar(ui, "top_left", 76.0, 30.0, 7.0, &top_left_items) {
+            if let Some(a) =
+                draw_segmented_bar(ui, "top_left", 76.0, 30.0, 7.0, theme, &top_left_items)
+            {
                 action = Some(a);
             }
 
@@ -226,7 +259,7 @@ pub fn show_compact_palette(
                     action: UiAction::SetZoomPercent(200.0),
                 },
             ];
-            if let Some(a) = draw_segmented_bar(ui, "zoom", w, 28.0, 7.0, &zoom_items) {
+            if let Some(a) = draw_segmented_bar(ui, "zoom", w, 28.0, 7.0, theme, &zoom_items) {
                 action = Some(a);
             }
 
@@ -294,7 +327,7 @@ pub fn show_compact_palette(
                     action: UiAction::SelectTool(ActiveToolKind::Pen),
                 },
             ];
-            if let Some(a) = draw_segmented_bar(ui, "tools", w, 32.0, 7.0, &tool_items) {
+            if let Some(a) = draw_segmented_bar(ui, "tools", w, 32.0, 7.0, theme, &tool_items) {
                 action = Some(a);
             }
 
@@ -345,7 +378,7 @@ pub fn show_compact_palette(
                         action: UiAction::SelectShape(ShapeKind::Circle),
                     },
                 ];
-                if let Some(a) = draw_segmented_bar(ui, "actions", w, 32.0, 7.0, &extra_items) {
+                if let Some(a) = draw_segmented_bar(ui, "actions", w, 32.0, 7.0, theme, &extra_items) {
                     action = Some(a);
                 }
             }
@@ -380,12 +413,12 @@ pub fn show_compact_palette(
                         action: UiAction::ToggleLassoMode,
                     },
                 ];
-                if let Some(a) = draw_segmented_bar(ui, "lasso_ctx", w, 24.0, 6.0, &ctx_items) {
+                if let Some(a) = draw_segmented_bar(ui, "lasso_ctx", w, 24.0, 6.0, theme, &ctx_items) {
                     action = Some(a);
                 }
             }
 
-            // ── Row 3: Stroke Width Presets [1 | 2 | 4 | 8 | 12 | 20] ────────
+            // ── Row 3: Stroke Width Presets [1.5 | 2 | 3 | 4 | 6 | 8] ──────
             let (widths, current_w): (&[f32; 6], f32) = match view.tool {
                 ActiveToolKind::Eraser => (&ERASER_WIDTH_PRESETS, view.eraser_width_pt),
                 ActiveToolKind::Highlighter => (&HIGHLIGHTER_WIDTH_PRESETS, view.active_preset.width_pt),
@@ -394,19 +427,28 @@ pub fn show_compact_palette(
                     InkKind::Pen => (&PEN_WIDTH_PRESETS, view.active_preset.width_pt),
                 },
             };
-            let labels: Vec<String> = widths.iter().map(|v| format!("{v:.0}")).collect();
+            let labels: Vec<String> = widths
+                .iter()
+                .map(|v| {
+                    if (v - v.round()).abs() < 0.05 {
+                        format!("{v:.0}")
+                    } else {
+                        format!("{v:.1}")
+                    }
+                })
+                .collect();
             let width_items: Vec<SegSpec<'_>> = widths
                 .iter()
                 .zip(labels.iter())
                 .map(|(&val, txt)| SegSpec {
-                    content: SegContent::Text(txt.as_str(), 11.0),
-                    active: (current_w - val).abs() < 0.55,
+                    content: SegContent::Text(txt.as_str(), 10.5),
+                    active: (current_w - val).abs() < 0.25,
                     enabled: true,
                     tooltip: "Stroke width preset ([ / ] to nudge)",
                     action: UiAction::SetWidthPt(val),
                 })
                 .collect();
-            if let Some(a) = draw_segmented_bar(ui, "widths", w, 28.0, 7.0, &width_items) {
+            if let Some(a) = draw_segmented_bar(ui, "widths", w, 28.0, 7.0, theme, &width_items) {
                 action = Some(a);
             }
 
@@ -444,11 +486,11 @@ pub fn show_compact_palette(
                 se: 0,
             };
             let toggle_fill = if view.colors_expanded {
-                BAR_ACTIVE
+                theme.active
             } else if toggle_resp.hovered() {
-                BAR_HOVER
+                theme.hover
             } else {
-                BAR_BG
+                theme.bg
             };
             painter.rect_filled(toggle_rect, toggle_cr, toggle_fill);
             draw_icon(
@@ -460,9 +502,9 @@ pub fn show_compact_palette(
                     ToolIcon::ChevronDown
                 },
                 if view.colors_expanded {
-                    FG_ACTIVE
+                    theme.fg_active
                 } else {
-                    FG_NORMAL
+                    theme.fg_normal
                 },
             );
             if toggle_resp.clicked() {
@@ -563,40 +605,37 @@ pub fn show_compact_palette(
                     se: r,
                 };
                 let wheel_fill = if view.color_picker_open {
-                    BAR_ACTIVE
+                    theme.active
                 } else if wheel_resp.hovered() {
-                    BAR_HOVER
+                    theme.hover
                 } else {
-                    BAR_BG
+                    theme.bg
                 };
                 painter.rect_filled(wheel_rect, wheel_cr, wheel_fill);
-                draw_icon(painter, wheel_rect.shrink(4.0), ToolIcon::ColorWheel, FG_ACTIVE);
+                draw_icon(
+                    painter,
+                    wheel_rect.shrink(4.0),
+                    ToolIcon::ColorWheel,
+                    theme.fg_active,
+                );
                 if wheel_resp.clicked() {
                     action = Some(UiAction::ToggleColorPicker(ColorPickerAnchor::CompactPalette));
                     wheel_resp.surrender_focus();
                 }
             }
 
-            // Outer frame around color block
-            painter.rect_stroke(
-                grid_rect,
-                7.0,
-                Stroke::new(1.0, BAR_OUTLINE),
-                egui::StrokeKind::Outside,
-            );
-
             // Signature Ahmni double-framed active color indicator (white outer + dark inner)
             if let Some(sr) = selected_rect {
                 painter.rect_stroke(
                     sr.shrink(1.5),
                     3.0,
-                    Stroke::new(2.2, Color32::from_rgb(16, 20, 28)),
+                    Stroke::new(2.0, Color32::from_rgb(16, 17, 20)),
                     egui::StrokeKind::Inside,
                 );
                 painter.rect_stroke(
                     sr,
                     4.0,
-                    Stroke::new(2.2, Color32::WHITE),
+                    Stroke::new(2.0, Color32::WHITE),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -605,13 +644,14 @@ pub fn show_compact_palette(
     action
 }
 
-/// Draws a single flush rounded Ahmni segmented bar with crisp 1px hairline dividers.
+/// Draws a sleek, borderless modern segmented glass bar with whisper-thin internal hairlines.
 fn draw_segmented_bar(
     ui: &mut egui::Ui,
     id_salt: &str,
     total_w: f32,
     height: f32,
     radius: f32,
+    theme: DockTheme,
     items: &[SegSpec<'_>],
 ) -> Option<UiAction> {
     if items.is_empty() {
@@ -645,31 +685,20 @@ fn draw_segmented_bar(
             se: if i + 1 == n { r } else { 0 },
         };
         let fill = if item.active {
-            BAR_ACTIVE
+            theme.active
         } else if item.enabled && resp.hovered() {
-            BAR_HOVER
+            theme.hover
         } else {
-            BAR_BG
+            theme.bg
         };
         painter.rect_filled(seg_rect, cr, fill);
 
-        // Subtle bright top highlight line on active keycaps so active state reads in 0.1s.
-        if item.active {
-            painter.line_segment(
-                [
-                    Pos2::new(seg_rect.min.x + 3.0, seg_rect.min.y + 1.5),
-                    Pos2::new(seg_rect.max.x - 3.0, seg_rect.min.y + 1.5),
-                ],
-                Stroke::new(1.5, Color32::from_rgba_unmultiplied(186, 230, 253, 190)),
-            );
-        }
-
         let fg = if !item.enabled {
-            FG_DISABLED
+            theme.fg_disabled
         } else if item.active {
-            FG_ACTIVE
+            theme.fg_active
         } else {
-            FG_NORMAL
+            theme.fg_normal
         };
 
         match item.content {
@@ -695,10 +724,10 @@ fn draw_segmented_bar(
         if i > 0 {
             painter.line_segment(
                 [
-                    Pos2::new(seg_rect.min.x, bar_rect.min.y + 4.0),
-                    Pos2::new(seg_rect.min.x, bar_rect.max.y - 4.0),
+                    Pos2::new(seg_rect.min.x, bar_rect.min.y + 5.0),
+                    Pos2::new(seg_rect.min.x, bar_rect.max.y - 5.0),
                 ],
-                Stroke::new(1.0, BAR_DIVIDER),
+                Stroke::new(1.0, theme.divider),
             );
         }
 
@@ -707,13 +736,6 @@ fn draw_segmented_bar(
             resp.surrender_focus();
         }
     }
-
-    painter.rect_stroke(
-        bar_rect,
-        radius,
-        Stroke::new(1.0, BAR_OUTLINE),
-        egui::StrokeKind::Inside,
-    );
 
     fired
 }

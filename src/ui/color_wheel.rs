@@ -150,8 +150,8 @@ pub fn show_color_picker(
         .fade_in(false)
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(24, 30, 40, 250))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(76, 90, 114)))
+                .fill(Color32::from_rgba_unmultiplied(22, 23, 27, 250))
+                .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
