@@ -33,9 +33,11 @@ struct VOut {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) a: vec2<f32>,
     @location(1) @interpolate(flat) b: vec2<f32>,
-    @location(2) @interpolate(flat) radius_px: f32,
-    @location(3) @interpolate(flat) fade: f32,
-    @location(4) @interpolate(flat) color: vec4<f32>,
+    @location(2) @interpolate(flat) r0_px: f32,
+    @location(3) @interpolate(flat) r1_px: f32,
+    @location(4) @interpolate(flat) fade0: f32,
+    @location(5) @interpolate(flat) fade1: f32,
+    @location(6) @interpolate(flat) color: vec4<f32>,
 };
 
 fn world_to_px(p: vec2<f32>) -> vec2<f32> {
@@ -56,9 +58,12 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
 
     let a = world_to_px(p0.pos);
     let b = world_to_px(p1.pos);
-    let true_r = p0.radius * u.zoom;
-    let r = max(true_r, u.min_radius_px);
-    let ext = r + 1.5;
+    let true_r0 = p0.radius * u.zoom;
+    let p1_abs = abs(p1.radius);
+    let true_r1 = select(true_r0, p1_abs * u.zoom, p1_abs > 1e-6);
+    let r0 = max(true_r0, u.min_radius_px);
+    let r1 = max(true_r1, u.min_radius_px);
+    let ext = max(r0, r1) + 1.5;
 
     let min_p = min(a, b) - vec2<f32>(ext);
     let max_p = max(a, b) + vec2<f32>(ext);
@@ -75,7 +80,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     }
     let nrm = vec2<f32>(-dir.y, dir.x);
 
-    // Two triangles covering the capsule's bounding rectangle (+AA margin).
+    // Two triangles covering the tapered capsule's bounding rectangle (+AA margin).
     var corner = array<vec2<f32>, 6>(
         vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(0.0, 1.0),
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
@@ -88,8 +93,10 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     out.position = vec4<f32>(ndc, 0.0, 1.0);
     out.a = a;
     out.b = b;
-    out.radius_px = r;
-    out.fade = clamp(true_r / u.min_radius_px, 0.3, 1.0);
+    out.r0_px = r0;
+    out.r1_px = r1;
+    out.fade0 = clamp(true_r0 / u.min_radius_px, 0.3, 1.0);
+    out.fade1 = clamp(true_r1 / u.min_radius_px, 0.3, 1.0);
     out.color = unpack4x8unorm(p0.color);
     return out;
 }
@@ -103,7 +110,9 @@ fn coverage(in: VOut) -> f32 {
         t = clamp(dot(p - in.a, ab) / len2, 0.0, 1.0);
     }
     let dist = length(p - (in.a + ab * t));
-    return clamp(in.radius_px - dist + 0.5, 0.0, 1.0) * in.fade;
+    let r_t = mix(in.r0_px, in.r1_px, t);
+    let fade_t = mix(in.fade0, in.fade1, t);
+    return clamp(r_t - dist + 0.5, 0.0, 1.0) * fade_t;
 }
 
 // Normal ink: straight alpha, standard "over" blending onto the canvas.

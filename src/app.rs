@@ -188,6 +188,8 @@ pub struct EtchApp {
     grid_enabled: bool,
     zoom_locked: bool,
     canvas_bg: CanvasBg,
+    natural_ink: bool,
+    last_pen_pressure: f32,
     show_hints: bool,
     show_telemetry: bool,
 
@@ -273,6 +275,8 @@ impl EtchApp {
             grid_enabled: true,
             zoom_locked: false,
             canvas_bg: CanvasBg::PitchBlack,
+            natural_ink: true,
+            last_pen_pressure: 0.5,
             show_hints: false,
             show_telemetry: startup.show_telemetry,
             cursor_pos: None,
@@ -508,13 +512,15 @@ impl EtchApp {
         let world = self.camera.screen_to_world(cursor);
         let preset = *self.active_preset();
         let width = preset.width_pt as f64 * self.scale_factor / self.camera.zoom;
-        let mut builder = StrokeBuilder::begin(
+        let mut builder = StrokeBuilder::begin_with_dynamics(
             world,
             kind,
             preset.color,
             width,
             preset.smoothing as f64,
             1.0 / self.camera.zoom,
+            self.natural_ink,
+            self.last_pen_pressure,
         );
         builder.set_straight(self.modifiers.shift_key());
         self.builder = Some(builder);
@@ -671,7 +677,7 @@ impl EtchApp {
                 let shift = self.modifiers.shift_key();
                 if let Some(builder) = &mut self.builder {
                     builder.set_straight(shift);
-                    builder.push(world);
+                    builder.push_with_pressure(world, self.last_pen_pressure);
                 }
             }
             DragAction::Shape => {
@@ -728,7 +734,10 @@ impl EtchApp {
                     && let Some(builder) = &mut self.builder
                 {
                     builder.set_straight(shift);
-                    builder.push(self.camera.screen_to_world(pos));
+                    builder.push_with_pressure(
+                        self.camera.screen_to_world(pos),
+                        self.last_pen_pressure,
+                    );
                 }
                 if cancelled {
                     self.builder = None;
@@ -2551,6 +2560,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 if let Some(raw_tp) = &mut self.raw_touchpad {
                     raw_tp.stop_inertia();
                 }
+                self.last_pen_pressure = event.pressure;
                 self.cursor_pos = Some(current);
                 self.last_cursor_pos = Some(current);
 
@@ -2583,6 +2593,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 self.request_redraw();
             }
             PenPhase::Move => {
+                self.last_pen_pressure = event.pressure;
                 let prev = self.last_cursor_pos.unwrap_or(current);
                 let delta = current - prev;
                 self.cursor_pos = Some(current);
@@ -2600,6 +2611,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 self.request_redraw();
             }
             PenPhase::Up | PenPhase::Cancel => {
+                self.last_pen_pressure = event.pressure;
                 self.cursor_pos = Some(current);
                 self.last_cursor_pos = Some(current);
 
@@ -3274,6 +3286,16 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                             self.camera.zoom_at(anchor, 1.0 / 1.2);
                             self.request_redraw();
                         }
+                        KeyCode::KeyN if pressed && !event.repeat && !ctrl => {
+                            self.natural_ink = !self.natural_ink;
+                            let label = if self.natural_ink {
+                                "Natural Ink ON (subtle taper + pressure hint)"
+                            } else {
+                                "Pure Monoline ON (uniform width)"
+                            };
+                            self.set_toast(label);
+                            self.request_redraw();
+                        }
                         KeyCode::F1 if pressed && !event.repeat => {
                             self.show_hints = !self.show_hints;
                             self.request_redraw();
@@ -3377,6 +3399,10 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
                 if egui_consumed && state == ElementState::Pressed {
                     return;
+                }
+                if state == ElementState::Pressed {
+                    // Mouse input uses neutral pressure (0.5) so velocity taper still feels natural.
+                    self.last_pen_pressure = 0.5;
                 }
 
                 match state {
@@ -3661,6 +3687,7 @@ fn resolve_key_code(event: &KeyEvent) -> Option<KeyCode> {
             "q" => Some(KeyCode::KeyQ),
             "w" => Some(KeyCode::KeyW),
             "c" => Some(KeyCode::KeyC),
+            "n" => Some(KeyCode::KeyN),
             "p" => Some(KeyCode::KeyP),
             "m" => Some(KeyCode::KeyM),
             "r" => Some(KeyCode::KeyR),

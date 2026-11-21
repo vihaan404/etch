@@ -4,6 +4,8 @@
 //! `StrokePoint::pressure` is stored (always `1.0` for now) so an optional pressure
 //! toggle can be added later without changing the data model / file format.
 
+use std::time::Instant;
+
 use glam::DVec2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,10 +90,14 @@ impl Stroke {
     ) -> Self {
         let points = points.into();
         let mut bounds = Aabb::EMPTY;
+        let mut max_mult = 1.0f64;
         for p in points.iter() {
             bounds.include(p.pos);
+            if kind == InkKind::Pen {
+                max_mult = max_mult.max((p.pressure as f64).clamp(0.45, 1.40));
+            }
         }
-        let bounds = bounds.expand(width * 0.5);
+        let bounds = bounds.expand(width * 0.5 * max_mult);
         Self {
             id,
             kind,
@@ -134,11 +140,19 @@ pub struct StrokeBuilder {
     filtered: DVec2,
     raw_last: DVec2,
     samples: Vec<DVec2>,
+    /// Per-sample natural ink width multiplier (`1.0` for pure monoline).
+    weights: Vec<f32>,
+    /// Subtle velocity taper + tightly clamped smoothed pressure hint (`0.86..=1.14`).
+    natural_ink: bool,
+    smoothed_pressure: f32,
+    smoothed_speed_px: f64,
+    last_time: Instant,
     /// When true (Shift held while drawing), snaps the stroke to a crisp straight line.
     straight: bool,
 }
 
 impl StrokeBuilder {
+    #[allow(dead_code)]
     pub fn begin(
         start: DVec2,
         kind: InkKind,
@@ -147,6 +161,26 @@ impl StrokeBuilder {
         smoothing: f64,
         px_world: f64,
     ) -> Self {
+        Self::begin_with_dynamics(start, kind, color, width, smoothing, px_world, false, 0.5)
+    }
+
+    pub fn begin_with_dynamics(
+        start: DVec2,
+        kind: InkKind,
+        color: [u8; 4],
+        width: f64,
+        smoothing: f64,
+        px_world: f64,
+        natural_ink: bool,
+        initial_pressure: f32,
+    ) -> Self {
+        let natural = natural_ink && kind == InkKind::Pen;
+        let p = initial_pressure.clamp(0.0, 1.0);
+        let init_w = if natural {
+            natural_weight_multiplier(p, 0.0)
+        } else {
+            1.0
+        };
         Self {
             kind,
             color,
@@ -156,6 +190,11 @@ impl StrokeBuilder {
             filtered: start,
             raw_last: start,
             samples: vec![start],
+            weights: vec![init_w],
+            natural_ink: natural,
+            smoothed_pressure: p,
+            smoothed_speed_px: 0.0,
+            last_time: Instant::now(),
             straight: false,
         }
     }
@@ -164,7 +203,25 @@ impl StrokeBuilder {
         self.straight = straight;
     }
 
+    #[allow(dead_code)]
     pub fn push(&mut self, raw: DVec2) {
+        self.push_with_pressure(raw, 0.5);
+    }
+
+    pub fn push_with_pressure(&mut self, raw: DVec2, raw_pressure: f32) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_time).as_secs_f64();
+        let raw_step_px = raw.distance(self.raw_last) / self.px_world;
+        if dt > 0.0004 && dt < 0.2 {
+            let inst_speed = raw_step_px / dt;
+            self.smoothed_speed_px = self.smoothed_speed_px * 0.72 + inst_speed * 0.28;
+        }
+        self.last_time = now;
+
+        // Smooth hardware Huion pressure over ~3-4 packets so nib jitter never creates beads.
+        let p = raw_pressure.clamp(0.0, 1.0);
+        self.smoothed_pressure = self.smoothed_pressure * 0.65 + p * 0.35;
+
         self.raw_last = raw;
         // smoothing 0 → follow pen exactly; smoothing 1 → heavy (but still responsive) lag.
         let follow = 1.0 - 0.85 * self.smoothing;
@@ -174,18 +231,27 @@ impl StrokeBuilder {
             && self.filtered.distance(*last) >= min_step
         {
             self.samples.push(self.filtered);
+            let w = if self.natural_ink {
+                natural_weight_multiplier(self.smoothed_pressure, self.smoothed_speed_px)
+            } else {
+                1.0
+            };
+            self.weights.push(w);
         }
     }
 
     /// Stabilized samples plus a catch-up tail that lands exactly on the last raw pen position.
-    fn samples_with_tail(&self) -> Vec<DVec2> {
+    fn samples_with_tail(&self) -> (Vec<DVec2>, Vec<f32>) {
         let mut pts = self.samples.clone();
+        let mut wts = self.weights.clone();
         let last = *pts.last().unwrap_or(&self.raw_last);
         let gap = last.distance(self.raw_last);
         if gap > 0.5 * self.px_world {
             pts.push(self.raw_last);
+            let tail_w = *wts.last().unwrap_or(&1.0);
+            wts.push(tail_w);
         }
-        pts
+        (pts, wts)
     }
 
     pub fn preview(&self) -> Stroke {
@@ -199,14 +265,131 @@ impl StrokeBuilder {
             };
             return Stroke::from_positions(0, self.kind, self.color, self.width, &pts);
         }
-        let pts = smooth_polyline(&self.samples_with_tail(), self.px_world);
-        Stroke::from_positions(0, self.kind, self.color, self.width, &pts)
+        let (raw_pts, raw_wts) = self.samples_with_tail();
+        let pts = smooth_polyline(&raw_pts, self.px_world);
+        if !self.natural_ink || pts.len() <= 1 {
+            return Stroke::from_positions(0, self.kind, self.color, self.width, &pts);
+        }
+
+        // Interpolate the natural weight profile smoothly along arc-length, then apply
+        // a subtle start & flick-end taper so handwriting ends cleanly like a fine nib.
+        let mut stroke_pts = interpolate_weights_by_arclen(&raw_pts, &raw_wts, &pts);
+        apply_subtle_end_taper(&mut stroke_pts, self.px_world, self.smoothed_speed_px);
+        Stroke::new(0, self.kind, self.color, self.width, stroke_pts)
     }
 
     pub fn finish(self, id: u64) -> Stroke {
         let mut stroke = self.preview();
         stroke.id = id;
         stroke
+    }
+}
+
+/// Computes the subtle Natural Ink width multiplier from smoothed pressure (`0..=1`) and
+/// screen-space writing speed (`px/sec`).
+/// - Pressure is tightly clamped to `0.86..=1.14` (centered around normal writing pressure `0.5`)
+///   so light strokes never disappear and heavy strokes never blob.
+/// - Speed gently narrows fast flicks from `1.04×` (slow) down to `0.78×` (fast flick).
+pub fn natural_weight_multiplier(pressure: f32, speed_px_s: f64) -> f32 {
+    let p = pressure.clamp(0.0, 1.0);
+    // Gentle S-curve centered at 0.5 -> [0.86, 1.14]
+    let p_smooth = p * p * (3.0 - 2.0 * p);
+    let press_mult = 0.86 + 0.28 * p_smooth;
+
+    // Velocity taper: smoothstep over [120, 1400] px/s -> [1.04, 0.78]
+    let v_t = ((speed_px_s - 120.0) / 1280.0).clamp(0.0, 1.0);
+    let v_smooth = (v_t * v_t * (3.0 - 2.0 * v_t)) as f32;
+    let vel_mult = 1.04 - 0.26 * v_smooth;
+
+    (press_mult * vel_mult).clamp(0.70, 1.18)
+}
+
+fn cumulative_lengths(pts: &[DVec2]) -> Vec<f64> {
+    let mut cum = Vec::with_capacity(pts.len());
+    let mut total = 0.0;
+    cum.push(0.0);
+    for w in pts.windows(2) {
+        total += w[0].distance(w[1]);
+        cum.push(total);
+    }
+    cum
+}
+
+fn interpolate_weights_by_arclen(
+    src_pts: &[DVec2],
+    src_wts: &[f32],
+    dst_pts: &[DVec2],
+) -> Vec<StrokePoint> {
+    if src_pts.is_empty() || src_wts.is_empty() {
+        return dst_pts
+            .iter()
+            .map(|&pos| StrokePoint { pos, pressure: 1.0 })
+            .collect();
+    }
+    let src_cum = cumulative_lengths(src_pts);
+    let src_total = *src_cum.last().unwrap_or(&0.0);
+    let dst_cum = cumulative_lengths(dst_pts);
+    let dst_total = *dst_cum.last().unwrap_or(&0.0);
+
+    if src_total < 1e-9 || dst_total < 1e-9 {
+        let w = src_wts[0];
+        return dst_pts
+            .iter()
+            .map(|&pos| StrokePoint { pos, pressure: w })
+            .collect();
+    }
+
+    let mut j = 0usize;
+    let mut out = Vec::with_capacity(dst_pts.len());
+    for (i, &pos) in dst_pts.iter().enumerate() {
+        let target_s = (dst_cum[i] / dst_total) * src_total;
+        while j + 1 < src_cum.len() && src_cum[j + 1] < target_s {
+            j += 1;
+        }
+        let w = if j + 1 < src_wts.len() {
+            let span = (src_cum[j + 1] - src_cum[j]).max(1e-9);
+            let frac = ((target_s - src_cum[j]) / span).clamp(0.0, 1.0) as f32;
+            src_wts[j] + (src_wts[j + 1] - src_wts[j]) * frac
+        } else {
+            *src_wts.last().unwrap_or(&1.0)
+        };
+        out.push(StrokePoint { pos, pressure: w });
+    }
+    out
+}
+
+/// Applies a crisp, subtle fountain-pen taper at the very start (~5px) and flicked tail (~10px)
+/// of a stroke so handwritten letters and arrows finish organically.
+fn apply_subtle_end_taper(pts: &mut [StrokePoint], px_world: f64, exit_speed_px: f64) {
+    if pts.len() < 3 {
+        return;
+    }
+    let positions: Vec<DVec2> = pts.iter().map(|p| p.pos).collect();
+    let cum = cumulative_lengths(&positions);
+    let total = *cum.last().unwrap_or(&0.0);
+    if total < 4.0 * px_world {
+        return;
+    }
+
+    let start_len = (5.0 * px_world).min(total * 0.25);
+    // Faster exit flicks get a slightly sharper, longer tail; slow deliberate strokes stay fuller.
+    let flick_t = ((exit_speed_px - 150.0) / 900.0).clamp(0.0, 1.0);
+    let end_len = ((7.0 + 6.0 * flick_t) * px_world).min(total * 0.35);
+    let end_min = (0.76 - 0.16 * flick_t) as f32; // 0.76 (slow) down to 0.60 (fast flick)
+
+    for (i, pt) in pts.iter_mut().enumerate() {
+        let s = cum[i];
+        let mut mult = 1.0f32;
+        if s < start_len {
+            let t = (s / start_len).clamp(0.0, 1.0) as f32;
+            mult *= 0.85 + 0.15 * t;
+        }
+        let rem = total - s;
+        if rem < end_len {
+            let t = (rem / end_len).clamp(0.0, 1.0) as f32;
+            mult *= end_min + (1.0 - end_min) * t;
+        }
+        pt.pressure = (pt.pressure * mult).clamp(0.50, 1.18);
     }
 }
 
@@ -365,5 +548,54 @@ mod tests {
         let s = b.finish(1);
         assert_eq!(s.points.last().unwrap().pos, DVec2::new(150.0, 0.0));
         assert!(s.points.iter().all(|p| p.pressure == 1.0));
+    }
+
+    #[test]
+    fn natural_weight_is_tightly_clamped_and_tapers_with_speed() {
+        let light_slow = natural_weight_multiplier(0.0, 0.0);
+        let mid_slow = natural_weight_multiplier(0.5, 0.0);
+        let heavy_slow = natural_weight_multiplier(1.0, 0.0);
+        let mid_fast = natural_weight_multiplier(0.5, 2000.0);
+
+        assert!(light_slow >= 0.70 && heavy_slow <= 1.18);
+        assert!(heavy_slow > mid_slow && mid_slow > light_slow);
+        assert!(mid_fast < mid_slow, "fast strokes should gently narrow");
+    }
+
+    #[test]
+    fn natural_ink_tapers_ends_and_highlighters_stay_uniform() {
+        let mut pen = StrokeBuilder::begin_with_dynamics(
+            DVec2::ZERO,
+            InkKind::Pen,
+            [255; 4],
+            2.5,
+            0.25,
+            1.0,
+            true,
+            0.5,
+        );
+        for i in 1..=40 {
+            pen.push_with_pressure(DVec2::new(i as f64 * 4.0, (i as f64 * 0.2).sin() * 6.0), 0.6);
+        }
+        let s = pen.finish(10);
+        let mid = s.points[s.points.len() / 2].pressure;
+        let tail = s.points.last().unwrap().pressure;
+        assert!(tail < mid, "expected tapered tail ({tail}) < mid ({mid})");
+
+        let mut hl = StrokeBuilder::begin_with_dynamics(
+            DVec2::ZERO,
+            InkKind::Highlighter,
+            [255; 4],
+            32.0,
+            0.35,
+            1.0,
+            true,
+            0.2,
+        );
+        for i in 1..=20 {
+            hl.push_with_pressure(DVec2::new(i as f64 * 5.0, 0.0), 0.9);
+        }
+        let hs = hl.finish(11);
+        assert!(hs.points.iter().all(|p| p.pressure == 1.0));
     }
 }

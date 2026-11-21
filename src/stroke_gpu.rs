@@ -12,7 +12,7 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
-use crate::ink::Stroke;
+use crate::ink::{InkKind, Stroke};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable, PartialEq)]
@@ -32,27 +32,39 @@ pub fn pack_color(c: [u8; 4]) -> u32 {
 }
 
 /// Encodes a stroke into GPU points relative to `origin`. Last point carries a negative radius
-/// to terminate the stroke; single-point taps are duplicated so they render as round dots.
+/// to terminate the stroke while preserving its tapered end radius via `abs(p1.radius)`.
+/// Single-point taps are duplicated so they render as round dots.
 pub fn encode_stroke(stroke: &Stroke, origin: DVec2, out: &mut Vec<GpuPoint>) {
-    let r = (stroke.width * 0.5) as f32;
+    let base_r = stroke.width * 0.5;
     let color = pack_color(stroke.color);
     let to_gpu = |p: DVec2| {
         let rel = p - origin;
         [rel.x as f32, rel.y as f32]
     };
+    let point_radius = |pressure: f32| -> f32 {
+        let mult = match stroke.kind {
+            InkKind::Highlighter => 1.0,
+            InkKind::Pen => (pressure as f64).clamp(0.45, 1.40),
+        };
+        (base_r * mult).max(1e-5) as f32
+    };
     match stroke.points.as_ref() {
         [] => {}
         [only] => {
             let pos = to_gpu(only.pos);
+            let r = point_radius(only.pressure);
             out.push(GpuPoint { pos, radius: r, color });
             out.push(GpuPoint { pos, radius: -r, color });
         }
         pts => {
             let last = pts.len() - 1;
-            out.extend(pts.iter().enumerate().map(|(i, p)| GpuPoint {
-                pos: to_gpu(p.pos),
-                radius: if i == last { -r } else { r },
-                color,
+            out.extend(pts.iter().enumerate().map(|(i, p)| {
+                let r = point_radius(p.pressure);
+                GpuPoint {
+                    pos: to_gpu(p.pos),
+                    radius: if i == last { -r } else { r },
+                    color,
+                }
             }));
         }
     }
