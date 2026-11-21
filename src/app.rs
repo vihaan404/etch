@@ -21,6 +21,7 @@ use crate::selection::{
     delete_selection, duplicate_selection, hit_test_handles, padded_screen_rect, recolor_selection,
     select_at_point, select_by_box, select_by_freeform,
 };
+use crate::raw_touchpad::RawTouchpad;
 use crate::win_pen::{self, PenEvent, PenPhase};
 use crate::win_touchpad::TouchpadController;
 
@@ -155,6 +156,7 @@ pub struct EtchApp {
     cursor_hidden: bool,
     pen_proxy: EventLoopProxy<PenEvent>,
     touchpad: Option<TouchpadController>,
+    raw_touchpad: Option<RawTouchpad>,
 
     // Frame timing for FPS/ms HUD
     last_frame_instant: Instant,
@@ -214,6 +216,7 @@ impl EtchApp {
             cursor_hidden: false,
             pen_proxy,
             touchpad: None,
+            raw_touchpad: None,
             last_frame_instant: Instant::now(),
             smoothed_frame_ms: 8.3,
             active_frame_count: 0,
@@ -1411,6 +1414,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 self.request_redraw();
             }
             PenPhase::Down => {
+                if let Some(raw_tp) = &mut self.raw_touchpad {
+                    raw_tp.stop_inertia();
+                }
                 self.cursor_pos = Some(current);
                 self.last_cursor_pos = Some(current);
 
@@ -1511,6 +1517,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
 
         if self.startup.screenshot_path.is_none() {
             win_pen::install(&window, self.pen_proxy.clone());
+            self.raw_touchpad = Some(RawTouchpad::new(&window));
             self.touchpad = TouchpadController::new(&window);
         }
 
@@ -1922,6 +1929,13 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 if egui_consumed {
                     return;
                 }
+                if self
+                    .raw_touchpad
+                    .as_ref()
+                    .is_some_and(|rt| rt.suppress_legacy_wheel())
+                {
+                    return;
+                }
 
                 let scale = self.scale_factor.max(1.0);
                 let (dx, dy) = match delta {
@@ -1964,7 +1978,12 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                // Pump Windows DirectManipulation for zero-rail 2D touchpad pan & continuous pinch-zoom.
+                // Pump Raw HID Precision Touchpad (works even while Huion pen hovers or draws!).
+                if let Some(raw_tp) = &mut self.raw_touchpad {
+                    let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
+                    raw_tp.update(&mut self.camera, anchor, self.scale_factor);
+                }
+                // Pump Windows DirectManipulation fallback (touchscreen / non-HID touchpad).
                 if let Some(touchpad) = &mut self.touchpad {
                     touchpad.update(&mut self.camera);
                 }
@@ -1982,7 +2001,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 self.draw_frame(None);
 
                 // Keep animating smoothly while a touchpad gesture or its inertia tail is active.
-                if self.touchpad.as_ref().is_some_and(|tp| tp.is_active()) {
+                let dm_active = self.touchpad.as_ref().is_some_and(|tp| tp.is_active());
+                let raw_active = self.raw_touchpad.as_ref().is_some_and(|rt| rt.is_animating());
+                if dm_active || raw_active {
                     self.request_redraw();
                 }
             }

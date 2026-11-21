@@ -3,6 +3,7 @@ mod camera;
 mod document;
 mod eraser;
 mod ink;
+mod raw_touchpad;
 mod renderer;
 mod selection;
 mod stroke_gpu;

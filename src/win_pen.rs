@@ -60,7 +60,8 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, GWLP_WNDPROC, PT_PEN, PT_TOUCH, PT_TOUCHPAD, SetWindowLongPtrW,
-        WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WNDPROC,
+        WM_INPUT, WM_POINTERACTIVATE, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER,
+        WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WNDPROC,
     };
 
     /// Windows DirectManipulation hit-test message sent on Precision Touchpad / touch contact.
@@ -235,6 +236,15 @@ mod imp {
         true
     }
 
+    fn is_pen_pointer(wparam: WPARAM) -> bool {
+        let pointer_id = (wparam & 0xFFFF) as u32;
+        let mut info = MaybeUninit::<POINTER_INFO>::uninit();
+        if unsafe { GetPointerInfo(pointer_id, info.as_mut_ptr()) } == 0 {
+            return false;
+        }
+        unsafe { info.assume_init() }.pointerType == PT_PEN
+    }
+
     unsafe extern "system" fn pen_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -246,8 +256,23 @@ mod imp {
         };
 
         match msg {
+            WM_INPUT => {
+                if crate::raw_touchpad::on_wm_input(lparam) {
+                    unsafe {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
+                // Fall through so DefWindowProc cleans up WM_INPUT properly.
+            }
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
                 if handle_pen_message(hwnd, msg, wparam, &state.proxy) {
+                    return 0;
+                }
+            }
+            WM_POINTERENTER | WM_POINTERLEAVE | WM_POINTERACTIVATE => {
+                // Swallow pen proximity/activation messages so DefWindowProc/DirectManipulation
+                // does not abort an active touchpad pan/pinch gesture when the pen enters hover.
+                if is_pen_pointer(wparam) {
                     return 0;
                 }
             }
@@ -256,8 +281,16 @@ mod imp {
                 let mut info = MaybeUninit::<POINTER_INFO>::uninit();
                 if unsafe { GetPointerInfo(pointer_id, info.as_mut_ptr()) } != 0 {
                     let info = unsafe { info.assume_init() };
-                    // Attach Precision Touchpad / touch contacts to DirectManipulation;
-                    // never intercept PT_PEN so Huion stylus input stays 100% untouched.
+                    // Swallow PT_PEN hit-tests so DirectManipulation ignores pen proximity.
+                    if info.pointerType == PT_PEN {
+                        return 0;
+                    }
+                    // If Raw HID Precision Touchpad is streaming directly, skip DirectManipulation
+                    // for PT_TOUCHPAD so we never double-pan (while keeping PT_TOUCH on DM).
+                    if info.pointerType == PT_TOUCHPAD && crate::raw_touchpad::is_raw_hid_available()
+                    {
+                        return 0;
+                    }
                     if (info.pointerType == PT_TOUCHPAD || info.pointerType == PT_TOUCH)
                         && crate::win_touchpad::on_dm_pointer_hittest(pointer_id)
                     {
