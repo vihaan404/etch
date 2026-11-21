@@ -79,23 +79,15 @@ pub fn show_compact_palette(
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, 5.0);
 
-            // ── Top mini segmented pill: [< | Eye | Grid | Bg] ────────────────
+            // ── Top mini segmented pill: [< | Eye | Grid | Bg | Export] ───────
             let bg_tip = format!("Canvas background: {} (B)", view.canvas_bg.label());
             let top_items = [
                 SegSpec {
-                    content: SegContent::Icon(if view.collapsed {
-                        ToolIcon::ExpandRight
-                    } else {
-                        ToolIcon::CollapseLeft
-                    }),
+                    content: SegContent::Icon(ToolIcon::CollapseLeft),
                     active: false,
                     enabled: true,
-                    tooltip: if view.collapsed {
-                        "Show toolbar (Tab)"
-                    } else {
-                        "Hide toolbar (Tab)"
-                    },
-                    action: UiAction::SetPaletteCollapsed(!view.collapsed),
+                    tooltip: "Back to Folder Gallery",
+                    action: UiAction::OpenGallery,
                 },
                 SegSpec {
                     content: SegContent::Icon(if view.collapsed {
@@ -122,8 +114,15 @@ pub fn show_compact_palette(
                     tooltip: &bg_tip,
                     action: UiAction::CycleCanvasBg,
                 },
+                SegSpec {
+                    content: SegContent::Icon(ToolIcon::Export),
+                    active: false,
+                    enabled: true,
+                    tooltip: "Export high-res PNG (Ctrl+Shift+E)",
+                    action: UiAction::OpenExportModal,
+                },
             ];
-            if let Some(a) = draw_segmented_bar(ui, "top_pill", 104.0, 24.0, 6.0, &top_items) {
+            if let Some(a) = draw_segmented_bar(ui, "top_pill", 130.0, 24.0, 6.0, &top_items) {
                 action = Some(a);
             }
 

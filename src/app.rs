@@ -1,6 +1,7 @@
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
 use glam::DVec2;
@@ -9,13 +10,14 @@ use winit::dpi::LogicalSize;
 use winit::event::{
     ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::camera::Camera;
 use crate::document::Document;
 use crate::eraser::{EraserMode, EraserSession};
+use crate::gallery::{GalleryAction, GalleryState, show_gallery};
 use crate::images::{
     CanvasImage, ImageData, generate_demo_textbook_card, load_from_clipboard, load_from_path,
 };
@@ -28,6 +30,12 @@ use crate::selection::{
     select_at_point, select_by_box, select_by_freeform,
 };
 use crate::shapes::{ShapeBuilder, ShapeKind, build_shape_points};
+use crate::storage::{
+    AutoSaveWorker, EtchSnapshot, LibraryState, SortMode, create_folder, create_new_canvas,
+    default_library_root, delete_canvas, delete_folder, duplicate_canvas, ensure_library_root,
+    list_canvases, list_folders, load_etch, load_library_state, move_canvas, rename_canvas,
+    rename_folder, sanitize_name, save_etch_atomic, save_library_state, unix_now_secs,
+};
 use crate::ui::color_wheel::{PICKER_WIDTH, show_color_picker};
 use crate::ui::compact_palette::{
     COMPACT_PALETTE_WIDTH, CompactPaletteView, show_compact_palette,
@@ -60,6 +68,31 @@ pub struct StartupOptions {
     pub bg: Option<String>,
     pub stress: usize,
     pub zoom_percent: Option<f64>,
+    pub library_root: Option<PathBuf>,
+    pub start_in_gallery: bool,
+    pub demo_gallery: bool,
+    pub open_path: Option<PathBuf>,
+    pub export_png_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppView {
+    Canvas,
+    Gallery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportScope {
+    FullCanvas,
+    Selection,
+}
+
+#[derive(Debug, Clone)]
+struct ExportModalState {
+    scope: ExportScope,
+    scale: f64,
+    include_grid: bool,
+    filename: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +202,22 @@ pub struct EtchApp {
     smoothed_frame_ms: f64,
     active_frame_count: u64,
 
+    // M5: Local library, Folder Gallery, atomic background auto-save & PNG export
+    view: AppView,
+    library_root: PathBuf,
+    gallery: GalleryState,
+    active_canvas_path: Option<PathBuf>,
+    active_created_secs: u64,
+    autosave: AutoSaveWorker,
+    last_saved_doc_rev: u64,
+    last_saved_camera: (DVec2, f64),
+    last_saved_bg: CanvasBg,
+    last_saved_grid: bool,
+    dirty_since: Option<Instant>,
+    last_change_at: Option<Instant>,
+    export_modal: Option<ExportModalState>,
+    pending_export_request: Option<(PathBuf, ExportScope, f64, bool)>,
+
     startup: StartupOptions,
 }
 
@@ -176,6 +225,12 @@ impl EtchApp {
     pub fn new(startup: StartupOptions, pen_proxy: EventLoopProxy<PenEvent>) -> Self {
         let egui_ctx = egui::Context::default();
         configure_egui_theme(&egui_ctx);
+
+        let library_root = startup
+            .library_root
+            .clone()
+            .unwrap_or_else(default_library_root);
+        let gallery = GalleryState::new(library_root.clone());
 
         Self {
             window: None,
@@ -226,6 +281,20 @@ impl EtchApp {
             last_frame_instant: Instant::now(),
             smoothed_frame_ms: 8.3,
             active_frame_count: 0,
+            view: AppView::Canvas,
+            library_root,
+            gallery,
+            active_canvas_path: None,
+            active_created_secs: unix_now_secs(),
+            autosave: AutoSaveWorker::spawn(),
+            last_saved_doc_rev: 0,
+            last_saved_camera: (DVec2::ZERO, 1.0),
+            last_saved_bg: CanvasBg::PitchBlack,
+            last_saved_grid: true,
+            dirty_since: None,
+            last_change_at: None,
+            export_modal: None,
+            pending_export_request: None,
             startup,
         }
     }
@@ -340,6 +409,9 @@ impl EtchApp {
 
     /// True when our custom reticle replaces the OS cursor (pen, highlighter, eraser over canvas).
     fn reticle_hides_os_cursor(&self) -> bool {
+        if self.view == AppView::Gallery || self.export_modal.is_some() {
+            return false;
+        }
         if self.ui.wheel_popup.is_some() {
             return false;
         }
@@ -360,6 +432,14 @@ impl EtchApp {
     fn update_cursor_icon(&mut self) {
         let hovered_handle = self.hovered_transform_handle();
         let Some(window) = &self.window else { return };
+        if self.view == AppView::Gallery || self.export_modal.is_some() {
+            window.set_cursor(CursorIcon::Default);
+            if self.cursor_hidden {
+                window.set_cursor_visible(true);
+                self.cursor_hidden = false;
+            }
+            return;
+        }
         let handle_icon = |h: TransformHandle| match h {
             TransformHandle::Interior => CursorIcon::Move,
             TransformHandle::CornerNW | TransformHandle::CornerSE => CursorIcon::NwseResize,
@@ -907,7 +987,444 @@ impl EtchApp {
             UiAction::ZoomToFit => self.zoom_to_fit(),
             UiAction::Undo => self.undo(),
             UiAction::Redo => self.redo(),
+            UiAction::OpenGallery => self.enter_gallery(),
+            UiAction::OpenExportModal => self.open_export_modal(),
         }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // M5: Persistence, Background Auto-Save, Gallery & PNG Export
+    // ─────────────────────────────────────────────────────────────────────────
+
+    fn update_window_title(&self) {
+        let Some(window) = &self.window else { return };
+        let title = if self.view == AppView::Gallery {
+            "Etch — Gallery".to_owned()
+        } else if let Some(path) = &self.active_canvas_path {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Untitled");
+            let folder = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str());
+            match folder {
+                Some(f) => format!("{name} ({f}) — Etch"),
+                None => format!("{name} — Etch"),
+            }
+        } else {
+            "Etch".to_owned()
+        };
+        window.set_title(&title);
+    }
+
+    fn sync_saved_markers(&mut self) {
+        self.last_saved_doc_rev = self.doc.revision();
+        self.last_saved_camera = (self.camera.center, self.camera.zoom);
+        self.last_saved_bg = self.canvas_bg;
+        self.last_saved_grid = self.grid_enabled;
+        self.dirty_since = None;
+        self.last_change_at = None;
+    }
+
+    fn is_doc_dirty(&self) -> bool {
+        self.doc.revision() != self.last_saved_doc_rev
+    }
+
+    fn is_view_dirty(&self) -> bool {
+        (self.camera.center - self.last_saved_camera.0).length_squared() > 1e-6
+            || (self.camera.zoom - self.last_saved_camera.1).abs() > 1e-9
+            || self.canvas_bg != self.last_saved_bg
+            || self.grid_enabled != self.last_saved_grid
+    }
+
+    fn is_any_dirty(&self) -> bool {
+        self.active_canvas_path.is_some() && (self.is_doc_dirty() || self.is_view_dirty())
+    }
+
+    /// Checks for edits/camera drift and dispatches debounced non-blocking background auto-saves.
+    fn tick_autosave(&mut self) -> Option<Instant> {
+        for outcome in self.autosave.poll_results() {
+            match outcome.result {
+                Ok(()) => {
+                    self.gallery.invalidate_thumb(&outcome.path);
+                }
+                Err(err) => {
+                    self.set_toast(format!("Auto-save failed: {err}"));
+                }
+            }
+        }
+
+        if self.active_canvas_path.is_none() {
+            return None;
+        }
+        if !self.is_any_dirty() {
+            self.dirty_since = None;
+            self.last_change_at = None;
+            return None;
+        }
+        let now = Instant::now();
+        let dirty_since = *self.dirty_since.get_or_insert(now);
+        let last_change = *self.last_change_at.get_or_insert(now);
+
+        if self.is_busy_editing() {
+            self.last_change_at = Some(now);
+            return Some(now + Duration::from_millis(500));
+        }
+
+        let debounce = if self.is_doc_dirty() {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_millis(2500)
+        };
+        let max_wait = Duration::from_secs(8);
+
+        if now.duration_since(last_change) >= debounce
+            || now.duration_since(dirty_since) >= max_wait
+        {
+            self.flush_save_now(false);
+            None
+        } else {
+            let next_debounce = last_change + debounce;
+            let next_max = dirty_since + max_wait;
+            Some(next_debounce.min(next_max))
+        }
+    }
+
+    /// Immediately snapshots and enqueues a save to the background worker.
+    /// If `blocking` is true, waits until the atomic rename + `sync_all` finishes on disk.
+    fn flush_save_now(&mut self, blocking: bool) {
+        let Some(path) = self.active_canvas_path.clone() else {
+            return;
+        };
+        let snapshot = EtchSnapshot::capture(
+            &self.doc,
+            &self.camera,
+            self.canvas_bg,
+            self.grid_enabled,
+            self.active_created_secs,
+        );
+        let rev = self.doc.revision();
+        self.autosave.enqueue(path.clone(), snapshot, rev);
+        self.sync_saved_markers();
+        if blocking {
+            self.autosave.flush_blocking();
+            self.gallery.invalidate_thumb(&path);
+        }
+    }
+
+    fn persist_library_state(&self) {
+        let state = LibraryState {
+            last_canvas: self.active_canvas_path.clone(),
+            last_folder: self.gallery.selected_folder.clone(),
+        };
+        save_library_state(&self.library_root, &state);
+    }
+
+    fn open_canvas_from_path(&mut self, path: &Path) -> Result<(), String> {
+        if self.active_canvas_path.as_deref() == Some(path) && self.view == AppView::Gallery {
+            self.view = AppView::Canvas;
+            self.update_window_title();
+            self.update_cursor_icon();
+            self.request_redraw();
+            return Ok(());
+        }
+
+        if self.is_any_dirty() {
+            self.flush_save_now(true);
+        }
+
+        let loaded = load_etch(path)?;
+        self.end_primary_action(None, true);
+        self.selection.clear();
+        self.ui.wheel_popup = None;
+        self.ui.color_picker_open = false;
+        self.export_modal = None;
+
+        self.doc = loaded.doc;
+        self.camera.center = loaded.meta.camera_center;
+        self.camera.zoom = loaded
+            .meta
+            .camera_zoom
+            .clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
+        self.canvas_bg = loaded.meta.canvas_bg;
+        self.grid_enabled = loaded.meta.grid_enabled;
+        self.active_created_secs = loaded.meta.created_secs;
+        self.active_canvas_path = Some(path.to_path_buf());
+        if let Some(parent) = path.parent() {
+            self.gallery.selected_folder = Some(parent.to_path_buf());
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.reset_document();
+        }
+        self.sync_saved_markers();
+        self.view = AppView::Canvas;
+        self.persist_library_state();
+        self.update_window_title();
+        self.update_cursor_icon();
+        self.request_redraw();
+        Ok(())
+    }
+
+    fn enter_gallery(&mut self) {
+        self.end_primary_action(None, true);
+        self.ui.wheel_popup = None;
+        self.ui.color_picker_open = false;
+        self.export_modal = None;
+        if self.is_any_dirty() {
+            self.flush_save_now(true);
+        }
+        self.gallery.refresh();
+        self.view = AppView::Gallery;
+        self.update_window_title();
+        self.update_cursor_icon();
+        self.request_redraw();
+    }
+
+    fn open_export_modal(&mut self) {
+        let default_scope = if self.selection.is_empty() {
+            ExportScope::FullCanvas
+        } else {
+            ExportScope::Selection
+        };
+        let base_name = self
+            .active_canvas_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("etch_canvas");
+        let filename = match default_scope {
+            ExportScope::FullCanvas => format!("{base_name}.png"),
+            ExportScope::Selection => format!("{base_name}_selection.png"),
+        };
+        self.export_modal = Some(ExportModalState {
+            scope: default_scope,
+            scale: 2.0,
+            include_grid: false,
+            filename,
+        });
+        self.update_cursor_icon();
+        self.request_redraw();
+    }
+
+    fn exports_dir(&self) -> PathBuf {
+        self.library_root.join("Exports")
+    }
+
+    fn execute_export_png(
+        &mut self,
+        dest_path: &Path,
+        scope: ExportScope,
+        scale: f64,
+        include_grid: bool,
+    ) {
+        let (bounds, only_ids) = match scope {
+            ExportScope::FullCanvas => (self.doc.bounds(), None),
+            ExportScope::Selection => {
+                if self.selection.is_empty() {
+                    self.set_toast("No active selection to export");
+                    return;
+                }
+                let set: HashSet<u64> = self.selection.ids.iter().copied().collect();
+                (self.selection.bounds, Some(set))
+            }
+        };
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        match renderer.export_canvas_png(
+            dest_path,
+            &mut self.doc,
+            bounds,
+            self.canvas_bg.rgb(),
+            include_grid,
+            scale,
+            only_ids.as_ref(),
+        ) {
+            Ok((w, h)) => {
+                let name = dest_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("export.png");
+                self.set_toast(format!("Exported {name} ({w}×{h} px)"));
+            }
+            Err(err) => {
+                self.set_toast(format!("Export failed: {err}"));
+            }
+        }
+    }
+
+    fn export_selection_quick_png(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        let base = self
+            .active_canvas_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("canvas");
+        let dest = self
+            .exports_dir()
+            .join(format!("{}_sel_{}.png", sanitize_name(base), unix_now_secs()));
+        self.pending_export_request = Some((dest, ExportScope::Selection, 2.0, false));
+        self.request_redraw();
+    }
+
+    fn handle_gallery_action(&mut self, action: GalleryAction) {
+        match action {
+            GalleryAction::SelectFolder(folder) => {
+                self.gallery.selected_folder = Some(folder);
+                self.gallery.refresh();
+                self.persist_library_state();
+            }
+            GalleryAction::CreateFolder(name) => match create_folder(&self.library_root, &name) {
+                Ok(path) => {
+                    self.gallery.selected_folder = Some(path);
+                    self.gallery.refresh();
+                    self.persist_library_state();
+                }
+                Err(err) => self.set_toast(err),
+            },
+            GalleryAction::RenameFolder(old, new_name) => match rename_folder(&old, &new_name) {
+                Ok(new_path) => {
+                    if self.gallery.selected_folder.as_deref() == Some(old.as_path()) {
+                        self.gallery.selected_folder = Some(new_path.clone());
+                    }
+                    if let Some(active) = &self.active_canvas_path
+                        && let Ok(rel) = active.strip_prefix(&old)
+                    {
+                        self.active_canvas_path = Some(new_path.join(rel));
+                    }
+                    self.gallery.refresh();
+                    self.persist_library_state();
+                }
+                Err(err) => self.set_toast(err),
+            },
+            GalleryAction::DeleteFolder(path) => {
+                if let Some(active) = &self.active_canvas_path
+                    && active.starts_with(&path)
+                {
+                    self.active_canvas_path = None;
+                }
+                match delete_folder(&path) {
+                    Ok(()) => {
+                        self.gallery.refresh();
+                        self.persist_library_state();
+                    }
+                    Err(err) => self.set_toast(err),
+                }
+            }
+            GalleryAction::OpenCanvas(path) => {
+                if let Err(err) = self.open_canvas_from_path(&path) {
+                    self.set_toast(err);
+                }
+            }
+            GalleryAction::CreateCanvas(folder) => {
+                match create_new_canvas(&folder, "Untitled", self.canvas_bg) {
+                    Ok(path) => {
+                        if let Err(err) = self.open_canvas_from_path(&path) {
+                            self.set_toast(err);
+                        }
+                    }
+                    Err(err) => self.set_toast(err),
+                }
+            }
+            GalleryAction::RenameCanvas(old, new_name) => match rename_canvas(&old, &new_name) {
+                Ok(new_path) => {
+                    if self.active_canvas_path.as_deref() == Some(old.as_path()) {
+                        self.active_canvas_path = Some(new_path);
+                    }
+                    self.gallery.invalidate_thumb(&old);
+                    self.gallery.refresh();
+                    self.persist_library_state();
+                }
+                Err(err) => self.set_toast(err),
+            },
+            GalleryAction::DuplicateCanvas(path) => match duplicate_canvas(&path) {
+                Ok(_) => self.gallery.refresh(),
+                Err(err) => self.set_toast(err),
+            },
+            GalleryAction::MoveCanvas(old, dest_folder) => match move_canvas(&old, &dest_folder) {
+                Ok(new_path) => {
+                    if self.active_canvas_path.as_deref() == Some(old.as_path()) {
+                        self.active_canvas_path = Some(new_path);
+                    }
+                    self.gallery.invalidate_thumb(&old);
+                    self.gallery.refresh();
+                    self.persist_library_state();
+                }
+                Err(err) => self.set_toast(err),
+            },
+            GalleryAction::DeleteCanvas(path) => {
+                if self.active_canvas_path.as_deref() == Some(path.as_path()) {
+                    self.active_canvas_path = None;
+                }
+                match delete_canvas(&path) {
+                    Ok(()) => {
+                        self.gallery.invalidate_thumb(&path);
+                        self.gallery.refresh();
+                        self.persist_library_state();
+                    }
+                    Err(err) => self.set_toast(err),
+                }
+            }
+            GalleryAction::ExportCanvasPng(path) => {
+                match load_etch(&path) {
+                    Ok(mut loaded) => {
+                        let stem = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("canvas");
+                        let dest = self.exports_dir().join(format!("{}.png", sanitize_name(stem)));
+                        if let Some(renderer) = &mut self.renderer {
+                            let bounds = loaded.doc.bounds();
+                            match renderer.export_canvas_png(
+                                &dest,
+                                &mut loaded.doc,
+                                bounds,
+                                loaded.meta.canvas_bg.rgb(),
+                                false,
+                                2.0,
+                                None,
+                            ) {
+                                Ok((w, h)) => {
+                                    // Reset GPU buffer so active canvas re-syncs cleanly.
+                                    renderer.reset_document();
+                                    self.doc = Document::from_parts(
+                                        self.doc.strokes().cloned().collect(),
+                                        self.doc.images().cloned().collect(),
+                                    );
+                                    self.set_toast(format!(
+                                        "Exported {}.png ({w}×{h} px)",
+                                        sanitize_name(stem)
+                                    ));
+                                }
+                                Err(err) => self.set_toast(format!("Export failed: {err}")),
+                            }
+                        }
+                    }
+                    Err(err) => self.set_toast(err),
+                }
+            }
+            GalleryAction::OpenInExplorer(path) => {
+                let _ = std::fs::create_dir_all(&path);
+                let _ = std::process::Command::new("explorer").arg(&path).spawn();
+            }
+            GalleryAction::ResumeActiveCanvas => {
+                if self.active_canvas_path.is_some() {
+                    self.view = AppView::Canvas;
+                    self.update_window_title();
+                    self.update_cursor_icon();
+                }
+            }
+            GalleryAction::SetSort(mode) => {
+                self.gallery.sort_mode = mode;
+                self.gallery.refresh();
+            }
+        }
+        self.request_redraw();
     }
 
     fn update_wheel_popup_hover(&mut self, pos_px: DVec2) {
@@ -926,8 +1443,18 @@ impl EtchApp {
         }
     }
 
-    fn build_hud(&mut self, gpu_label: &str) {
+    fn build_hud(&mut self, root_ui: &mut egui::Ui, gpu_label: &str) {
         let ctx = self.egui_ctx.clone();
+
+        if self.view == AppView::Gallery {
+            let active = self.active_canvas_path.clone();
+            if let Some(act) = show_gallery(root_ui, &mut self.gallery, active.as_deref()) {
+                self.handle_gallery_action(act);
+            }
+            self.draw_status_toast(&ctx);
+            return;
+        }
+
         let sf = self.scale_factor.max(1.0) as f32;
         let vp_pt = Vec2::new(
             self.camera.viewport.x as f32 / sf,
@@ -1156,25 +1683,12 @@ impl EtchApp {
                         );
                     });
                 });
-        } else if let Some((msg, at)) = &self.status_toast {
-            if at.elapsed().as_secs_f32() < 2.6 {
-                let text = msg.clone();
-                egui::Area::new(egui::Id::unique("etch_status_toast"))
-                    .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 16.0))
-                    .interactable(false)
-                    .show(&ctx, |ui| {
-                        hud_frame().show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(text)
-                                    .font(FontId::proportional(12.0))
-                                    .color(Color32::from_rgb(225, 232, 240)),
-                            );
-                        });
-                    });
-            } else {
-                self.status_toast = None;
-            }
+        } else {
+            self.draw_status_toast(&ctx);
         }
+
+        // ── Export PNG Modal (if open) ────────────────────────────────────────
+        self.draw_export_modal(&ctx);
 
         // ── Canvas overlays: active lasso + transform box + selection action bar ─
         self.draw_canvas_overlays(&ctx);
@@ -1504,7 +2018,7 @@ impl EtchApp {
             &COMPACT_PALETTE_COLORS[..7]
         };
 
-        let bar_w = if has_strokes { 296.0f32 } else { 116.0f32 };
+        let bar_w = if has_strokes { 340.0f32 } else { 160.0f32 };
         let bar_x = (mid_x - bar_w * 0.5).clamp(14.0, (vp_pt.x - bar_w - 14.0).max(14.0));
 
         egui::Area::new(egui::Id::unique("etch_selection_bar"))
@@ -1531,6 +2045,13 @@ impl EtchApp {
                             self.duplicate_selected();
                             dup.surrender_focus();
                         }
+                        let png_btn = ui
+                            .add(pill_button("PNG", false))
+                            .on_hover_text("Export selection as high-res PNG");
+                        if png_btn.clicked() {
+                            self.export_selection_quick_png();
+                            png_btn.surrender_focus();
+                        }
                         let del = ui
                             .add(pill_button("Del", false))
                             .on_hover_text("Delete selection (Del / Backspace)");
@@ -1541,6 +2062,141 @@ impl EtchApp {
                     });
                 });
             });
+    }
+
+    fn draw_status_toast(&mut self, ctx: &egui::Context) {
+        if let Some((msg, at)) = &self.status_toast {
+            if at.elapsed().as_secs_f32() < 2.8 {
+                let text = msg.clone();
+                egui::Area::new(egui::Id::unique("etch_status_toast"))
+                    .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 16.0))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        hud_frame().show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(text)
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgb(225, 232, 240)),
+                            );
+                        });
+                    });
+            } else {
+                self.status_toast = None;
+            }
+        }
+    }
+
+    fn draw_export_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.export_modal.clone() else {
+            return;
+        };
+        let has_selection = !self.selection.is_empty();
+        let exports_dir = self.exports_dir();
+        let mut close = false;
+        let mut do_export = false;
+        let mut open_folder = false;
+
+        egui::Window::new("Export PNG")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Area:");
+                    let full_btn = ui.add(pill_button(
+                        "Full Canvas",
+                        modal.scope == ExportScope::FullCanvas,
+                    ));
+                    if full_btn.clicked() {
+                        modal.scope = ExportScope::FullCanvas;
+                        full_btn.surrender_focus();
+                    }
+                    let sel_btn = ui.add_enabled(
+                        has_selection,
+                        pill_button("Selection", modal.scope == ExportScope::Selection),
+                    );
+                    if sel_btn.clicked() {
+                        modal.scope = ExportScope::Selection;
+                        sel_btn.surrender_focus();
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Resolution:");
+                    for (label, s) in [("1×", 1.0), ("2× (Hi-Res)", 2.0), ("3×", 3.0)] {
+                        let b = ui.add(pill_button(label, (modal.scale - s).abs() < 0.05));
+                        if b.clicked() {
+                            modal.scale = s;
+                            b.surrender_focus();
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.checkbox(&mut modal.include_grid, "Include dot grid");
+
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Filename:")
+                        .font(FontId::proportional(11.5))
+                        .color(Color32::from_rgb(148, 160, 180)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut modal.filename).desired_width(f32::INFINITY),
+                );
+                ui.label(
+                    egui::RichText::new(format!("Saves to: {}", exports_dir.display()))
+                        .font(FontId::monospace(10.0))
+                        .color(Color32::from_rgb(100, 112, 132)),
+                );
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let cancel = ui.add(pill_button("Cancel", false));
+                    if cancel.clicked() {
+                        close = true;
+                        cancel.surrender_focus();
+                    }
+                    let open_btn = ui.add(pill_button("Open Folder", false));
+                    if open_btn.clicked() {
+                        open_folder = true;
+                        open_btn.surrender_focus();
+                    }
+                    let exp = ui.add(pill_button("Export PNG", true));
+                    if exp.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        do_export = true;
+                        close = true;
+                        exp.surrender_focus();
+                    }
+                });
+            });
+
+        if open_folder {
+            let _ = std::fs::create_dir_all(&exports_dir);
+            let _ = std::process::Command::new("explorer")
+                .arg(&exports_dir)
+                .spawn();
+        }
+        if do_export {
+            let stem = modal
+                .filename
+                .trim()
+                .strip_suffix(".png")
+                .or_else(|| modal.filename.trim().strip_suffix(".PNG"))
+                .unwrap_or(modal.filename.trim());
+            let clean = sanitize_name(stem);
+            let dest = exports_dir.join(format!("{clean}.png"));
+            self.pending_export_request = Some((dest, modal.scope, modal.scale, modal.include_grid));
+        }
+        if close {
+            self.export_modal = None;
+            self.update_cursor_icon();
+        } else {
+            self.export_modal = Some(modal);
+        }
     }
 
     /// Builds the HUD, syncs ink to the GPU, and renders either to the swapchain or a PNG.
@@ -1555,8 +2211,8 @@ impl EtchApp {
             (Some(window), Some(egui_state)) => egui_state.take_egui_input(window),
             _ => return,
         };
-        let full_output = self.egui_ctx.clone().run_ui(raw_input, |_ui| {
-            self.build_hud(&gpu_label);
+        let full_output = self.egui_ctx.clone().run_ui(raw_input, |ui| {
+            self.build_hud(ui, &gpu_label);
         });
 
         if png_path.is_none()
@@ -1565,8 +2221,14 @@ impl EtchApp {
             egui_state.handle_platform_output(window, full_output.platform_output.clone());
         }
 
+        if let Some((dest, scope, scale, include_grid)) = self.pending_export_request.take() {
+            self.execute_export_png(&dest, scope, scale, include_grid);
+        }
+
         let Some(renderer) = &mut self.renderer else { return };
-        renderer.sync_document(&mut self.doc, &self.camera);
+        if self.view == AppView::Canvas {
+            renderer.sync_document(&mut self.doc, &self.camera);
+        }
 
         let live: Option<InkStroke> = self
             .builder
@@ -1653,6 +2315,25 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 });
             }
         };
+
+        // In Gallery or modal view, forward all pen events directly to egui.
+        if self.view == AppView::Gallery || self.export_modal.is_some() {
+            self.cursor_pos = Some(current);
+            self.last_cursor_pos = Some(current);
+            match event.phase {
+                PenPhase::Hover | PenPhase::Move => forward_move_to_egui(&mut self.egui_state),
+                PenPhase::Down => {
+                    forward_move_to_egui(&mut self.egui_state);
+                    forward_btn_to_egui(&mut self.egui_state, true);
+                }
+                PenPhase::Up | PenPhase::Cancel => {
+                    forward_move_to_egui(&mut self.egui_state);
+                    forward_btn_to_egui(&mut self.egui_state, false);
+                }
+            }
+            self.request_redraw();
+            return;
+        }
 
         match event.phase {
             PenPhase::Hover => {
@@ -1800,35 +2481,94 @@ impl ApplicationHandler<PenEvent> for EtchApp {
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
 
-        if self.startup.demo || self.startup.demo_m2 {
-            add_demo_strokes(&mut self.doc);
-        }
-        if self.startup.demo_m2 {
-            // Demonstrate slice-eraser cleanly splitting the top wavy stroke + lasso transform box.
-            let mut slice = EraserSession::begin(
-                EraserMode::Slice,
-                22.0,
-                DVec2::new(-220.0, -240.0),
-                &self.doc,
-            );
-            slice.step(DVec2::new(-220.0, -110.0), &self.doc);
-            slice.commit(&mut self.doc);
+        let is_transient_demo = self.startup.demo
+            || self.startup.demo_m2
+            || self.startup.demo_m3
+            || self.startup.stress > 0;
 
-            let selected = select_by_box(
-                &self.doc,
-                Aabb::from_corners(DVec2::new(120.0, -80.0), DVec2::new(660.0, 320.0)),
-            );
-            self.tool = ActiveTool::Lasso;
-            self.selection.set(selected, &self.doc);
+        if self.startup.demo_gallery {
+            let root = self.startup.library_root.clone().unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("etch_demo_gallery_{}", std::process::id()))
+            });
+            populate_demo_gallery(&root);
+            self.library_root = root.clone();
+            self.gallery = GalleryState::new(root.clone());
+            self.gallery.selected_folder = Some(root.join("Gate CSE"));
+            self.gallery.refresh();
+            self.view = AppView::Gallery;
+        } else if let Some(open_path) = self.startup.open_path.clone() {
+            if let Err(err) = self.open_canvas_from_path(&open_path) {
+                self.set_toast(err);
+            }
+        } else if is_transient_demo {
+            if self.startup.demo || self.startup.demo_m2 {
+                add_demo_strokes(&mut self.doc);
+            }
+            if self.startup.demo_m2 {
+                // Demonstrate slice-eraser cleanly splitting the top wavy stroke + lasso transform box.
+                let mut slice = EraserSession::begin(
+                    EraserMode::Slice,
+                    22.0,
+                    DVec2::new(-220.0, -240.0),
+                    &self.doc,
+                );
+                slice.step(DVec2::new(-220.0, -110.0), &self.doc);
+                slice.commit(&mut self.doc);
+
+                let selected = select_by_box(
+                    &self.doc,
+                    Aabb::from_corners(DVec2::new(120.0, -80.0), DVec2::new(660.0, 320.0)),
+                );
+                self.tool = ActiveTool::Lasso;
+                self.selection.set(selected, &self.doc);
+            }
+            if self.startup.demo_m3 {
+                let selected = add_demo_m3_scene(&mut self.doc);
+                self.tool = ActiveTool::Lasso;
+                self.selection.set(selected, &self.doc);
+            }
+            if self.startup.stress > 0 {
+                self.doc.generate_stress(DVec2::ZERO, self.startup.stress);
+            }
+        } else {
+            // Normal local-first library startup
+            let _ = ensure_library_root(&self.library_root);
+            let lib_state = load_library_state(&self.library_root);
+            if let Some(last_folder) = lib_state.last_folder {
+                self.gallery.selected_folder = Some(last_folder);
+            }
+            self.gallery.refresh();
+
+            if self.startup.start_in_gallery {
+                self.view = AppView::Gallery;
+            } else if let Some(last_canvas) = lib_state.last_canvas
+                && self.open_canvas_from_path(&last_canvas).is_ok()
+            {
+                // Restored last canvas + exact camera + background!
+            } else {
+                // Find most recently updated canvas across folders, or create default General/Untitled.etch.
+                let mut most_recent: Option<(u64, PathBuf)> = None;
+                for folder in list_folders(&self.library_root) {
+                    if let Some(first) = list_canvases(&folder.path, SortMode::UpdatedDesc).first()
+                        && most_recent
+                            .as_ref()
+                            .is_none_or(|(ts, _)| first.meta.modified_secs > *ts)
+                    {
+                        most_recent = Some((first.meta.modified_secs, first.path.clone()));
+                    }
+                }
+                if let Some((_, path)) = most_recent {
+                    let _ = self.open_canvas_from_path(&path);
+                } else {
+                    let default_folder = self.library_root.join("General");
+                    if let Ok(path) = create_new_canvas(&default_folder, "Untitled", self.canvas_bg)
+                    {
+                        let _ = self.open_canvas_from_path(&path);
+                    }
+                }
+            }
         }
-        if self.startup.demo_m3 {
-            let selected = add_demo_m3_scene(&mut self.doc);
-            self.tool = ActiveTool::Lasso;
-            self.selection.set(selected, &self.doc);
-        }
-        if self.startup.stress > 0 {
-            self.doc.generate_stress(DVec2::ZERO, self.startup.stress);
-        }
+
         if let Some(wheel) = self.startup.wheel {
             self.ui.wheel_pinned = wheel;
         }
@@ -1852,7 +2592,17 @@ impl ApplicationHandler<PenEvent> for EtchApp {
         if self.startup.fit {
             self.zoom_to_fit();
         }
+        self.update_window_title();
         self.update_cursor_icon();
+
+        // `--export-png <path>`: export clean high-res PNG of canvas and exit.
+        if let Some(exp_path) = self.startup.export_png_path.clone() {
+            self.execute_export_png(&exp_path, ExportScope::FullCanvas, 2.0, false);
+            if self.startup.screenshot_path.is_none() {
+                event_loop.exit();
+                return;
+            }
+        }
 
         // `--screenshot <path>`: render two frames offscreen (egui finishes font/layout init on
         // frame 1) and write the exact GPU output to PNG.
@@ -1896,6 +2646,10 @@ impl ApplicationHandler<PenEvent> for EtchApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                if self.is_any_dirty() {
+                    self.flush_save_now(true);
+                }
+                self.persist_library_state();
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
@@ -1949,11 +2703,52 @@ impl ApplicationHandler<PenEvent> for EtchApp {
             }
             WindowEvent::DroppedFile(path) => {
                 self.hovered_file_drop = false;
-                self.drop_image_file(&path);
+                if self.view == AppView::Canvas && self.export_modal.is_none() {
+                    if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("etch"))
+                    {
+                        if let Err(err) = self.open_canvas_from_path(&path) {
+                            self.set_toast(err);
+                        }
+                    } else {
+                        self.drop_image_file(&path);
+                    }
+                }
                 self.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
+
+                // In Gallery or Export modal, let egui handle text input; only intercept Escape.
+                if self.view == AppView::Gallery {
+                    if pressed
+                        && !event.repeat
+                        && resolve_key_code(&event) == Some(KeyCode::Escape)
+                    {
+                        if self.gallery.has_modal_open() {
+                            self.gallery.close_modal();
+                        } else if self.active_canvas_path.is_some() {
+                            self.view = AppView::Canvas;
+                            self.update_window_title();
+                            self.update_cursor_icon();
+                        }
+                        self.request_redraw();
+                    }
+                    return;
+                }
+                if self.export_modal.is_some() {
+                    if pressed
+                        && !event.repeat
+                        && resolve_key_code(&event) == Some(KeyCode::Escape)
+                    {
+                        self.export_modal = None;
+                        self.update_cursor_icon();
+                        self.request_redraw();
+                    }
+                    return;
+                }
 
                 // Match Space via BOTH physical_key and logical_key: tablet drivers (like Huion)
                 // inject synthetic keys with scancode 0, which winit exposes only via logical_key.
@@ -2009,6 +2804,15 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                         }
                         KeyCode::KeyD if ctrl && pressed && !event.repeat => {
                             self.duplicate_selected();
+                        }
+                        KeyCode::KeyS if ctrl && pressed && !event.repeat => {
+                            if self.active_canvas_path.is_some() {
+                                self.flush_save_now(false);
+                                self.set_toast("Saved");
+                            }
+                        }
+                        KeyCode::KeyE if ctrl && shift && pressed && !event.repeat => {
+                            self.open_export_modal();
                         }
                         KeyCode::Delete | KeyCode::Backspace if pressed && !event.repeat => {
                             self.delete_selected();
@@ -2270,6 +3074,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
             }
             WindowEvent::Touch(touch) => {
+                if self.view == AppView::Gallery || self.export_modal.is_some() {
+                    return;
+                }
                 // Windows Ink styluses (e.g. Huion) arrive through WM_POINTER* which winit 0.30
                 // translates into WindowEvent::Touch with full sub-pixel 200-300Hz history.
                 let current = DVec2::new(touch.location.x, touch.location.y);
@@ -2339,6 +3146,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if self.view == AppView::Gallery || self.export_modal.is_some() {
+                    return;
+                }
                 if self.active_touch_id.is_some() {
                     return;
                 }
@@ -2403,6 +3213,11 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.view == AppView::Gallery || self.export_modal.is_some() {
+                    self.cursor_pos = Some(DVec2::new(position.x, position.y));
+                    self.last_cursor_pos = self.cursor_pos;
+                    return;
+                }
                 if self.active_touch_id.is_some() {
                     return;
                 }
@@ -2447,6 +3262,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.view == AppView::Gallery || self.export_modal.is_some() {
+                    return;
+                }
                 if egui_consumed {
                     return;
                 }
@@ -2488,6 +3306,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => {
+                if self.view == AppView::Gallery || self.export_modal.is_some() {
+                    return;
+                }
                 if egui_consumed || self.zoom_locked {
                     return;
                 }
@@ -2499,18 +3320,20 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let locked_zoom = self.zoom_locked.then_some(self.camera.zoom);
-                // Pump Raw HID Precision Touchpad (works even while Huion pen hovers or draws!).
-                if let Some(raw_tp) = &mut self.raw_touchpad {
-                    let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
-                    raw_tp.update(&mut self.camera, anchor, self.scale_factor);
-                }
-                // Pump Windows DirectManipulation fallback (touchscreen / non-HID touchpad).
-                if let Some(touchpad) = &mut self.touchpad {
-                    touchpad.update(&mut self.camera);
-                }
-                if let Some(z) = locked_zoom {
-                    self.camera.zoom = z;
+                if self.view == AppView::Canvas && self.export_modal.is_none() {
+                    let locked_zoom = self.zoom_locked.then_some(self.camera.zoom);
+                    // Pump Raw HID Precision Touchpad (works even while Huion pen hovers or draws!).
+                    if let Some(raw_tp) = &mut self.raw_touchpad {
+                        let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
+                        raw_tp.update(&mut self.camera, anchor, self.scale_factor);
+                    }
+                    // Pump Windows DirectManipulation fallback (touchscreen / non-HID touchpad).
+                    if let Some(touchpad) = &mut self.touchpad {
+                        touchpad.update(&mut self.camera);
+                    }
+                    if let Some(z) = locked_zoom {
+                        self.camera.zoom = z;
+                    }
                 }
 
                 let now = Instant::now();
@@ -2528,11 +3351,19 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 // Keep animating smoothly while a touchpad gesture or its inertia tail is active.
                 let dm_active = self.touchpad.as_ref().is_some_and(|tp| tp.is_active());
                 let raw_active = self.raw_touchpad.as_ref().is_some_and(|rt| rt.is_animating());
-                if dm_active || raw_active {
+                if self.view == AppView::Canvas && (dm_active || raw_active) {
                     self.request_redraw();
                 }
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(deadline) = self.tick_autosave() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }
@@ -2820,4 +3651,161 @@ fn configure_egui_theme(ctx: &egui::Context) {
     visuals.window_fill = Color32::from_rgb(16, 16, 20);
     visuals.selection.bg_fill = Color32::from_rgb(56, 189, 248);
     ctx.set_visuals(visuals);
+}
+
+/// Populates a realistic local folder library (`Gate CSE/`, `nptel/`, `Algorithms/`) with real
+/// `.etch` files and rendered thumbnails for `--demo-gallery` verification screenshots.
+fn populate_demo_gallery(root: &Path) {
+    let _ = std::fs::remove_dir_all(root);
+    let gate = root.join("Gate CSE");
+    let nptel = root.join("nptel");
+    let algo = root.join("Algorithms");
+    let _ = std::fs::create_dir_all(&gate);
+    let _ = std::fs::create_dir_all(&nptel);
+    let _ = std::fs::create_dir_all(&algo);
+
+    let now = unix_now_secs();
+    let cam = Camera::new(1440, 900);
+
+    // 1. Gate CSE / DBMS Normalization & ER (full M3 scene with pasted screenshots!)
+    {
+        let mut doc = Document::new();
+        add_demo_m3_scene(&mut doc);
+        let mut snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, now - 86_400 * 2);
+        snap.meta.modified_secs = now - 3600;
+        let _ = save_etch_atomic(&gate.join("DBMS Normalization & ER.etch"), &snap);
+    }
+
+    // 2. Gate CSE / Concurrency Control (demo strokes + highlighters)
+    {
+        let mut doc = Document::new();
+        add_demo_strokes(&mut doc);
+        let mut snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, now - 86_400 * 5);
+        snap.meta.modified_secs = now - 86_400;
+        let _ = save_etch_atomic(&gate.join("Concurrency Control.etch"), &snap);
+    }
+
+    // 3. Gate CSE / Theory of Computation (Ahmni Slate background!)
+    {
+        let mut doc = Document::new();
+        let mut strokes = Vec::new();
+        for (i, &c) in [COMPACT_PALETTE_COLORS[1], COMPACT_PALETTE_COLORS[2], COMPACT_PALETTE_COLORS[4]]
+            .iter()
+            .enumerate()
+        {
+            let x = -220.0 + i as f64 * 220.0;
+            let id = doc.alloc_id();
+            let pts = build_shape_points(
+                ShapeKind::Circle,
+                DVec2::new(x - 55.0, -55.0),
+                DVec2::new(x + 55.0, 55.0),
+                3.0,
+                true,
+            );
+            strokes.push(InkStroke::from_positions(id, InkKind::Pen, c, 3.0, &pts));
+        }
+        let id = doc.alloc_id();
+        let pts = build_shape_points(ShapeKind::Arrow, DVec2::new(-165.0, 0.0), DVec2::new(-55.0, 0.0), 2.5, false);
+        strokes.push(InkStroke::from_positions(id, InkKind::Pen, COMPACT_PALETTE_COLORS[0], 2.5, &pts));
+        let id = doc.alloc_id();
+        let pts = build_shape_points(ShapeKind::Arrow, DVec2::new(55.0, 0.0), DVec2::new(165.0, 0.0), 2.5, false);
+        strokes.push(InkStroke::from_positions(id, InkKind::Pen, COMPACT_PALETTE_COLORS[0], 2.5, &pts));
+        let hl = doc.alloc_id();
+        strokes.push(InkStroke::from_positions(
+            hl,
+            InkKind::Highlighter,
+            HIGHLIGHTER_QUICK_COLORS[2],
+            34.0,
+            &[DVec2::new(-240.0, -120.0), DVec2::new(240.0, -120.0)],
+        ));
+        doc.commit_add(strokes);
+        let mut snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::AhmniSlate, true, now - 86_400 * 9);
+        snap.meta.modified_secs = now - 86_400 * 3;
+        let _ = save_etch_atomic(&gate.join("Theory of Computation.etch"), &snap);
+    }
+
+    // 4. Gate CSE / Computer Networks (branching mindmap style)
+    {
+        let mut doc = Document::new();
+        let mut strokes = Vec::new();
+        let id = doc.alloc_id();
+        let pts = build_shape_points(ShapeKind::Box, DVec2::new(-90.0, -40.0), DVec2::new(90.0, 40.0), 3.0, false);
+        strokes.push(InkStroke::from_positions(id, InkKind::Pen, COMPACT_PALETTE_COLORS[2], 3.0, &pts));
+        for (i, &(dx, dy, c)) in [
+            (-260.0, -140.0, COMPACT_PALETTE_COLORS[1]),
+            (260.0, -140.0, COMPACT_PALETTE_COLORS[3]),
+            (-260.0, 140.0, COMPACT_PALETTE_COLORS[4]),
+            (260.0, 140.0, COMPACT_PALETTE_COLORS[5]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let aid = doc.alloc_id();
+            let apts = build_shape_points(ShapeKind::Arrow, DVec2::ZERO, DVec2::new(dx * 0.72, dy * 0.72), 2.2, false);
+            strokes.push(InkStroke::from_positions(aid, InkKind::Pen, c, 2.2, &apts));
+            let bid = doc.alloc_id();
+            let bpts = build_shape_points(
+                if i % 2 == 0 { ShapeKind::Box } else { ShapeKind::Diamond },
+                DVec2::new(dx - 70.0, dy - 35.0),
+                DVec2::new(dx + 70.0, dy + 35.0),
+                2.4,
+                false,
+            );
+            strokes.push(InkStroke::from_positions(bid, InkKind::Pen, c, 2.4, &bpts));
+        }
+        doc.commit_add(strokes);
+        let mut snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::Charcoal, true, now - 86_400 * 12);
+        snap.meta.modified_secs = now - 86_400 * 6;
+        let _ = save_etch_atomic(&gate.join("Computer Networks.etch"), &snap);
+    }
+
+    // 5. Gate CSE / OS Scheduling & Deadlocks
+    {
+        let mut doc = Document::new();
+        let mut strokes = Vec::new();
+        for row in 0..4 {
+            let y = -120.0 + row as f64 * 75.0;
+            let hl = doc.alloc_id();
+            strokes.push(InkStroke::from_positions(
+                hl,
+                InkKind::Highlighter,
+                HIGHLIGHTER_QUICK_COLORS[row % HIGHLIGHTER_QUICK_COLORS.len()],
+                26.0,
+                &[DVec2::new(-280.0, y), DVec2::new(-80.0, y)],
+            ));
+            let pid = doc.alloc_id();
+            let pts: Vec<DVec2> = (0..=90)
+                .map(|k| DVec2::new(-280.0 + k as f64 * 6.2, y + (k as f64 * 0.28).sin() * 10.0))
+                .collect();
+            strokes.push(InkStroke::from_positions(pid, InkKind::Pen, COMPACT_PALETTE_COLORS[row % 6], 2.2, &pts));
+        }
+        doc.commit_add(strokes);
+        let mut snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, now - 86_400 * 14);
+        snap.meta.modified_secs = now - 86_400 * 8;
+        let _ = save_etch_atomic(&gate.join("OS Scheduling & Deadlocks.etch"), &snap);
+    }
+
+    // 6. Gate CSE / Digital Logic
+    {
+        let mut doc = Document::new();
+        add_demo_m3_scene(&mut doc);
+        let mut snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::Charcoal, false, now - 86_400 * 20);
+        snap.meta.modified_secs = now - 86_400 * 11;
+        let _ = save_etch_atomic(&gate.join("Digital Logic.etch"), &snap);
+    }
+
+    // Populate nptel & Algorithms folders too so sidebar shows real folder counts & mini thumbs!
+    {
+        let mut doc = Document::new();
+        add_demo_strokes(&mut doc);
+        let snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, now - 86_400 * 4);
+        let _ = save_etch_atomic(&nptel.join("Compiler Design Week 4.etch"), &snap);
+        let _ = save_etch_atomic(&nptel.join("Linear Algebra.etch"), &snap);
+    }
+    {
+        let mut doc = Document::new();
+        add_demo_m3_scene(&mut doc);
+        let snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::AhmniSlate, true, now - 86_400 * 7);
+        let _ = save_etch_atomic(&algo.join("Dynamic Programming.etch"), &snap);
+    }
 }

@@ -77,6 +77,7 @@ pub struct Document {
     images: BTreeMap<u64, CanvasImage>,
     image_rtree: RTree<SpatialEntry>,
     next_id: u64,
+    revision: u64,
     changes: Vec<DocChange>,
     undo_stack: Vec<Op>,
     redo_stack: Vec<Op>,
@@ -88,6 +89,38 @@ impl Document {
             next_id: 1,
             ..Default::default()
         }
+    }
+
+    /// Reconstructs a document directly from deserialized strokes and images (empty undo history).
+    pub fn from_parts(mut strokes: Vec<Stroke>, mut images: Vec<CanvasImage>) -> Self {
+        let mut doc = Self::new();
+        strokes.sort_unstable_by_key(|s| s.id);
+        images.sort_unstable_by_key(|i| i.id);
+
+        if !strokes.is_empty() {
+            doc.rtree = RTree::bulk_load(strokes.iter().map(SpatialEntry::of_stroke).collect());
+        }
+        for s in strokes {
+            doc.next_id = doc.next_id.max(s.id + 1);
+            doc.changes.push(DocChange::Added(s.id));
+            doc.strokes.insert(s.id, s);
+        }
+
+        if !images.is_empty() {
+            doc.image_rtree =
+                RTree::bulk_load(images.iter().map(SpatialEntry::of_image).collect());
+        }
+        for img in images {
+            doc.next_id = doc.next_id.max(img.id + 1);
+            doc.changes.push(DocChange::ImageAdded(img.id));
+            doc.images.insert(img.id, img);
+        }
+        doc
+    }
+
+    /// Monotonically increasing counter bumped on every document edit (including undo/redo).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -293,6 +326,7 @@ impl Document {
     }
 
     fn apply(&mut self, op: Op) -> Op {
+        self.revision = self.revision.wrapping_add(1);
         match op {
             Op::Remove(ids) => Op::Insert(self.remove_ids(ids)),
             Op::Insert(strokes) => Op::Remove(self.insert_strokes(strokes)),

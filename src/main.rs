@@ -2,12 +2,14 @@ mod app;
 mod camera;
 mod document;
 mod eraser;
+mod gallery;
 mod images;
 mod ink;
 mod raw_touchpad;
 mod renderer;
 mod selection;
 mod shapes;
+mod storage;
 mod stroke_gpu;
 mod ui;
 mod win_pen;
@@ -40,6 +42,11 @@ fn main() {
             "--bg" => opts.bg = args.next(),
             "--stress" => opts.stress = args.next().and_then(|n| n.parse().ok()).unwrap_or(50_000),
             "--zoom" => opts.zoom_percent = args.next().and_then(|z| z.parse().ok()),
+            "--library" => opts.library_root = args.next().map(std::path::PathBuf::from),
+            "--gallery" => opts.start_in_gallery = true,
+            "--demo-gallery" => opts.demo_gallery = true,
+            "--open" => opts.open_path = args.next().map(std::path::PathBuf::from),
+            "--export-png" => opts.export_png_path = args.next().map(std::path::PathBuf::from),
             _ => {}
         }
     }

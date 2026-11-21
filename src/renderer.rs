@@ -76,7 +76,8 @@ impl GridUniforms {
 
         let origin_screen = camera.world_to_screen(DVec2::ZERO);
         let margin = 64.0;
-        let origin_visible = origin_screen.x >= -margin
+        let origin_visible = grid_enabled
+            && origin_screen.x >= -margin
             && origin_screen.x <= camera.viewport.x + margin
             && origin_screen.y >= -margin
             && origin_screen.y <= camera.viewport.y + margin;
@@ -579,6 +580,15 @@ impl Renderer {
 
     pub fn stats(&self) -> InkStats {
         self.stats
+    }
+
+    /// Clears all cached GPU ink buffers so a newly loaded document uploads cleanly from scratch.
+    pub fn reset_document(&mut self) {
+        self.ink_pen.clear();
+        self.ink_highlight.clear();
+        self.ink_live_pen.clear();
+        self.ink_live_highlight.clear();
+        self.render_origin = DVec2::ZERO;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1139,6 +1149,190 @@ impl Renderer {
         writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
 
         Ok(())
+    }
+
+    /// Renders a clean, HUD-free high-resolution PNG of `bounds` (full canvas or current selection)
+    /// using the exact GPU SDF ink, MAX-blended highlighter, and mipmapped image pipelines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_canvas_png(
+        &mut self,
+        path: &std::path::Path,
+        doc: &mut Document,
+        bounds: Aabb,
+        bg_rgb: [u8; 3],
+        grid_enabled: bool,
+        scale: f64,
+        only_ids: Option<&HashSet<u64>>,
+    ) -> Result<(u32, u32), String> {
+        if bounds.is_empty() {
+            return Err("Nothing to export (canvas is empty)".to_owned());
+        }
+
+        // Compute target pixel size with generous padding, clamped to GPU max texture dim (<= 4096).
+        let max_dim = self.device.limits().max_texture_dimension_2d.min(4096) as f64;
+        let pad_world = ((bounds.max - bounds.min).max_element() * 0.05).clamp(24.0, 200.0);
+        let padded = bounds.expand(pad_world);
+        let world_w = (padded.max.x - padded.min.x).max(64.0);
+        let world_h = (padded.max.y - padded.min.y).max(64.0);
+
+        let scale = scale.clamp(0.5, 4.0);
+        let mut px_w = (world_w * scale).ceil();
+        let mut px_h = (world_h * scale).ceil();
+        let down = (max_dim / px_w).min(max_dim / px_h).min(1.0);
+        px_w = (px_w * down).round().clamp(64.0, max_dim);
+        px_h = (px_h * down).round().clamp(64.0, max_dim);
+        let width = px_w as u32;
+        let height = px_h as u32;
+
+        let mut export_cam = Camera::new(width, height);
+        export_cam.center = (padded.min + padded.max) * 0.5;
+        export_cam.zoom = (px_w / world_w).min(px_h / world_h);
+
+        self.sync_document(doc, &export_cam);
+
+        // Build hidden set if exporting only a selection.
+        let mut hidden_ids = HashSet::new();
+        if let Some(keep) = only_ids {
+            for s in doc.strokes() {
+                if !keep.contains(&s.id) {
+                    hidden_ids.insert(s.id);
+                }
+            }
+            for img in doc.images() {
+                if !keep.contains(&img.id) {
+                    hidden_ids.insert(img.id);
+                }
+            }
+        }
+
+        let scene = Scene {
+            camera: &export_cam,
+            scale_factor: scale.max(1.0),
+            grid_enabled,
+            bg_rgb,
+            doc,
+            live: None,
+            hidden_ids: &hidden_ids,
+            preview_strokes: &[],
+            preview_images: &[],
+        };
+
+        // Temporarily swap highlight_view/composite_bind_group to match export dimensions.
+        let (exp_hl_view, exp_comp_bg) =
+            create_highlight_layer(&self.device, &self.composite_layout, width, height);
+        let saved_hl_view = std::mem::replace(&mut self.highlight_view, exp_hl_view);
+        let saved_comp_bg = std::mem::replace(&mut self.composite_bind_group, exp_comp_bg);
+
+        let offscreen = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("etch_export_tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bytes_per_pixel = 4u32;
+        let unpadded_bytes_per_row = width * bytes_per_pixel;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("etch_export_readback"),
+            size: (padded_bytes_per_row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let lists = self.prepare(&scene);
+        let screen_descriptor = ScreenDescriptor {
+            size_in_pixels: [width, height],
+            pixels_per_point: 1.0,
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("etch_export_encoder"),
+            });
+        self.encode(&mut encoder, &view, &lists, &[], &screen_descriptor);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &offscreen,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        // Restore live swapchain highlight layer immediately.
+        self.highlight_view = saved_hl_view;
+        self.composite_bind_group = saved_comp_bg;
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:?}"))?;
+
+        let data = slice.get_mapped_range().map_err(|e| format!("{e:?}"))?;
+        let is_bgra = matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height as usize {
+            let start = row * padded_bytes_per_row as usize;
+            let row_bytes = &data[start..start + unpadded_bytes_per_row as usize];
+            if is_bgra {
+                for px in row_bytes.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+            } else {
+                for px in row_bytes.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+        }
+        drop(data);
+        readback.unmap();
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut png_encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        png_encoder.set_color(png::ColorType::Rgba);
+        png_encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = png_encoder.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+
+        Ok((width, height))
     }
 }
 

@@ -48,6 +48,22 @@ impl CanvasBg {
             Self::Charcoal => Self::PitchBlack,
         }
     }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::PitchBlack => 0,
+            Self::AhmniSlate => 1,
+            Self::Charcoal => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::AhmniSlate,
+            2 => Self::Charcoal,
+            _ => Self::PitchBlack,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,4 +144,6 @@ pub enum UiAction {
     ZoomToFit,
     Undo,
     Redo,
+    OpenGallery,
+    OpenExportModal,
 }

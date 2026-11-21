@@ -19,12 +19,14 @@ pub enum ToolIcon {
     Fit,
     Grid,
     CollapseLeft,
+    #[allow(dead_code)]
     ExpandRight,
     Eye,
     EyeOff,
     Lock,
     Unlock,
     ChevronUp,
+    Export,
 }
 
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Color32) {
@@ -270,6 +272,20 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Col
                 Pos2::new(c.x + s * 0.58, c.y + s * 0.26),
             ];
             painter.add(Shape::line(pts, stroke));
+        }
+        ToolIcon::Export => {
+            // Clean upward share/export arrow out of a subtle tray
+            let tip = Pos2::new(c.x, c.y - s * 0.78);
+            painter.line_segment([Pos2::new(c.x, c.y + s * 0.28), tip], stroke);
+            painter.line_segment([tip, Pos2::new(c.x - s * 0.42, tip.y + s * 0.42)], stroke);
+            painter.line_segment([tip, Pos2::new(c.x + s * 0.42, tip.y + s * 0.42)], stroke);
+            let tray = vec![
+                Pos2::new(c.x - s * 0.72, c.y + s * 0.18),
+                Pos2::new(c.x - s * 0.72, c.y + s * 0.74),
+                Pos2::new(c.x + s * 0.72, c.y + s * 0.74),
+                Pos2::new(c.x + s * 0.72, c.y + s * 0.18),
+            ];
+            painter.add(Shape::line(tray, thin));
         }
     }
 }
