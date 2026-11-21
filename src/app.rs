@@ -147,6 +147,7 @@ pub struct EtchApp {
     zoom_key_held: bool,
     modifiers: ModifiersState,
     grid_enabled: bool,
+    zoom_locked: bool,
     show_hints: bool,
 
     // Pointer tracking (physical pixels)
@@ -207,6 +208,7 @@ impl EtchApp {
             zoom_key_held: false,
             modifiers: ModifiersState::empty(),
             grid_enabled: true,
+            zoom_locked: false,
             show_hints: true,
             cursor_pos: None,
             last_cursor_pos: None,
@@ -616,7 +618,9 @@ impl EtchApp {
                 }
             }
             DragAction::Zoom { .. } => {
-                if let Some(anchor) = self.drag_action.zoom_anchor() {
+                if !self.zoom_locked
+                    && let Some(anchor) = self.drag_action.zoom_anchor()
+                {
                     let zoom_factor = (-delta.y * 0.006 / self.scale_factor.max(1.0)).exp();
                     self.camera.zoom_at(anchor, zoom_factor);
                 }
@@ -830,9 +834,13 @@ impl EtchApp {
                 self.grid_enabled = !self.grid_enabled;
                 self.request_redraw();
             }
-            UiAction::ToggleWheelPinned => {
-                self.ui.wheel_pinned = !self.ui.wheel_pinned;
-                self.request_redraw();
+            UiAction::ToggleZoomLock => {
+                self.zoom_locked = !self.zoom_locked;
+                self.set_toast(if self.zoom_locked {
+                    "Zoom locked"
+                } else {
+                    "Zoom unlocked"
+                });
             }
             UiAction::ToggleColorPicker(anchor) => {
                 if self.ui.color_picker_open && self.ui.color_picker_anchor == anchor {
@@ -933,7 +941,7 @@ impl EtchApp {
             selection_len: self.selection.len(),
             is_pan_active: self.is_pan_active(),
             grid_enabled: self.grid_enabled,
-            wheel_pinned: self.ui.wheel_pinned,
+            zoom_locked: self.zoom_locked,
             color_picker_open: self.ui.color_picker_open,
             can_undo: self.doc.can_undo(),
             can_redo: self.doc.can_redo(),
@@ -979,11 +987,11 @@ impl EtchApp {
             let anchor_pos = match self.ui.color_picker_anchor {
                 ColorPickerAnchor::CompactPalette => {
                     let x = if self.ui.palette_collapsed {
-                        162.0
+                        126.0
                     } else {
                         14.0 + COMPACT_PALETTE_WIDTH + 10.0
                     };
-                    Pos2::new(x.min((vp_pt.x - PICKER_WIDTH - 14.0).max(14.0)), 14.0)
+                    Pos2::new(x.min((vp_pt.x - PICKER_WIDTH - 14.0).max(14.0)), 44.0)
                 }
                 ColorPickerAnchor::RadialWheel => {
                     if let Some(popup) = self.ui.wheel_popup {
@@ -2440,7 +2448,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 if self.modifiers.control_key() {
                     // Two-finger touchpad pinch (Windows reports pinch as Ctrl + MouseWheel)
                     // or Ctrl + Scroll wheel -> smooth cursor-anchored zoom.
-                    if dy.abs() > 1e-6 {
+                    if !self.zoom_locked && dy.abs() > 1e-6 {
                         let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
                         let factor = (dy * 0.0032 / scale).exp();
                         self.camera.zoom_at(anchor, factor);
@@ -2458,7 +2466,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => {
-                if egui_consumed {
+                if egui_consumed || self.zoom_locked {
                     return;
                 }
                 if delta.abs() > 1e-6 {
@@ -2469,6 +2477,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                let locked_zoom = self.zoom_locked.then_some(self.camera.zoom);
                 // Pump Raw HID Precision Touchpad (works even while Huion pen hovers or draws!).
                 if let Some(raw_tp) = &mut self.raw_touchpad {
                     let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
@@ -2477,6 +2486,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 // Pump Windows DirectManipulation fallback (touchscreen / non-HID touchpad).
                 if let Some(touchpad) = &mut self.touchpad {
                     touchpad.update(&mut self.camera);
+                }
+                if let Some(z) = locked_zoom {
+                    self.camera.zoom = z;
                 }
 
                 let now = Instant::now();

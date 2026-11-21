@@ -16,12 +16,14 @@ pub enum ToolIcon {
     Circle,
     Undo,
     Redo,
-    Fit,
     Grid,
-    Wheel,
-    ColorWheel,
     CollapseLeft,
     ExpandRight,
+    Eye,
+    EyeOff,
+    Lock,
+    Unlock,
+    ChevronUp,
 }
 
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Color32) {
@@ -157,16 +159,6 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Col
             painter.line_segment([tip, Pos2::new(tip.x - s * 0.42, tip.y - s * 0.42)], stroke);
             painter.line_segment([tip, Pos2::new(tip.x - s * 0.42, tip.y + s * 0.42)], stroke);
         }
-        ToolIcon::Fit => {
-            // Four corner brackets
-            let r = s * 0.85;
-            let l = s * 0.42;
-            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                let corner = Pos2::new(c.x + sx * r, c.y + sy * r);
-                painter.line_segment([corner, Pos2::new(corner.x - sx * l, corner.y)], thin);
-                painter.line_segment([corner, Pos2::new(corner.x, corner.y - sy * l)], thin);
-            }
-        }
         ToolIcon::Grid => {
             // 3x3 dot grid
             let step = s * 0.65;
@@ -174,44 +166,6 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Col
                 for dx in [-1.0, 0.0, 1.0] {
                     painter.circle_filled(Pos2::new(c.x + dx * step, c.y + dy * step), 1.35, color);
                 }
-            }
-        }
-        ToolIcon::Wheel => {
-            // Concentric radial wheel icon
-            painter.circle_stroke(c, s * 0.85, thin);
-            painter.circle_stroke(c, s * 0.34, thin);
-            for k in 0..4 {
-                let a = k as f32 * std::f32::consts::FRAC_PI_2;
-                painter.line_segment(
-                    [
-                        Pos2::new(c.x + a.cos() * s * 0.34, c.y + a.sin() * s * 0.34),
-                        Pos2::new(c.x + a.cos() * s * 0.85, c.y + a.sin() * s * 0.85),
-                    ],
-                    thin,
-                );
-            }
-        }
-        ToolIcon::ColorWheel => {
-            // Mini 6-segment chromatic ring
-            const COLORS: [Color32; 6] = [
-                Color32::from_rgb(251, 113, 133),
-                Color32::from_rgb(250, 204, 21),
-                Color32::from_rgb(74, 222, 128),
-                Color32::from_rgb(56, 189, 248),
-                Color32::from_rgb(192, 132, 252),
-                Color32::from_rgb(251, 146, 60),
-            ];
-            let r = s * 0.72;
-            for (i, &col) in COLORS.iter().enumerate() {
-                let a0 = (i as f32 / 6.0) * std::f32::consts::TAU;
-                let a1 = ((i + 1) as f32 / 6.0) * std::f32::consts::TAU;
-                painter.line_segment(
-                    [
-                        Pos2::new(c.x + a0.cos() * r, c.y + a0.sin() * r),
-                        Pos2::new(c.x + a1.cos() * r, c.y + a1.sin() * r),
-                    ],
-                    Stroke::new(2.3, col),
-                );
             }
         }
         ToolIcon::CollapseLeft => {
@@ -227,6 +181,78 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Col
                 Pos2::new(c.x - s * 0.35, c.y - s * 0.65),
                 Pos2::new(c.x + s * 0.4, c.y),
                 Pos2::new(c.x - s * 0.35, c.y + s * 0.65),
+            ];
+            painter.add(Shape::line(pts, stroke));
+        }
+        ToolIcon::Eye => {
+            let pts_top: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let t = i as f32 / 8.0;
+                    let x = c.x - s * 0.95 + t * s * 1.9;
+                    let y = c.y - (t * std::f32::consts::PI).sin() * s * 0.55;
+                    Pos2::new(x, y)
+                })
+                .collect();
+            let pts_bot: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let t = i as f32 / 8.0;
+                    let x = c.x - s * 0.95 + t * s * 1.9;
+                    let y = c.y + (t * std::f32::consts::PI).sin() * s * 0.55;
+                    Pos2::new(x, y)
+                })
+                .collect();
+            painter.add(Shape::line(pts_top, thin));
+            painter.add(Shape::line(pts_bot, thin));
+            painter.circle_filled(c, s * 0.28, color);
+        }
+        ToolIcon::EyeOff => {
+            let pts_top: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let t = i as f32 / 8.0;
+                    let x = c.x - s * 0.95 + t * s * 1.9;
+                    let y = c.y - (t * std::f32::consts::PI).sin() * s * 0.5;
+                    Pos2::new(x, y)
+                })
+                .collect();
+            painter.add(Shape::line(pts_top, thin));
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.75, c.y + s * 0.7), Pos2::new(c.x + s * 0.75, c.y - s * 0.7)],
+                thin,
+            );
+        }
+        ToolIcon::Lock => {
+            let body = Rect::from_center_size(
+                Pos2::new(c.x, c.y + s * 0.25),
+                Vec2::new(s * 1.25, s * 0.95),
+            );
+            painter.rect_stroke(body, 1.5, thin, egui::StrokeKind::Middle);
+            let arch: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let a = std::f32::consts::PI + (i as f32 / 8.0) * std::f32::consts::PI;
+                    Pos2::new(c.x + a.cos() * s * 0.38, c.y - s * 0.2 + a.sin() * s * 0.45)
+                })
+                .collect();
+            painter.add(Shape::line(arch, thin));
+        }
+        ToolIcon::Unlock => {
+            let body = Rect::from_center_size(
+                Pos2::new(c.x, c.y + s * 0.25),
+                Vec2::new(s * 1.25, s * 0.95),
+            );
+            painter.rect_stroke(body, 1.5, thin, egui::StrokeKind::Middle);
+            let arch: Vec<Pos2> = (0..=6)
+                .map(|i| {
+                    let a = std::f32::consts::PI + (i as f32 / 8.0) * std::f32::consts::PI;
+                    Pos2::new(c.x + a.cos() * s * 0.38, c.y - s * 0.25 + a.sin() * s * 0.45)
+                })
+                .collect();
+            painter.add(Shape::line(arch, thin));
+        }
+        ToolIcon::ChevronUp => {
+            let pts = vec![
+                Pos2::new(c.x - s * 0.65, c.y + s * 0.3),
+                Pos2::new(c.x, c.y - s * 0.35),
+                Pos2::new(c.x + s * 0.65, c.y + s * 0.3),
             ];
             painter.add(Shape::line(pts, stroke));
         }
