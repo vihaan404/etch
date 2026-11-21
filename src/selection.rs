@@ -6,6 +6,7 @@ use glam::DVec2;
 
 use crate::camera::Camera;
 use crate::document::Document;
+use crate::images::CanvasImage;
 use crate::ink::{Aabb, Stroke, StrokePoint, point_segment_distance};
 
 /// Minimum scale factor when resizing/stretching so strokes never collapse to zero or invert.
@@ -123,12 +124,16 @@ impl Selection {
 
     /// Drops any IDs that no longer exist in `doc` and recomputes the world bounding box.
     pub fn sync_with_doc(&mut self, doc: &Document) {
-        self.ids.retain(|id| doc.stroke(*id).is_some());
+        self.ids
+            .retain(|id| doc.stroke(*id).is_some() || doc.image(*id).is_some());
         let mut bounds = Aabb::EMPTY;
         for &id in &self.ids {
             if let Some(s) = doc.stroke(id) {
                 bounds.include(s.bounds.min);
                 bounds.include(s.bounds.max);
+            } else if let Some(img) = doc.image(id) {
+                bounds.include(img.bounds.min);
+                bounds.include(img.bounds.max);
             }
         }
         self.bounds = bounds;
@@ -178,10 +183,14 @@ impl Transform2D {
 
     #[inline]
     pub fn apply_point(&self, p: DVec2) -> DVec2 {
-        let local = (p - self.pivot) * self.scale;
+        self.pivot + self.apply_vector(p - self.pivot) + self.translation
+    }
+
+    #[inline]
+    pub fn apply_vector(&self, v: DVec2) -> DVec2 {
+        let local = v * self.scale;
         let (sin, cos) = self.angle.sin_cos();
-        let rotated = DVec2::new(local.x * cos - local.y * sin, local.x * sin + local.y * cos);
-        self.pivot + rotated + self.translation
+        DVec2::new(local.x * cos - local.y * sin, local.x * sin + local.y * cos)
     }
 
     pub fn apply_stroke(&self, stroke: &Stroke) -> Stroke {
@@ -200,17 +209,29 @@ impl Transform2D {
             .collect();
         Stroke::new(stroke.id, stroke.kind, stroke.color, width, points)
     }
+
+    pub fn apply_image(&self, img: &CanvasImage) -> CanvasImage {
+        CanvasImage::new(
+            img.id,
+            img.data.clone(),
+            self.apply_point(img.center),
+            self.apply_vector(img.half_u),
+            self.apply_vector(img.half_v),
+        )
+    }
 }
 
-/// Live interactive transform drag over the current selection.
+/// Live interactive transform drag over the current selection (strokes + pasted images together).
 pub struct TransformSession {
     pub handle: TransformHandle,
     pub orig_bounds: Aabb,
     orig_strokes: Vec<Stroke>,
+    orig_images: Vec<CanvasImage>,
     start_world: DVec2,
     start_angle: f64,
     pub transform: Transform2D,
     pub preview: Vec<Stroke>,
+    pub preview_images: Vec<CanvasImage>,
     pub hidden_ids: HashSet<u64>,
 }
 
@@ -229,7 +250,12 @@ impl TransformSession {
             .iter()
             .filter_map(|&id| doc.stroke(id).cloned())
             .collect();
-        if orig_strokes.is_empty() {
+        let orig_images: Vec<CanvasImage> = selection
+            .ids
+            .iter()
+            .filter_map(|&id| doc.image(id).cloned())
+            .collect();
+        if orig_strokes.is_empty() && orig_images.is_empty() {
             return None;
         }
         let b = selection.bounds;
@@ -246,16 +272,20 @@ impl TransformSession {
             TransformHandle::Interior | TransformHandle::Rotate => center,
         };
         let start_angle = (start_world - center).y.atan2((start_world - center).x);
-        let hidden_ids: HashSet<u64> = orig_strokes.iter().map(|s| s.id).collect();
+        let mut hidden_ids: HashSet<u64> = orig_strokes.iter().map(|s| s.id).collect();
+        hidden_ids.extend(orig_images.iter().map(|img| img.id));
         let preview = orig_strokes.clone();
+        let preview_images = orig_images.clone();
         Some(Self {
             handle,
             orig_bounds: b,
             orig_strokes,
+            orig_images,
             start_world,
             start_angle,
             transform: Transform2D::identity(pivot),
             preview,
+            preview_images,
             hidden_ids,
         })
     }
@@ -332,6 +362,12 @@ impl TransformSession {
                 .iter()
                 .map(|s| self.transform.apply_stroke(s)),
         );
+        self.preview_images.clear();
+        self.preview_images.extend(
+            self.orig_images
+                .iter()
+                .map(|img| self.transform.apply_image(img)),
+        );
     }
 
     /// Four corners of the transform box in world space (NW, NE, SE, SW), including live rotation.
@@ -345,14 +381,19 @@ impl TransformSession {
         ]
     }
 
-    /// Commits the transformed strokes to `doc` as a single undoable step.
+    /// Commits the transformed strokes and images to `doc` as a single undoable step.
     /// Returns `true` if any change was committed.
     pub fn commit(self, doc: &mut Document) -> bool {
         if self.transform.is_noop() {
             return false;
         }
-        let ids: Vec<u64> = self.orig_strokes.iter().map(|s| s.id).collect();
-        doc.commit_replace(ids, self.preview);
+        let stroke_ids: Vec<u64> = self.orig_strokes.iter().map(|s| s.id).collect();
+        let image_ids: Vec<u64> = self.orig_images.iter().map(|img| img.id).collect();
+        if image_ids.is_empty() {
+            doc.commit_replace(stroke_ids, self.preview);
+        } else {
+            doc.commit_replace_mixed(stroke_ids, self.preview, image_ids, self.preview_images);
+        }
         true
     }
 }
@@ -448,13 +489,18 @@ pub fn recolor_selection(doc: &mut Document, ids: &[u64], color: [u8; 4]) -> boo
 }
 
 pub fn duplicate_selection(doc: &mut Document, ids: &[u64], offset: DVec2) -> Vec<u64> {
-    let originals: Vec<Stroke> = ids
+    let orig_strokes: Vec<Stroke> = ids
         .iter()
         .filter_map(|&id| doc.stroke(id).cloned())
         .collect();
-    let mut clones = Vec::with_capacity(originals.len());
-    let mut new_ids = Vec::with_capacity(originals.len());
-    for stroke in originals {
+    let orig_images: Vec<CanvasImage> = ids
+        .iter()
+        .filter_map(|&id| doc.image(id).cloned())
+        .collect();
+    let mut clones = Vec::with_capacity(orig_strokes.len());
+    let mut img_clones = Vec::with_capacity(orig_images.len());
+    let mut new_ids = Vec::with_capacity(orig_strokes.len() + orig_images.len());
+    for stroke in orig_strokes {
         let new_id = doc.alloc_id();
         let points: Vec<StrokePoint> = stroke
             .points
@@ -467,8 +513,23 @@ pub fn duplicate_selection(doc: &mut Document, ids: &[u64], offset: DVec2) -> Ve
         clones.push(Stroke::new(new_id, stroke.kind, stroke.color, stroke.width, points));
         new_ids.push(new_id);
     }
-    if !clones.is_empty() {
-        doc.commit_add(clones);
+    for img in orig_images {
+        let new_id = doc.alloc_id();
+        img_clones.push(CanvasImage::new(
+            new_id,
+            img.data,
+            img.center + offset,
+            img.half_u,
+            img.half_v,
+        ));
+        new_ids.push(new_id);
+    }
+    if img_clones.is_empty() {
+        if !clones.is_empty() {
+            doc.commit_add(clones);
+        }
+    } else {
+        doc.commit_replace_mixed(Vec::new(), clones, Vec::new(), img_clones);
     }
     new_ids
 }
@@ -477,7 +538,23 @@ pub fn delete_selection(doc: &mut Document, ids: &[u64]) -> bool {
     if ids.is_empty() {
         return false;
     }
-    doc.commit_remove(ids.to_vec());
+    let mut stroke_ids = Vec::new();
+    let mut image_ids = Vec::new();
+    for &id in ids {
+        if doc.stroke(id).is_some() {
+            stroke_ids.push(id);
+        } else if doc.image(id).is_some() {
+            image_ids.push(id);
+        }
+    }
+    if stroke_ids.is_empty() && image_ids.is_empty() {
+        return false;
+    }
+    if image_ids.is_empty() {
+        doc.commit_remove(stroke_ids);
+    } else {
+        doc.commit_replace_mixed(stroke_ids, Vec::new(), image_ids, Vec::new());
+    }
     true
 }
 
@@ -494,6 +571,12 @@ pub fn select_by_freeform(doc: &Document, poly: &[DVec2]) -> Vec<u64> {
     let mut candidates = Vec::new();
     doc.query_visible(bounds, &mut candidates);
     candidates.retain(|&id| doc.stroke(id).is_some_and(|s| stroke_hits_polygon(s, poly)));
+
+    let mut img_candidates = Vec::new();
+    doc.query_visible_images(bounds, &mut img_candidates);
+    img_candidates.retain(|&id| doc.image(id).is_some_and(|img| image_hits_polygon(img, poly)));
+
+    candidates.extend(img_candidates);
     candidates.sort_unstable();
     candidates
 }
@@ -505,19 +588,83 @@ pub fn select_by_box(doc: &Document, rect: Aabb) -> Vec<u64> {
     let mut candidates = Vec::new();
     doc.query_visible(rect, &mut candidates);
     candidates.retain(|&id| doc.stroke(id).is_some_and(|s| stroke_hits_box(s, rect)));
+
+    let mut img_candidates = Vec::new();
+    doc.query_visible_images(rect, &mut img_candidates);
+    img_candidates.retain(|&id| doc.image(id).is_some_and(|img| image_hits_box(img, rect)));
+
+    candidates.extend(img_candidates);
     candidates.sort_unstable();
     candidates
 }
 
-/// Picks the topmost (highest id) stroke within `hit_radius` of `world_pt`.
+/// Picks the topmost (highest id) stroke within `hit_radius` of `world_pt`, or if no stroke
+/// was hit, the topmost pasted image containing `world_pt`.
 pub fn select_at_point(doc: &Document, world_pt: DVec2, hit_radius: f64) -> Option<u64> {
     let query = Aabb::from_corners(world_pt, world_pt).expand(hit_radius);
     let mut candidates = Vec::new();
     doc.query_visible(query, &mut candidates);
     candidates.sort_unstable_by(|a, b| b.cmp(a)); // topmost first
-    candidates
+    if let Some(id) = candidates
         .into_iter()
         .find(|&id| doc.stroke(id).is_some_and(|s| stroke_near_point(s, world_pt, hit_radius)))
+    {
+        return Some(id);
+    }
+    let mut img_candidates = Vec::new();
+    doc.query_visible_images(query, &mut img_candidates);
+    img_candidates.sort_unstable_by(|a, b| b.cmp(a)); // topmost first
+    img_candidates
+        .into_iter()
+        .find(|&id| doc.image(id).is_some_and(|img| img.contains_point(world_pt)))
+}
+
+pub fn image_hits_polygon(img: &CanvasImage, poly: &[DVec2]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let corners = img.corners();
+    if corners.iter().any(|&c| point_in_polygon(c, poly)) {
+        return true;
+    }
+    if poly.iter().any(|&p| img.contains_point(p)) {
+        return true;
+    }
+    let n = poly.len();
+    for i in 0..4 {
+        let a1 = corners[i];
+        let a2 = corners[(i + 1) % 4];
+        for j in 0..n {
+            if segments_intersect(a1, a2, poly[j], poly[(j + 1) % n]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn image_hits_box(img: &CanvasImage, rect: Aabb) -> bool {
+    let rect_corners = aabb_corners(rect);
+    let img_corners = img.corners();
+    let in_rect = |p: DVec2| {
+        p.x >= rect.min.x && p.x <= rect.max.x && p.y >= rect.min.y && p.y <= rect.max.y
+    };
+    if img_corners.iter().any(|&c| in_rect(c)) {
+        return true;
+    }
+    if rect_corners.iter().any(|&c| img.contains_point(c)) {
+        return true;
+    }
+    for i in 0..4 {
+        let a1 = img_corners[i];
+        let a2 = img_corners[(i + 1) % 4];
+        for j in 0..4 {
+            if segments_intersect(a1, a2, rect_corners[j], rect_corners[(j + 1) % 4]) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn stroke_near_point(stroke: &Stroke, p: DVec2, hit_radius: f64) -> bool {
@@ -721,5 +868,61 @@ mod tests {
         assert_eq!(doc.len(), 1);
         doc.undo(); // undoes recolor
         assert_eq!(doc.stroke(id).unwrap().color, [255; 4]);
+    }
+
+    #[test]
+    fn mixed_stroke_and_image_lasso_transform_duplicate_delete_undo() {
+        use std::sync::Arc;
+        use crate::images::{CanvasImage, ImageData};
+
+        let mut doc = Document::new();
+        let stroke_id = add_line(&mut doc, DVec2::new(10.0, 10.0), DVec2::new(40.0, 10.0));
+        let img_id = doc.alloc_id();
+        let data = Arc::new(ImageData::new(4, 4, vec![255; 64]).unwrap());
+        doc.commit_add_images(vec![CanvasImage::from_size(
+            img_id,
+            data,
+            DVec2::new(60.0, 60.0),
+            DVec2::new(40.0, 20.0),
+        )]);
+
+        // Box lasso grabs both stroke and image together.
+        let hits = select_by_box(&doc, Aabb::from_corners(DVec2::ZERO, DVec2::splat(100.0)));
+        assert_eq!(hits, vec![stroke_id, img_id]);
+
+        let mut sel = Selection::default();
+        sel.set(hits, &doc);
+
+        // Move both together by (+100, +50).
+        let mut session = TransformSession::begin(
+            &sel,
+            &doc,
+            TransformHandle::Interior,
+            DVec2::new(50.0, 50.0),
+        )
+        .unwrap();
+        session.update(DVec2::new(150.0, 100.0), false);
+        assert!(session.commit(&mut doc));
+        assert!((doc.stroke(stroke_id).unwrap().points[0].pos - DVec2::new(110.0, 60.0)).length() < 1e-6);
+        assert!((doc.image(img_id).unwrap().center - DVec2::new(160.0, 110.0)).length() < 1e-6);
+
+        // Single undo restores both stroke and image atomically.
+        assert!(doc.undo());
+        assert!((doc.stroke(stroke_id).unwrap().points[0].pos - DVec2::new(10.0, 10.0)).length() < 1e-6);
+        assert!((doc.image(img_id).unwrap().center - DVec2::new(60.0, 60.0)).length() < 1e-6);
+
+        // Duplicate both together in one undoable step.
+        let dups = duplicate_selection(&mut doc, &[stroke_id, img_id], DVec2::new(20.0, 0.0));
+        assert_eq!(dups.len(), 2);
+        assert_eq!(doc.len(), 2);
+        assert_eq!(doc.image_count(), 2);
+
+        // Delete both duplicates atomically.
+        assert!(delete_selection(&mut doc, &dups));
+        assert_eq!(doc.len(), 1);
+        assert_eq!(doc.image_count(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.len(), 2);
+        assert_eq!(doc.image_count(), 2);
     }
 }

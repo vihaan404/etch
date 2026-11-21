@@ -2,10 +2,12 @@ mod app;
 mod camera;
 mod document;
 mod eraser;
+mod images;
 mod ink;
 mod raw_touchpad;
 mod renderer;
 mod selection;
+mod shapes;
 mod stroke_gpu;
 mod win_pen;
 mod win_touchpad;
@@ -28,6 +30,7 @@ fn main() {
             "--screenshot" => opts.screenshot_path = args.next().map(std::path::PathBuf::from),
             "--demo" => opts.demo = true,
             "--demo-m2" => opts.demo_m2 = true,
+            "--demo-m3" => opts.demo_m3 = true,
             "--stress" => opts.stress = args.next().and_then(|n| n.parse().ok()).unwrap_or(50_000),
             "--zoom" => opts.zoom_percent = args.next().and_then(|z| z.parse().ok()),
             _ => {}

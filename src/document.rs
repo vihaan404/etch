@@ -5,29 +5,38 @@ use std::collections::BTreeMap;
 use glam::DVec2;
 use rstar::{AABB, RTree, RTreeObject};
 
+use crate::images::CanvasImage;
 use crate::ink::{Aabb, InkKind, Stroke};
 
 /// Maximum number of undo steps kept in history.
 const HISTORY_LIMIT: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct StrokeEntry {
+struct SpatialEntry {
     id: u64,
     min: [f64; 2],
     max: [f64; 2],
 }
 
-impl StrokeEntry {
-    fn of(stroke: &Stroke) -> Self {
+impl SpatialEntry {
+    fn of_stroke(stroke: &Stroke) -> Self {
         Self {
             id: stroke.id,
             min: stroke.bounds.min.to_array(),
             max: stroke.bounds.max.to_array(),
         }
     }
+
+    fn of_image(image: &CanvasImage) -> Self {
+        Self {
+            id: image.id,
+            min: image.bounds.min.to_array(),
+            max: image.bounds.max.to_array(),
+        }
+    }
 }
 
-impl RTreeObject for StrokeEntry {
+impl RTreeObject for SpatialEntry {
     type Envelope = AABB<[f64; 2]>;
     fn envelope(&self) -> Self::Envelope {
         AABB::from_corners(self.min, self.max)
@@ -39,10 +48,12 @@ impl RTreeObject for StrokeEntry {
 pub enum DocChange {
     Added(u64),
     Removed(u64),
+    ImageAdded(u64),
+    ImageRemoved(u64),
 }
 
-/// A reversible operation. Applying an op returns its exact inverse, so strokes are only ever
-/// stored once — either live in the document or parked inside an `Insert` op on a history stack.
+/// A reversible operation. Applying an op returns its exact inverse, so strokes and images are
+/// only ever stored once — either live in the document or parked inside an op on a history stack.
 #[derive(Debug, Clone)]
 enum Op {
     Remove(Vec<u64>),
@@ -51,12 +62,20 @@ enum Op {
         remove: Vec<u64>,
         insert: Vec<Stroke>,
     },
+    MixedReplace {
+        remove_strokes: Vec<u64>,
+        insert_strokes: Vec<Stroke>,
+        remove_images: Vec<u64>,
+        insert_images: Vec<CanvasImage>,
+    },
 }
 
 #[derive(Default)]
 pub struct Document {
     strokes: BTreeMap<u64, Stroke>,
-    rtree: RTree<StrokeEntry>,
+    rtree: RTree<SpatialEntry>,
+    images: BTreeMap<u64, CanvasImage>,
+    image_rtree: RTree<SpatialEntry>,
     next_id: u64,
     changes: Vec<DocChange>,
     undo_stack: Vec<Op>,
@@ -81,13 +100,26 @@ impl Document {
         self.strokes.len()
     }
 
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
     pub fn stroke(&self, id: u64) -> Option<&Stroke> {
         self.strokes.get(&id)
+    }
+
+    pub fn image(&self, id: u64) -> Option<&CanvasImage> {
+        self.images.get(&id)
     }
 
     /// All strokes in creation (z) order.
     pub fn strokes(&self) -> impl Iterator<Item = &Stroke> {
         self.strokes.values()
+    }
+
+    /// All pasted images in creation (z) order.
+    pub fn images(&self) -> impl Iterator<Item = &CanvasImage> {
+        self.images.values()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -107,13 +139,20 @@ impl Document {
         self.changes.clear();
     }
 
-    /// Bounds of all strokes (empty when the document is empty).
+    /// Bounds of all strokes and images (empty when the document is empty).
     pub fn bounds(&self) -> Aabb {
-        if self.rtree.size() == 0 {
-            return Aabb::EMPTY;
+        let mut b = Aabb::EMPTY;
+        if self.rtree.size() > 0 {
+            let env = self.rtree.root().envelope();
+            b.include(DVec2::from_array(env.lower()));
+            b.include(DVec2::from_array(env.upper()));
         }
-        let env = self.rtree.root().envelope();
-        Aabb::from_corners(DVec2::from_array(env.lower()), DVec2::from_array(env.upper()))
+        if self.image_rtree.size() > 0 {
+            let env = self.image_rtree.root().envelope();
+            b.include(DVec2::from_array(env.lower()));
+            b.include(DVec2::from_array(env.upper()));
+        }
+        b
     }
 
     /// Collects ids of all strokes whose bounds intersect `view`.
@@ -126,6 +165,21 @@ impl Document {
         out.extend(self.rtree.locate_in_envelope_intersecting(env).map(|e| e.id));
     }
 
+    /// Collects ids of all pasted images whose bounds intersect `view` (sorted in z-order).
+    pub fn query_visible_images(&self, view: Aabb, out: &mut Vec<u64>) {
+        out.clear();
+        if view.is_empty() || self.image_rtree.size() == 0 {
+            return;
+        }
+        let env = AABB::from_corners(view.min.to_array(), view.max.to_array());
+        out.extend(
+            self.image_rtree
+                .locate_in_envelope_intersecting(env)
+                .map(|e| e.id),
+        );
+        out.sort_unstable();
+    }
+
     /// Adds strokes as a single undoable step.
     pub fn commit_add(&mut self, strokes: Vec<Stroke>) {
         if strokes.is_empty() {
@@ -134,6 +188,14 @@ impl Document {
         let inverse = self.apply(Op::Insert(strokes));
         self.push_undo(inverse);
         self.redo_stack.clear();
+    }
+
+    /// Adds pasted images as a single undoable step.
+    pub fn commit_add_images(&mut self, images: Vec<CanvasImage>) {
+        if images.is_empty() {
+            return;
+        }
+        self.commit_replace_mixed(Vec::new(), Vec::new(), Vec::new(), images);
     }
 
     /// Removes strokes as a single undoable step.
@@ -159,6 +221,45 @@ impl Document {
         if let Op::Replace { remove, insert } = &inverse
             && remove.is_empty()
             && insert.is_empty()
+        {
+            return;
+        }
+        self.push_undo(inverse);
+        self.redo_stack.clear();
+    }
+
+    /// Atomically updates any combination of strokes and pasted images as a single undoable step
+    /// (used by mixed lasso transform, duplicate, delete, and image paste).
+    pub fn commit_replace_mixed(
+        &mut self,
+        remove_strokes: Vec<u64>,
+        insert_strokes: Vec<Stroke>,
+        remove_images: Vec<u64>,
+        insert_images: Vec<CanvasImage>,
+    ) {
+        if remove_strokes.is_empty()
+            && insert_strokes.is_empty()
+            && remove_images.is_empty()
+            && insert_images.is_empty()
+        {
+            return;
+        }
+        let inverse = self.apply(Op::MixedReplace {
+            remove_strokes,
+            insert_strokes,
+            remove_images,
+            insert_images,
+        });
+        if let Op::MixedReplace {
+            remove_strokes,
+            insert_strokes,
+            remove_images,
+            insert_images,
+        } = &inverse
+            && remove_strokes.is_empty()
+            && insert_strokes.is_empty()
+            && remove_images.is_empty()
+            && insert_images.is_empty()
         {
             return;
         }
@@ -203,6 +304,23 @@ impl Document {
                     insert: removed,
                 }
             }
+            Op::MixedReplace {
+                remove_strokes,
+                insert_strokes,
+                remove_images,
+                insert_images,
+            } => {
+                let removed_strokes = self.remove_ids(remove_strokes);
+                let inserted_stroke_ids = self.insert_strokes(insert_strokes);
+                let removed_images = self.remove_image_ids(remove_images);
+                let inserted_image_ids = self.insert_images(insert_images);
+                Op::MixedReplace {
+                    remove_strokes: inserted_stroke_ids,
+                    insert_strokes: removed_strokes,
+                    remove_images: inserted_image_ids,
+                    insert_images: removed_images,
+                }
+            }
         }
     }
 
@@ -210,7 +328,7 @@ impl Document {
         let mut removed = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(stroke) = self.strokes.remove(&id) {
-                self.rtree.remove(&StrokeEntry::of(&stroke));
+                self.rtree.remove(&SpatialEntry::of_stroke(&stroke));
                 self.changes.push(DocChange::Removed(id));
                 removed.push(stroke);
             }
@@ -224,15 +342,39 @@ impl Document {
         let ids: Vec<u64> = strokes.iter().map(|s| s.id).collect();
         let bulk = self.rtree.size() == 0 && strokes.len() > 1024;
         if bulk {
-            self.rtree = RTree::bulk_load(strokes.iter().map(StrokeEntry::of).collect());
+            self.rtree = RTree::bulk_load(strokes.iter().map(SpatialEntry::of_stroke).collect());
         }
         for stroke in strokes {
             if !bulk {
-                self.rtree.insert(StrokeEntry::of(&stroke));
+                self.rtree.insert(SpatialEntry::of_stroke(&stroke));
             }
             self.changes.push(DocChange::Added(stroke.id));
             self.next_id = self.next_id.max(stroke.id + 1);
             self.strokes.insert(stroke.id, stroke);
+        }
+        ids
+    }
+
+    fn remove_image_ids(&mut self, ids: Vec<u64>) -> Vec<CanvasImage> {
+        let mut removed = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(img) = self.images.remove(&id) {
+                self.image_rtree.remove(&SpatialEntry::of_image(&img));
+                self.changes.push(DocChange::ImageRemoved(id));
+                removed.push(img);
+            }
+        }
+        removed
+    }
+
+    fn insert_images(&mut self, mut images: Vec<CanvasImage>) -> Vec<u64> {
+        images.sort_unstable_by_key(|i| i.id);
+        let ids: Vec<u64> = images.iter().map(|i| i.id).collect();
+        for img in images {
+            self.image_rtree.insert(SpatialEntry::of_image(&img));
+            self.changes.push(DocChange::ImageAdded(img.id));
+            self.next_id = self.next_id.max(img.id + 1);
+            self.images.insert(img.id, img);
         }
         ids
     }

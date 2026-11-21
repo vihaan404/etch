@@ -14,6 +14,9 @@ use winit::window::{CursorIcon, Window, WindowId};
 use crate::camera::Camera;
 use crate::document::Document;
 use crate::eraser::{EraserMode, EraserSession};
+use crate::images::{
+    CanvasImage, ImageData, generate_demo_textbook_card, load_from_clipboard, load_from_path,
+};
 use crate::ink::{Aabb, InkKind, Stroke as InkStroke, StrokeBuilder};
 use crate::renderer::{Renderer, Scene};
 use crate::selection::{
@@ -21,6 +24,7 @@ use crate::selection::{
     delete_selection, duplicate_selection, hit_test_handles, padded_screen_rect, recolor_selection,
     select_at_point, select_by_box, select_by_freeform,
 };
+use crate::shapes::{ShapeBuilder, ShapeKind, build_shape_points};
 use crate::raw_touchpad::RawTouchpad;
 use crate::win_pen::{self, PenEvent, PenPhase};
 use crate::win_touchpad::TouchpadController;
@@ -55,6 +59,7 @@ pub struct StartupOptions {
     pub screenshot_path: Option<std::path::PathBuf>,
     pub demo: bool,
     pub demo_m2: bool,
+    pub demo_m3: bool,
     pub stress: usize,
     pub zoom_percent: Option<f64>,
 }
@@ -63,6 +68,7 @@ pub struct StartupOptions {
 enum ActiveTool {
     Pen,
     Highlighter,
+    Shape,
     Lasso,
     Eraser,
 }
@@ -76,6 +82,8 @@ enum DragAction {
     Zoom { anchor: [u64; 2] },
     /// Pen is down and laying ink.
     Ink,
+    /// Dragging a quick geometric shape (Line / Arrow / Box / Diamond / Circle).
+    Shape,
     /// Drawing a freeform or box lasso.
     Lasso,
     /// Dragging a transform box handle (move / resize / stretch / rotate).
@@ -134,6 +142,12 @@ pub struct EtchApp {
     eraser_width_pt: f32,
     eraser: Option<EraserSession>,
     empty_hidden: HashSet<u64>,
+
+    // Quick shapes & pasted images state (M3)
+    shape_kind: ShapeKind,
+    shape_builder: Option<ShapeBuilder>,
+    hovered_file_drop: bool,
+    status_toast: Option<(String, Instant)>,
 
     // Navigation & tool state
     pan_mode_toggled: bool,
@@ -198,6 +212,10 @@ impl EtchApp {
             eraser_width_pt: 18.0,
             eraser: None,
             empty_hidden: HashSet::new(),
+            shape_kind: ShapeKind::Box,
+            shape_builder: None,
+            hovered_file_drop: false,
+            status_toast: None,
             pan_mode_toggled: false,
             space_held: false,
             space_press_time: None,
@@ -234,7 +252,7 @@ impl EtchApp {
 
     fn active_ink_kind(&self) -> Option<InkKind> {
         match self.tool {
-            ActiveTool::Pen => Some(InkKind::Pen),
+            ActiveTool::Pen | ActiveTool::Shape => Some(InkKind::Pen),
             ActiveTool::Highlighter => Some(InkKind::Highlighter),
             ActiveTool::Lasso | ActiveTool::Eraser => None,
         }
@@ -256,7 +274,7 @@ impl EtchApp {
 
     fn width_range(&self) -> (f32, f32) {
         match self.tool {
-            ActiveTool::Pen => PEN_WIDTH_RANGE,
+            ActiveTool::Pen | ActiveTool::Shape => PEN_WIDTH_RANGE,
             ActiveTool::Highlighter => HIGHLIGHTER_WIDTH_RANGE,
             ActiveTool::Eraser => ERASER_WIDTH_RANGE,
             ActiveTool::Lasso => PEN_WIDTH_RANGE,
@@ -275,7 +293,7 @@ impl EtchApp {
 
     fn scale_width(&mut self, factor: f32) {
         match self.tool {
-            ActiveTool::Pen | ActiveTool::Highlighter => {
+            ActiveTool::Pen | ActiveTool::Highlighter | ActiveTool::Shape => {
                 let (lo, hi) = self.width_range();
                 let s = self.settings_mut();
                 s.width_pt = (s.width_pt * factor).clamp(lo, hi);
@@ -333,7 +351,9 @@ impl EtchApp {
         let icon = match self.drag_action {
             DragAction::Pan => CursorIcon::Grabbing,
             DragAction::Zoom { .. } => CursorIcon::NsResize,
-            DragAction::Ink | DragAction::Lasso | DragAction::Erase => CursorIcon::Crosshair,
+            DragAction::Ink | DragAction::Shape | DragAction::Lasso | DragAction::Erase => {
+                CursorIcon::Crosshair
+            }
             DragAction::Transform => self
                 .transform
                 .as_ref()
@@ -381,14 +401,16 @@ impl EtchApp {
         let world = self.camera.screen_to_world(cursor);
         let settings = *self.settings();
         let width = settings.width_pt as f64 * self.scale_factor / self.camera.zoom;
-        self.builder = Some(StrokeBuilder::begin(
+        let mut builder = StrokeBuilder::begin(
             world,
             kind,
             settings.color,
             width,
             self.smoothing as f64,
             1.0 / self.camera.zoom,
-        ));
+        );
+        builder.set_straight(self.modifiers.shift_key());
+        self.builder = Some(builder);
         self.drag_action = DragAction::Ink;
     }
 
@@ -399,6 +421,88 @@ impl EtchApp {
         }
         if self.drag_action == DragAction::Ink {
             self.drag_action = DragAction::None;
+        }
+    }
+
+    fn begin_shape(&mut self, cursor: DVec2) {
+        let world = self.camera.screen_to_world(cursor);
+        let settings = self.pen;
+        let width = settings.width_pt as f64 * self.scale_factor / self.camera.zoom;
+        let mut builder = ShapeBuilder::begin(
+            self.shape_kind,
+            world,
+            InkKind::Pen,
+            settings.color,
+            width,
+        );
+        builder.constrained = self.modifiers.shift_key();
+        self.shape_builder = Some(builder);
+        self.drag_action = DragAction::Shape;
+    }
+
+    fn finish_shape(&mut self) {
+        if let Some(builder) = self.shape_builder.take() {
+            let id = self.doc.alloc_id();
+            self.doc.commit_add(vec![builder.finish(id)]);
+        }
+        if self.drag_action == DragAction::Shape {
+            self.drag_action = DragAction::None;
+        }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
+        self.request_redraw();
+    }
+
+    fn place_image_at_cursor(&mut self, data: ImageData, label: &str) {
+        let cursor_px = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
+        let center_world = self.camera.screen_to_world(cursor_px);
+
+        // Paste at native 1:1 pixel scale for small snips; cap giant screenshots to 55% of viewport.
+        let max_w_px = (self.camera.viewport.x * 0.55).max(120.0);
+        let max_h_px = (self.camera.viewport.y * 0.55).max(120.0);
+        let fit = (max_w_px / data.width as f64)
+            .min(max_h_px / data.height as f64)
+            .min(1.0);
+        let world_size = DVec2::new(
+            (data.width as f64 * fit) / self.camera.zoom,
+            (data.height as f64 * fit) / self.camera.zoom,
+        );
+        let dims = (data.width, data.height);
+        let id = self.doc.alloc_id();
+        let img = CanvasImage::from_size(id, Arc::new(data), center_world, world_size);
+        self.doc.commit_add_images(vec![img]);
+
+        // Select the newly pasted image right away so the user can move/resize/rotate immediately.
+        self.tool = ActiveTool::Lasso;
+        self.pan_mode_toggled = false;
+        self.selection.set(vec![id], &self.doc);
+        self.update_cursor_icon();
+        self.set_toast(format!("{label} ({}×{})", dims.0, dims.1));
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        if self.is_busy_editing() {
+            return;
+        }
+        match load_from_clipboard() {
+            Ok(data) => self.place_image_at_cursor(data, "Pasted image"),
+            Err(err) => self.set_toast(err),
+        }
+    }
+
+    fn drop_image_file(&mut self, path: &std::path::Path) {
+        if self.is_busy_editing() {
+            return;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image");
+        match load_from_path(path) {
+            Ok(data) => self.place_image_at_cursor(data, &format!("Dropped {name}")),
+            Err(err) => self.set_toast(format!("Could not load {name}: {err}")),
         }
     }
 
@@ -414,6 +518,7 @@ impl EtchApp {
         let world = self.camera.screen_to_world(cursor);
         match self.tool {
             ActiveTool::Pen | ActiveTool::Highlighter => self.begin_stroke(cursor),
+            ActiveTool::Shape => self.begin_shape(cursor),
             ActiveTool::Lasso => {
                 if !self.selection.is_empty()
                     && let Some(handle) =
@@ -446,8 +551,17 @@ impl EtchApp {
         match self.drag_action {
             DragAction::Ink => {
                 let world = self.camera.screen_to_world(current);
+                let shift = self.modifiers.shift_key();
                 if let Some(builder) = &mut self.builder {
+                    builder.set_straight(shift);
                     builder.push(world);
+                }
+            }
+            DragAction::Shape => {
+                let world = self.camera.screen_to_world(current);
+                let shift = self.modifiers.shift_key();
+                if let Some(builder) = &mut self.shape_builder {
+                    builder.update(world, shift);
                 }
             }
             DragAction::Lasso => {
@@ -489,13 +603,35 @@ impl EtchApp {
     fn end_primary_action(&mut self, current: Option<DVec2>, cancelled: bool) {
         match self.drag_action {
             DragAction::Ink => {
+                let shift = self.modifiers.shift_key();
                 if !cancelled
                     && let Some(pos) = current
                     && let Some(builder) = &mut self.builder
                 {
+                    builder.set_straight(shift);
                     builder.push(self.camera.screen_to_world(pos));
                 }
-                self.finish_stroke();
+                if cancelled {
+                    self.builder = None;
+                    self.drag_action = DragAction::None;
+                } else {
+                    self.finish_stroke();
+                }
+            }
+            DragAction::Shape => {
+                let shift = self.modifiers.shift_key();
+                if !cancelled
+                    && let Some(pos) = current
+                    && let Some(builder) = &mut self.shape_builder
+                {
+                    builder.update(self.camera.screen_to_world(pos), shift);
+                }
+                if cancelled {
+                    self.shape_builder = None;
+                    self.drag_action = DragAction::None;
+                } else {
+                    self.finish_shape();
+                }
             }
             DragAction::Lasso => {
                 if let Some(drag) = self.lasso_drag.take()
@@ -555,6 +691,7 @@ impl EtchApp {
 
     fn is_busy_editing(&self) -> bool {
         self.builder.is_some()
+            || self.shape_builder.is_some()
             || self.lasso_drag.is_some()
             || self.transform.is_some()
             || self.eraser.is_some()
@@ -646,6 +783,16 @@ impl EtchApp {
                         if hl.clicked() {
                             self.select_tool(ActiveTool::Highlighter);
                             hl.surrender_focus();
+                        }
+                        let shape = ui
+                            .add(pill_button(
+                                "Shapes  R",
+                                tool_active && self.tool == ActiveTool::Shape,
+                            ))
+                            .on_hover_text("Quick shapes: Line, Arrow, Box, Diamond, Circle (R)");
+                        if shape.clicked() {
+                            self.select_tool(ActiveTool::Shape);
+                            shape.surrender_focus();
                         }
                         let lasso = ui
                             .add(pill_button(
@@ -770,6 +917,57 @@ impl EtchApp {
                                 );
                             });
                         }
+                        ActiveTool::Shape => {
+                            let kinds = [
+                                ShapeKind::Line,
+                                ShapeKind::Arrow,
+                                ShapeKind::Box,
+                                ShapeKind::Diamond,
+                                ShapeKind::Circle,
+                            ];
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                for kind in kinds {
+                                    let btn = ui
+                                        .add(pill_button(kind.label(), self.shape_kind == kind))
+                                        .on_hover_text("Drag to draw · Hold Shift to constrain");
+                                    if btn.clicked() {
+                                        self.shape_kind = kind;
+                                        btn.surrender_focus();
+                                    }
+                                }
+                            });
+
+                            let current = self.pen.color;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                for &c in &PEN_COLORS {
+                                    let sw = color_swatch(ui, c, c == current);
+                                    if sw.clicked() {
+                                        self.pen.color = c;
+                                        sw.surrender_focus();
+                                    }
+                                }
+                            });
+
+                            let (lo, hi) = PEN_WIDTH_RANGE;
+                            let mut width = self.pen.width_pt;
+                            ui.horizontal(|ui| {
+                                ui.label(small_label("Size"));
+                                let r = ui.add(
+                                    egui::Slider::new(&mut width, lo..=hi)
+                                        .logarithmic(true)
+                                        .max_decimals(1)
+                                        .trailing_fill(true),
+                                );
+                                if r.changed() {
+                                    self.pen.width_pt = width;
+                                }
+                                r.on_hover_text(
+                                    "Shape stroke size in points at the current zoom ( [ / ] )",
+                                );
+                            });
+                        }
                         ActiveTool::Lasso => {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
@@ -794,11 +992,28 @@ impl EtchApp {
                             let status = if self.selection.is_empty() {
                                 "Drag to select · Shift adds".to_owned()
                             } else {
-                                format!(
-                                    "{} stroke{} selected",
-                                    self.selection.len(),
-                                    if self.selection.len() == 1 { "" } else { "s" }
-                                )
+                                let img_n = self
+                                    .selection
+                                    .ids
+                                    .iter()
+                                    .filter(|&&id| self.doc.image(id).is_some())
+                                    .count();
+                                let stroke_n = self.selection.len() - img_n;
+                                match (stroke_n, img_n) {
+                                    (s, 0) => format!(
+                                        "{s} stroke{} selected",
+                                        if s == 1 { "" } else { "s" }
+                                    ),
+                                    (0, i) => format!(
+                                        "{i} image{} selected",
+                                        if i == 1 { "" } else { "s" }
+                                    ),
+                                    (s, i) => format!(
+                                        "{s} stroke{} + {i} image{}",
+                                        if s == 1 { "" } else { "s" },
+                                        if i == 1 { "" } else { "s" }
+                                    ),
+                                }
                             };
                             ui.label(small_label(&status));
                         }
@@ -883,15 +1098,26 @@ impl EtchApp {
                             }
 
                             ui.separator();
-                            ui.label(
-                                egui::RichText::new(format!(
+                            let doc_stats_text = if self.doc.image_count() > 0 {
+                                format!(
+                                    "{} strokes · {} imgs · {} visible · {} draws",
+                                    group_thousands(self.doc.len()),
+                                    self.doc.image_count(),
+                                    group_thousands(stats.visible_strokes + stats.visible_images),
+                                    stats.draw_calls
+                                )
+                            } else {
+                                format!(
                                     "{} strokes · {} visible · {} draws",
                                     group_thousands(self.doc.len()),
                                     group_thousands(stats.visible_strokes),
                                     stats.draw_calls
-                                ))
-                                .font(FontId::monospace(11.5))
-                                .color(Color32::from_rgb(138, 150, 168)),
+                                )
+                            };
+                            ui.label(
+                                egui::RichText::new(doc_stats_text)
+                                    .font(FontId::monospace(11.5))
+                                    .color(Color32::from_rgb(138, 150, 168)),
                             )
                             .on_hover_text(format!(
                                 "{} GPU ink points · F9 adds 50k stress strokes",
@@ -927,7 +1153,7 @@ impl EtchApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "P Pen · M Highlighter · L Lasso · E Eraser · [ ] Size · Ctrl+D Dup · Del · Ctrl+Z/Y Undo/Redo · Space/H Pan · G Grid · 0 Reset · F1 Hints  ·  {coords}"
+                                "P Pen (Shift=Line) · M Highlight · R Shapes · L Lasso · E Eraser · Ctrl+V Paste · Ctrl+D Dup · Ctrl+Z/Y Undo · Space/H Pan · G Grid · 0 Reset · F1 Hints  ·  {coords}"
                             ))
                             .font(FontId::monospace(11.0))
                             .color(Color32::from_rgb(105, 112, 126)),
@@ -935,6 +1161,56 @@ impl EtchApp {
                         .extend(),
                     );
                 });
+        }
+
+        // ── Drag-and-drop overlay & transient status toast ────────────────────
+        if self.hovered_file_drop {
+            let sf = self.scale_factor.max(1.0) as f32;
+            let vp = Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(self.camera.viewport.x as f32 / sf, self.camera.viewport.y as f32 / sf),
+            );
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("etch_drop_overlay"),
+            ));
+            painter.rect_stroke(
+                vp.shrink(6.0),
+                12.0,
+                Stroke::new(2.5, Color32::from_rgb(56, 189, 248)),
+                egui::StrokeKind::Inside,
+            );
+            egui::Area::new(egui::Id::unique("etch_drop_pill"))
+                .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 20.0))
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    hud_frame().show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Drop image to place on canvas")
+                                .font(FontId::proportional(13.0))
+                                .strong()
+                                .color(Color32::from_rgb(125, 211, 252)),
+                        );
+                    });
+                });
+        } else if let Some((msg, at)) = &self.status_toast {
+            if at.elapsed().as_secs_f32() < 2.6 {
+                let text = msg.clone();
+                egui::Area::new(egui::Id::unique("etch_status_toast"))
+                    .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 16.0))
+                    .interactable(false)
+                    .show(&ctx, |ui| {
+                        hud_frame().show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(text)
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgb(225, 232, 240)),
+                            );
+                        });
+                    });
+            } else {
+                self.status_toast = None;
+            }
         }
 
         // ── Canvas overlays: active lasso + transform box + selection action bar ─
@@ -1032,6 +1308,14 @@ impl EtchApp {
                                 Stroke::new(0.8, Color32::from_rgba_unmultiplied(251, 146, 60, 120)),
                             );
                         }
+                    }
+                    ActiveTool::Shape => {
+                        let [r, g, b, _] = self.pen.color;
+                        painter.circle_filled(
+                            pos_pt,
+                            2.2,
+                            Color32::from_rgba_unmultiplied(r, g, b, 235),
+                        );
                     }
                     ActiveTool::Lasso => {
                         if self.drag_action == DragAction::None
@@ -1232,24 +1516,32 @@ impl EtchApp {
             self.camera.viewport.x as f32 / sf,
             self.camera.viewport.y as f32 / sf,
         );
-        let bar_w = 296.0f32;
-        let bar_x = (mid_x - bar_w * 0.5).clamp(14.0, (vp_pt.x - bar_w - 14.0).max(14.0));
         let bar_y = if rect.max.y + 54.0 < vp_pt.y - 34.0 {
             rect.max.y + 12.0
         } else {
             (rect.min.y - ROTATE_STEM_PT as f32 - 48.0).max(60.0)
         };
 
-        let all_highlighters = self
+        let has_strokes = self
             .selection
             .ids
             .iter()
-            .all(|&id| self.doc.stroke(id).is_some_and(|s| s.kind == InkKind::Highlighter));
+            .any(|&id| self.doc.stroke(id).is_some());
+        let all_highlighters = has_strokes
+            && self
+                .selection
+                .ids
+                .iter()
+                .filter_map(|&id| self.doc.stroke(id))
+                .all(|s| s.kind == InkKind::Highlighter);
         let recolor_palette: &[[u8; 4]] = if all_highlighters {
             &HIGHLIGHTER_COLORS
         } else {
             &PEN_COLORS
         };
+
+        let bar_w = if has_strokes { 296.0f32 } else { 116.0f32 };
+        let bar_x = (mid_x - bar_w * 0.5).clamp(14.0, (vp_pt.x - bar_w - 14.0).max(14.0));
 
         egui::Area::new(egui::Id::unique("etch_selection_bar"))
             .fixed_pos(Pos2::new(bar_x, bar_y))
@@ -1257,15 +1549,17 @@ impl EtchApp {
                 hud_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                        for &c in recolor_palette {
-                            let sw = color_swatch(ui, c, false)
-                                .on_hover_text("Recolor selection");
-                            if sw.clicked() {
-                                self.recolor_selected(c);
-                                sw.surrender_focus();
+                        if has_strokes {
+                            for &c in recolor_palette {
+                                let sw = color_swatch(ui, c, false)
+                                    .on_hover_text("Recolor selection");
+                                if sw.clicked() {
+                                    self.recolor_selected(c);
+                                    sw.surrender_focus();
+                                }
                             }
+                            ui.separator();
                         }
-                        ui.separator();
                         let dup = ui
                             .add(pill_button("Dup", false))
                             .on_hover_text("Duplicate selection (Ctrl+D)");
@@ -1310,15 +1604,22 @@ impl EtchApp {
         let Some(renderer) = &mut self.renderer else { return };
         renderer.sync_document(&mut self.doc, &self.camera);
 
-        let live: Option<InkStroke> = self.builder.as_ref().map(|b| b.preview());
-        let (hidden_ids, preview_strokes): (&HashSet<u64>, &[InkStroke]) =
-            if let Some(t) = &self.transform {
-                (&t.hidden_ids, &t.preview)
-            } else if let Some(e) = &self.eraser {
-                (&e.hidden_ids, &e.preview)
-            } else {
-                (&self.empty_hidden, &[])
-            };
+        let live: Option<InkStroke> = self
+            .builder
+            .as_ref()
+            .map(|b| b.preview())
+            .or_else(|| self.shape_builder.as_ref().map(|b| b.preview()));
+        let (hidden_ids, preview_strokes, preview_images): (
+            &HashSet<u64>,
+            &[InkStroke],
+            &[CanvasImage],
+        ) = if let Some(t) = &self.transform {
+            (&t.hidden_ids, &t.preview, &t.preview_images)
+        } else if let Some(e) = &self.eraser {
+            (&e.hidden_ids, &e.preview, &[])
+        } else {
+            (&self.empty_hidden, &[], &[])
+        };
 
         let scene = Scene {
             camera: &self.camera,
@@ -1328,6 +1629,7 @@ impl EtchApp {
             live: live.as_ref(),
             hidden_ids,
             preview_strokes,
+            preview_images,
         };
 
         if let Some(path) = png_path {
@@ -1546,6 +1848,11 @@ impl ApplicationHandler<PenEvent> for EtchApp {
             self.tool = ActiveTool::Lasso;
             self.selection.set(selected, &self.doc);
         }
+        if self.startup.demo_m3 {
+            let selected = add_demo_m3_scene(&mut self.doc);
+            self.tool = ActiveTool::Lasso;
+            self.selection.set(selected, &self.doc);
+        }
         if self.startup.stress > 0 {
             self.doc.generate_stress(DVec2::ZERO, self.startup.stress);
         }
@@ -1616,7 +1923,27 @@ impl ApplicationHandler<PenEvent> for EtchApp {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
+                let shift = self.modifiers.shift_key();
+                if let Some(b) = &mut self.builder {
+                    b.set_straight(shift);
+                }
+                if let Some(sb) = &mut self.shape_builder {
+                    sb.constrained = shift;
+                }
                 self.update_cursor_icon();
+                self.request_redraw();
+            }
+            WindowEvent::HoveredFile(_) => {
+                self.hovered_file_drop = true;
+                self.request_redraw();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.hovered_file_drop = false;
+                self.request_redraw();
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.hovered_file_drop = false;
+                self.drop_image_file(&path);
                 self.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -1675,6 +2002,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                                 self.redo();
                             }
                         }
+                        KeyCode::KeyV if ctrl && pressed && !event.repeat => {
+                            self.paste_from_clipboard();
+                        }
                         KeyCode::KeyD if ctrl && pressed && !event.repeat => {
                             self.duplicate_selected();
                         }
@@ -1704,6 +2034,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                         }
                         KeyCode::KeyM if pressed && !event.repeat => {
                             self.select_tool(ActiveTool::Highlighter);
+                        }
+                        KeyCode::KeyR if pressed && !event.repeat => {
+                            self.select_tool(ActiveTool::Shape);
                         }
                         KeyCode::KeyL | KeyCode::KeyS if pressed && !event.repeat => {
                             self.select_tool(ActiveTool::Lasso);
@@ -1839,6 +2172,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                         if matches!(
                             self.drag_action,
                             DragAction::Ink
+                                | DragAction::Shape
                                 | DragAction::Lasso
                                 | DragAction::Transform
                                 | DragAction::Erase
@@ -1865,6 +2199,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                         if matches!(
                             self.drag_action,
                             DragAction::Ink
+                                | DragAction::Shape
                                 | DragAction::Lasso
                                 | DragAction::Transform
                                 | DragAction::Erase
@@ -2136,6 +2471,118 @@ fn add_demo_strokes(doc: &mut Document) {
              DVec2::new(300.0, 230.0), DVec2::new(270.0, 255.0)]);
 
     doc.commit_add(strokes);
+}
+
+/// Milestone 3 demo scene (`--demo-m3`): mini DBMS study section combining mipmapped pasted
+/// textbook screenshots (including one rotated), quick shapes (Box / Diamond / Circle / Arrow /
+/// Line), highlighter over a pasted image, handwritten notes, and a mixed image+stroke selection.
+fn add_demo_m3_scene(doc: &mut Document) -> Vec<u64> {
+    let mut strokes = Vec::new();
+    fn push_shape(
+        doc: &mut Document,
+        strokes: &mut Vec<InkStroke>,
+        shape: ShapeKind,
+        a: DVec2,
+        b: DVec2,
+        color: [u8; 4],
+        width: f64,
+    ) -> u64 {
+        let id = doc.alloc_id();
+        let pts = build_shape_points(shape, a, b, width, false);
+        strokes.push(InkStroke::from_positions(id, InkKind::Pen, color, width, &pts));
+        id
+    }
+
+    // 1. Pasted textbook screenshot on the left (upright) + rotated card on the right.
+    let card_data = Arc::new(generate_demo_textbook_card(380, 224));
+    let img_left_id = doc.alloc_id();
+    let img_left = CanvasImage::from_size(
+        img_left_id,
+        card_data.clone(),
+        DVec2::new(-330.0, 45.0),
+        DVec2::new(360.0, 212.0),
+    );
+
+    let img_right_id = doc.alloc_id();
+    let angle = -6.0f64.to_radians();
+    let (s, c) = angle.sin_cos();
+    let img_right = CanvasImage::new(
+        img_right_id,
+        card_data,
+        DVec2::new(355.0, 120.0),
+        DVec2::new(c, s) * 145.0,
+        DVec2::new(-s, c) * 86.0,
+    );
+    doc.commit_add_images(vec![img_left, img_right]);
+
+    // 2. Translucent highlighters (including one right over a row of the left pasted screenshot!).
+    let hl1 = doc.alloc_id();
+    strokes.push(InkStroke::from_positions(
+        hl1,
+        InkKind::Highlighter,
+        HIGHLIGHTER_COLORS[2], // pink heading highlight
+        34.0,
+        &[DVec2::new(-490.0, -215.0), DVec2::new(220.0, -215.0)],
+    ));
+    let hl2 = doc.alloc_id();
+    strokes.push(InkStroke::from_positions(
+        hl2,
+        InkKind::Highlighter,
+        HIGHLIGHTER_COLORS[0], // yellow highlight directly on top of pasted screenshot row
+        20.0,
+        &[DVec2::new(-485.0, 32.0), DVec2::new(-180.0, 32.0)],
+    ));
+
+    // 3. ER Diagram built with M3 Quick Shapes (Box, Diamond, Circle, Arrow, Line).
+    push_shape(doc, &mut strokes, ShapeKind::Box, DVec2::new(-100.0, -145.0), DVec2::new(50.0, -75.0), PEN_COLORS[1], 2.5);
+    push_shape(doc, &mut strokes, ShapeKind::Diamond, DVec2::new(115.0, -155.0), DVec2::new(255.0, -65.0), PEN_COLORS[2], 2.5);
+    push_shape(doc, &mut strokes, ShapeKind::Box, DVec2::new(320.0, -145.0), DVec2::new(470.0, -75.0), PEN_COLORS[4], 2.5);
+
+    // Connectors (straight lines & arrows)
+    push_shape(doc, &mut strokes, ShapeKind::Arrow, DVec2::new(50.0, -110.0), DVec2::new(115.0, -110.0), PEN_COLORS[0], 2.2);
+    push_shape(doc, &mut strokes, ShapeKind::Arrow, DVec2::new(255.0, -110.0), DVec2::new(320.0, -110.0), PEN_COLORS[0], 2.2);
+
+    // Attribute ovals (Circle/Ellipse) + straight lines
+    push_shape(doc, &mut strokes, ShapeKind::Circle, DVec2::new(-125.0, -250.0), DVec2::new(-25.0, -195.0), PEN_COLORS[5], 2.0);
+    push_shape(doc, &mut strokes, ShapeKind::Line, DVec2::new(-65.0, -195.0), DVec2::new(-40.0, -145.0), PEN_COLORS[5], 1.8);
+    push_shape(doc, &mut strokes, ShapeKind::Circle, DVec2::new(15.0, -250.0), DVec2::new(115.0, -195.0), PEN_COLORS[5], 2.0);
+    push_shape(doc, &mut strokes, ShapeKind::Line, DVec2::new(55.0, -195.0), DVec2::new(20.0, -145.0), PEN_COLORS[5], 1.8);
+
+    // Pen annotation arrow pointing from ER diagram into the pasted textbook screenshot.
+    push_shape(doc, &mut strokes, ShapeKind::Arrow, DVec2::new(-80.0, -65.0), DVec2::new(-185.0, 20.0), PEN_COLORS[3], 2.4);
+
+    // Handwritten-style notes under the left screenshot.
+    let note_id = doc.alloc_id();
+    let note_pts: Vec<DVec2> = (0..=110)
+        .map(|i| {
+            let x = -490.0 + i as f64 * 2.8;
+            DVec2::new(x, 215.0 + (x * 0.06).sin() * 9.0 + (x * 0.14).cos() * 3.5)
+        })
+        .collect();
+    strokes.push(InkStroke::from_positions(note_id, InkKind::Pen, PEN_COLORS[0], 2.0, &note_pts));
+
+    // Quick shape + arrow grouped with the right rotated image for a MIXED selection demo!
+    let sel_box = push_shape(
+        doc,
+        &mut strokes,
+        ShapeKind::Box,
+        DVec2::new(235.0, 245.0),
+        DVec2::new(475.0, 305.0),
+        PEN_COLORS[6],
+        2.5,
+    );
+    let sel_arrow = push_shape(
+        doc,
+        &mut strokes,
+        ShapeKind::Arrow,
+        DVec2::new(355.0, 245.0),
+        DVec2::new(355.0, 212.0),
+        PEN_COLORS[2],
+        2.4,
+    );
+
+    doc.commit_add(strokes);
+    vec![img_right_id, sel_box, sel_arrow]
 }
 
 fn configure_egui_theme(ctx: &egui::Context) {

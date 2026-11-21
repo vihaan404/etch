@@ -10,6 +10,7 @@ use winit::window::Window;
 
 use crate::camera::Camera;
 use crate::document::{DocChange, Document};
+use crate::images::{CanvasImage, ImageGpuCache, ImageVertex};
 use crate::ink::{Aabb, InkKind, Stroke};
 use crate::stroke_gpu::{InkBuffer, merge_ranges};
 
@@ -102,6 +103,16 @@ struct StrokeUniforms {
     _pad: [f32; 2],
 }
 
+/// Uniform buffer layout matching `src/shaders/image.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ImageUniforms {
+    center_rel: [f32; 2],
+    viewport: [f32; 2],
+    zoom: f32,
+    _pad: [f32; 3],
+}
+
 /// Everything the renderer needs to draw one frame.
 pub struct Scene<'a> {
     pub camera: &'a Camera,
@@ -109,15 +120,18 @@ pub struct Scene<'a> {
     pub grid_enabled: bool,
     pub doc: &'a Document,
     pub live: Option<&'a Stroke>,
-    /// Document stroke IDs temporarily hidden during a live transform or eraser drag.
+    /// Document stroke/image IDs temporarily hidden during a live transform or eraser drag.
     pub hidden_ids: &'a HashSet<u64>,
     /// Transient strokes rendered in place of `hidden_ids` (live transform or slice-eraser preview).
     pub preview_strokes: &'a [Stroke],
+    /// Transient images rendered in place of hidden images during a live transform drag.
+    pub preview_images: &'a [CanvasImage],
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InkStats {
     pub visible_strokes: usize,
+    pub visible_images: usize,
     pub draw_calls: usize,
     pub gpu_points: usize,
 }
@@ -128,6 +142,7 @@ struct DrawLists {
     highlight: Vec<Range<u32>>,
     live_pen: Option<Range<u32>>,
     live_highlight: Option<Range<u32>>,
+    images: Vec<(u64, Range<u32>)>,
 }
 
 pub struct Renderer {
@@ -156,6 +171,16 @@ pub struct Renderer {
     render_origin: DVec2,
     visible_scratch: Vec<u64>,
     stats: InkStats,
+
+    // Pasted images (mipmapped quads drawn above grid, behind highlighter & ink)
+    image_pipeline: wgpu::RenderPipeline,
+    image_uniform_buffer: wgpu::Buffer,
+    image_uniform_bind_group: wgpu::BindGroup,
+    image_tex_layout: wgpu::BindGroupLayout,
+    image_cache: ImageGpuCache,
+    image_vertex_buffer: wgpu::Buffer,
+    image_vertex_cap: usize,
+    visible_images_scratch: Vec<u64>,
 
     // Highlighter layer (MAX-blended offscreen target, composited behind ink)
     composite_layout: wgpu::BindGroupLayout,
@@ -377,6 +402,89 @@ impl Renderer {
             max_binding_bytes,
         );
 
+        // ---------------------------------------------------------------- Pasted images
+        let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("etch_image_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/image.wgsl").into()),
+        });
+        let image_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("etch_image_uniforms"),
+            contents: bytemuck::bytes_of(&ImageUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let image_uniform_layout =
+            uniform_layout(&device, "etch_image_uniform_bgl", wgpu::ShaderStages::VERTEX);
+        let image_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("etch_image_uniform_bg"),
+            layout: &image_uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: image_uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let image_tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("etch_image_tex_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let image_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("etch_image_pipeline_layout"),
+            bind_group_layouts: &[Some(&image_uniform_layout), Some(&image_tex_layout)],
+            immediate_size: 0,
+        });
+        let image_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("etch_image_pipeline"),
+            layout: Some(&image_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &image_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(ImageVertex::LAYOUT)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &image_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let image_cache = ImageGpuCache::new(&device);
+        let image_vertex_cap = 64 * 6;
+        let image_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("etch_image_vertices"),
+            size: (image_vertex_cap * std::mem::size_of::<ImageVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         // ---------------------------------------------------------------- Highlighter composite
         let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("etch_composite_shader"),
@@ -435,6 +543,14 @@ impl Renderer {
             render_origin: DVec2::ZERO,
             visible_scratch: Vec::new(),
             stats: InkStats::default(),
+            image_pipeline,
+            image_uniform_buffer,
+            image_uniform_bind_group,
+            image_tex_layout,
+            image_cache,
+            image_vertex_buffer,
+            image_vertex_cap,
+            visible_images_scratch: Vec::new(),
             composite_layout,
             composite_pipeline,
             highlight_view,
@@ -472,7 +588,7 @@ impl Renderer {
         }
     }
 
-    /// Applies document changes to the GPU ink caches (only new/removed strokes are touched).
+    /// Applies document changes to the GPU ink caches & image textures.
     pub fn sync_document(&mut self, doc: &mut Document, camera: &Camera) {
         let drift = (camera.center - self.render_origin).abs().max_element();
         if drift > REBASE_DISTANCE {
@@ -482,6 +598,14 @@ impl Renderer {
             let origin = self.render_origin;
             for stroke in doc.strokes() {
                 self.buffer_for(stroke.kind).push_stroke(stroke, origin);
+            }
+            for img in doc.images() {
+                self.image_cache.ensure_uploaded(
+                    &self.device,
+                    &self.queue,
+                    &self.image_tex_layout,
+                    &img.data,
+                );
             }
             doc.clear_changes();
         } else {
@@ -497,6 +621,19 @@ impl Renderer {
                         if !self.ink_pen.remove(id) {
                             self.ink_highlight.remove(id);
                         }
+                    }
+                    DocChange::ImageAdded(id) => {
+                        if let Some(img) = doc.image(id) {
+                            self.image_cache.ensure_uploaded(
+                                &self.device,
+                                &self.queue,
+                                &self.image_tex_layout,
+                                &img.data,
+                            );
+                        }
+                    }
+                    DocChange::ImageRemoved(_) => {
+                        // Keep GPU texture cached for instant undo/redo.
                     }
                 }
             }
@@ -526,6 +663,18 @@ impl Renderer {
             &self.stroke_uniform_buffer,
             0,
             bytemuck::bytes_of(&stroke_uniforms),
+        );
+
+        let image_uniforms = ImageUniforms {
+            center_rel: [center_rel.x as f32, center_rel.y as f32],
+            viewport: [cam.viewport.x as f32, cam.viewport.y as f32],
+            zoom: cam.zoom as f32,
+            _pad: [0.0; 3],
+        };
+        self.queue.write_buffer(
+            &self.image_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&image_uniforms),
         );
 
         // Viewport culling via the document R-tree.
@@ -585,10 +734,76 @@ impl Renderer {
         self.ink_live_highlight
             .flush(&self.device, &self.queue, &self.points_layout);
 
+        // Visible pasted images + live transform preview images.
+        let mut img_ids = std::mem::take(&mut self.visible_images_scratch);
+        scene.doc.query_visible_images(view, &mut img_ids);
+        let mut img_verts: Vec<ImageVertex> =
+            Vec::with_capacity((img_ids.len() + scene.preview_images.len()) * 6);
+        let push_image = |img: &CanvasImage,
+                          verts: &mut Vec<ImageVertex>,
+                          draws: &mut Vec<(u64, Range<u32>)>| {
+            let corners = img.corners();
+            let rel = |p: DVec2| {
+                let r = p - origin;
+                [r.x as f32, r.y as f32]
+            };
+            let nw = ImageVertex { world_rel: rel(corners[0]), uv: [0.0, 0.0] };
+            let ne = ImageVertex { world_rel: rel(corners[1]), uv: [1.0, 0.0] };
+            let se = ImageVertex { world_rel: rel(corners[2]), uv: [1.0, 1.0] };
+            let sw = ImageVertex { world_rel: rel(corners[3]), uv: [0.0, 1.0] };
+            let start = verts.len() as u32;
+            verts.extend_from_slice(&[nw, ne, se, nw, se, sw]);
+            draws.push((img.data.asset_id, start..start + 6));
+        };
+        for &id in &img_ids {
+            if scene.hidden_ids.contains(&id) {
+                continue;
+            }
+            if let Some(img) = scene.doc.image(id) {
+                self.image_cache.ensure_uploaded(
+                    &self.device,
+                    &self.queue,
+                    &self.image_tex_layout,
+                    &img.data,
+                );
+                push_image(img, &mut img_verts, &mut lists.images);
+            }
+        }
+        for img in scene.preview_images {
+            self.image_cache.ensure_uploaded(
+                &self.device,
+                &self.queue,
+                &self.image_tex_layout,
+                &img.data,
+            );
+            push_image(img, &mut img_verts, &mut lists.images);
+        }
+        self.visible_images_scratch = img_ids;
+
+        if !img_verts.is_empty() {
+            if img_verts.len() > self.image_vertex_cap {
+                self.image_vertex_cap = img_verts.len().next_power_of_two();
+                self.image_vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("etch_image_vertices"),
+                    size: (self.image_vertex_cap * std::mem::size_of::<ImageVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            self.queue.write_buffer(
+                &self.image_vertex_buffer,
+                0,
+                bytemuck::cast_slice(&img_verts),
+            );
+        }
+
+        let visible_images = lists.images.len();
         self.stats = InkStats {
             visible_strokes,
+            visible_images,
             draw_calls: lists.pen.len()
                 + lists.highlight.len()
+                + visible_images
                 + usize::from(lists.live_pen.is_some())
                 + usize::from(lists.live_highlight.is_some()),
             gpu_points: self.ink_pen.point_count() + self.ink_highlight.point_count(),
@@ -662,6 +877,18 @@ impl Renderer {
         pass.set_pipeline(&self.grid_pipeline);
         pass.set_bind_group(0, &self.grid_bind_group, &[]);
         pass.draw(0..3, 0..1);
+
+        if !lists.images.is_empty() {
+            pass.set_pipeline(&self.image_pipeline);
+            pass.set_bind_group(0, &self.image_uniform_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.image_vertex_buffer.slice(..));
+            for (asset_id, range) in &lists.images {
+                if let Some(bg) = self.image_cache.bind_group(*asset_id) {
+                    pass.set_bind_group(1, bg, &[]);
+                    pass.draw(range.clone(), 0..1);
+                }
+            }
+        }
 
         if highlight_active {
             pass.set_pipeline(&self.composite_pipeline);

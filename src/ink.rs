@@ -127,6 +127,8 @@ pub struct StrokeBuilder {
     filtered: DVec2,
     raw_last: DVec2,
     samples: Vec<DVec2>,
+    /// When true (Shift held while drawing), snaps the stroke to a crisp straight line.
+    straight: bool,
 }
 
 impl StrokeBuilder {
@@ -147,7 +149,12 @@ impl StrokeBuilder {
             filtered: start,
             raw_last: start,
             samples: vec![start],
+            straight: false,
         }
+    }
+
+    pub fn set_straight(&mut self, straight: bool) {
+        self.straight = straight;
     }
 
     pub fn push(&mut self, raw: DVec2) {
@@ -175,6 +182,16 @@ impl StrokeBuilder {
     }
 
     pub fn preview(&self) -> Stroke {
+        if self.straight {
+            let start = self.samples[0];
+            let end = crate::shapes::snap_line_end(start, self.raw_last, false);
+            let pts = if start.distance(end) < 1e-6 {
+                vec![start]
+            } else {
+                vec![start, end]
+            };
+            return Stroke::from_positions(0, self.kind, self.color, self.width, &pts);
+        }
         let pts = smooth_polyline(&self.samples_with_tail(), self.px_world);
         Stroke::from_positions(0, self.kind, self.color, self.width, &pts)
     }
