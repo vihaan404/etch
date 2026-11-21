@@ -52,16 +52,19 @@ mod imp {
     use std::sync::OnceLock;
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
     use windows_sys::Win32::UI::Input::Pointer::{
         GetPointerDeviceRects, GetPointerInfo, GetPointerPenInfo, GetPointerPenInfoHistory,
         POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
         POINTER_FLAG_SECONDBUTTON, POINTER_FLAG_UP, POINTER_INFO, POINTER_PEN_INFO,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GWLP_WNDPROC, PT_PEN, SetWindowLongPtrW, WM_POINTERCAPTURECHANGED,
-        WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WNDPROC,
+        CallWindowProcW, GWLP_WNDPROC, PT_PEN, PT_TOUCH, PT_TOUCHPAD, SetWindowLongPtrW,
+        WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WNDPROC,
     };
+
+    /// Windows DirectManipulation hit-test message sent on Precision Touchpad / touch contact.
+    const DM_POINTERHITTEST: u32 = 0x0250;
     use winit::event_loop::EventLoopProxy;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
@@ -246,6 +249,23 @@ mod imp {
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
                 if handle_pen_message(hwnd, msg, wparam, &state.proxy) {
                     return 0;
+                }
+            }
+            DM_POINTERHITTEST => {
+                let pointer_id = (wparam & 0xFFFF) as u32;
+                let mut info = MaybeUninit::<POINTER_INFO>::uninit();
+                if unsafe { GetPointerInfo(pointer_id, info.as_mut_ptr()) } != 0 {
+                    let info = unsafe { info.assume_init() };
+                    // Attach Precision Touchpad / touch contacts to DirectManipulation;
+                    // never intercept PT_PEN so Huion stylus input stays 100% untouched.
+                    if (info.pointerType == PT_TOUCHPAD || info.pointerType == PT_TOUCH)
+                        && crate::win_touchpad::on_dm_pointer_hittest(pointer_id)
+                    {
+                        unsafe {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                        return 0;
+                    }
                 }
             }
             _ => {}

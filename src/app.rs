@@ -22,6 +22,7 @@ use crate::selection::{
     select_at_point, select_by_box, select_by_freeform,
 };
 use crate::win_pen::{self, PenEvent, PenPhase};
+use crate::win_touchpad::TouchpadController;
 
 /// Dark-canvas pen palette (crisp, high-contrast on #000).
 const PEN_COLORS: [[u8; 4]; 7] = [
@@ -153,6 +154,7 @@ pub struct EtchApp {
     pointer_over_ui: bool,
     cursor_hidden: bool,
     pen_proxy: EventLoopProxy<PenEvent>,
+    touchpad: Option<TouchpadController>,
 
     // Frame timing for FPS/ms HUD
     last_frame_instant: Instant,
@@ -211,6 +213,7 @@ impl EtchApp {
             pointer_over_ui: false,
             cursor_hidden: false,
             pen_proxy,
+            touchpad: None,
             last_frame_instant: Instant::now(),
             smoothed_frame_ms: 8.3,
             active_frame_count: 0,
@@ -1508,6 +1511,7 @@ impl ApplicationHandler<PenEvent> for EtchApp {
 
         if self.startup.screenshot_path.is_none() {
             win_pen::install(&window, self.pen_proxy.clone());
+            self.touchpad = TouchpadController::new(&window);
         }
 
         self.window = Some(window);
@@ -1581,6 +1585,9 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 self.camera.set_viewport(new_size.width, new_size.height);
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(new_size.width, new_size.height);
+                }
+                if let Some(touchpad) = &mut self.touchpad {
+                    touchpad.resize(new_size.width, new_size.height);
                 }
                 self.request_redraw();
             }
@@ -1957,6 +1964,11 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                // Pump Windows DirectManipulation for zero-rail 2D touchpad pan & continuous pinch-zoom.
+                if let Some(touchpad) = &mut self.touchpad {
+                    touchpad.update(&mut self.camera);
+                }
+
                 let now = Instant::now();
                 let dt_ms = now.duration_since(self.last_frame_instant).as_secs_f64() * 1000.0;
                 self.last_frame_instant = now;
@@ -1968,6 +1980,11 @@ impl ApplicationHandler<PenEvent> for EtchApp {
                         self.smoothed_frame_ms * (1.0 - alpha) + dt_ms * alpha;
                 }
                 self.draw_frame(None);
+
+                // Keep animating smoothly while a touchpad gesture or its inertia tail is active.
+                if self.touchpad.as_ref().is_some_and(|tp| tp.is_active()) {
+                    self.request_redraw();
+                }
             }
             _ => {}
         }

@@ -7,6 +7,7 @@ mod renderer;
 mod selection;
 mod stroke_gpu;
 mod win_pen;
+mod win_touchpad;
 
 use winit::event_loop::{ControlFlow, EventLoop};
 
