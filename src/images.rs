@@ -1,13 +1,13 @@
 //! Pasted canvas images: immutable RGBA8 pixel assets, affine world-space placement,
 //! mipmapped `wgpu` GPU texture cache, Windows clipboard paste, and drag-and-drop file loading.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
+use rustc_hash::FxHashMap;
 
 use crate::ink::Aabb;
 
@@ -308,7 +308,7 @@ pub struct GpuImage {
 /// Manages GPU textures keyed by `ImageData::asset_id`, uploading each unique asset once
 /// and evicting least-recently-used textures when VRAM exceeds `IMAGE_VRAM_BUDGET_BYTES`.
 pub struct ImageGpuCache {
-    textures: HashMap<u64, GpuImage>,
+    textures: FxHashMap<u64, GpuImage>,
     sampler: wgpu::Sampler,
     total_vram_bytes: u64,
     frame_index: u64,
@@ -328,7 +328,7 @@ impl ImageGpuCache {
             ..Default::default()
         });
         Self {
-            textures: HashMap::new(),
+            textures: FxHashMap::default(),
             sampler,
             total_vram_bytes: 0,
             frame_index: 0,

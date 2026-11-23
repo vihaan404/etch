@@ -30,8 +30,12 @@ pub struct EraserSession {
     sliced: HashMap<u64, Vec<Stroke>>,
     /// Flattened live preview of all surviving fragments (rendered in place of `hidden_ids`).
     pub preview: Vec<Stroke>,
+    /// Recent world-space points along the active eraser swipe (for subtle visual trail).
+    pub trail: Vec<DVec2>,
     candidates: Vec<u64>,
 }
+
+const MAX_TRAIL_POINTS: usize = 20;
 
 impl EraserSession {
     pub fn begin(mode: EraserMode, radius: f64, start_world: DVec2, doc: &Document) -> Self {
@@ -42,6 +46,7 @@ impl EraserSession {
             hidden_ids: HashSet::new(),
             sliced: HashMap::new(),
             preview: Vec::new(),
+            trail: vec![start_world],
             candidates: Vec::new(),
         };
         session.step(start_world, doc);
@@ -54,6 +59,18 @@ impl EraserSession {
         let e0 = self.prev_world;
         let e1 = curr_world;
         self.prev_world = curr_world;
+
+        if self
+            .trail
+            .last()
+            .is_none_or(|last| last.distance(curr_world) >= self.radius * 0.12)
+        {
+            self.trail.push(curr_world);
+            if self.trail.len() > MAX_TRAIL_POINTS {
+                let overflow = self.trail.len() - MAX_TRAIL_POINTS;
+                self.trail.drain(0..overflow);
+            }
+        }
 
         let query = Aabb::from_corners(e0, e1).expand(self.radius);
         doc.query_visible(query, &mut self.candidates);
@@ -180,9 +197,10 @@ pub fn stroke_hits_capsule(stroke: &Stroke, e0: DVec2, e1: DVec2, radius: f64) -
 /// Returns `None` if the stroke was completely untouched, or `Some(fragments)` (possibly empty)
 /// if any part of the stroke was erased.
 pub fn slice_stroke(stroke: &Stroke, e0: DVec2, e1: DVec2, radius: f64) -> Option<Vec<Stroke>> {
-    // Use at least half the stroke width for very thick highlighters so slicing feels effortless,
-    // while keeping thin pen cuts tightly matched to the visible eraser ring.
-    let eff_r = radius.max(stroke.width * 0.35);
+    // Use at least half the stroke width for thick highlighters/brushes so slicing feels effortless
+    // whenever the eraser ring touches the ink, while keeping thin pen cuts tightly matched to the
+    // visible eraser ring.
+    let eff_r = radius.max(stroke.width * 0.5);
 
     match stroke.points.as_ref() {
         [] => None,

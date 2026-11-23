@@ -16,6 +16,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 png = "0.18"
 pollster = "0.4"
 rstar = "0.14.0"
+rustc-hash = "2.1"
 wgpu = "30.0"
 winit = "0.30"
 
@@ -48,4 +49,5 @@ opt-level = 2
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+panic = "abort"
 strip = true

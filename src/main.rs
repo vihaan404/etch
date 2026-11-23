@@ -20,8 +20,7 @@ mod win_touchpad;
 
 use winit::event_loop::{ControlFlow, EventLoop};
 
-use crate::app::{EtchApp, StartupOptions};
-use crate::win_pen::PenEvent;
+use crate::app::{AppEvent, EtchApp, StartupOptions};
 
 fn main() {
     // Flags (verification / stress testing):
@@ -60,7 +59,7 @@ fn main() {
         }
     }
 
-    let event_loop = EventLoop::<PenEvent>::with_user_event()
+    let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("failed to create event loop");
     // Event-driven: zero idle CPU/GPU usage when you aren't moving the pen,

@@ -96,6 +96,7 @@ mod imp {
         pub fn is_active(&self) -> bool {
             false
         }
+        pub fn reset(&mut self) {}
     }
 }
 
@@ -397,6 +398,14 @@ mod imp {
         /// True while a touchpad gesture or its inertia tail is actively animating.
         pub fn is_active(&self) -> bool {
             self.state.borrow().active || CONTACT_PENDING.load(Ordering::Acquire)
+        }
+
+        pub fn reset(&mut self) {
+            CONTACT_PENDING.store(false, Ordering::Release);
+            let mut st = self.state.borrow_mut();
+            st.active = false;
+            st.has_pending_delta = false;
+            st.needs_reset = true;
         }
     }
 

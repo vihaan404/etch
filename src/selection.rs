@@ -1,6 +1,8 @@
-//! Lasso selection (freeform + box) and 2D transform box (move, uniform resize, stretch, rotate).
+//! Lasso selection (freeform + box, single + multi-chunk, partial + full enclosure),
+//! closed-shape "lite container" selection, and 2D transform box (move, uniform resize,
+//! stretch, rigid/orbit rotate, spread/condense, and scroll-wheel transforms).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use glam::DVec2;
 
@@ -11,6 +13,12 @@ use crate::ink::{Aabb, Stroke, StrokePoint, point_segment_distance};
 
 /// Minimum scale factor when resizing/stretching so strokes never collapse to zero or invert.
 const MIN_SCALE: f64 = 0.05;
+/// Maximum scale factor for wheel/drag scaling.
+const MAX_SCALE: f64 = 64.0;
+/// Minimum spread factor for multi-chunk spread/condense.
+const MIN_SPREAD: f64 = 0.15;
+/// Maximum spread factor for multi-chunk spread/condense.
+const MAX_SPREAD: f64 = 16.0;
 /// Screen-space logical padding around the selection AABB so thin strokes are easy to grab.
 pub const BOX_PAD_PT: f64 = 6.0;
 /// Distance in logical points from top-center edge to the rotation handle knob.
@@ -22,6 +30,30 @@ const HANDLE_HIT_PT: f64 = 11.0;
 pub enum LassoMode {
     Freeform,
     Box,
+}
+
+/// Whether the lasso selects strokes touched by the boundary (`Partial`) or only fully enclosed (`Full`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LassoHitMode {
+    Partial,
+    Full,
+}
+
+/// How multi-chunk selections rotate:
+/// - `Orbit`: rotates each chunk's position around the shared pivot while keeping handwriting upright.
+/// - `Rigid`: rotates all strokes/images rigidly as one locked unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiRotateMode {
+    Orbit,
+    Rigid,
+}
+
+/// Which scroll-wheel transform operation was performed most recently (for HUD readout badge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelOp {
+    Scale,
+    Rotate,
+    Spread,
 }
 
 /// Active lasso drag gesture before pointer-up.
@@ -45,7 +77,10 @@ impl LassoDrag {
     pub fn push(&mut self, world: DVec2, min_step_world: f64) {
         match self {
             Self::Freeform(pts) => {
-                if pts.last().is_none_or(|last| last.distance(world) >= min_step_world) {
+                if pts
+                    .last()
+                    .is_none_or(|last| last.distance(world) >= min_step_world)
+                {
                     pts.push(world);
                 }
             }
@@ -60,13 +95,18 @@ impl LassoDrag {
         let thresh_px = 5.0 * scale_factor.max(1.0);
         match self {
             Self::Freeform(pts) => {
-                let Some(&first) = pts.first() else { return true };
+                let Some(&first) = pts.first() else {
+                    return true;
+                };
                 let p0 = camera.world_to_screen(first);
                 pts.iter()
                     .all(|&p| camera.world_to_screen(p).distance(p0) < thresh_px)
             }
             Self::Box { start, current } => {
-                camera.world_to_screen(*start).distance(camera.world_to_screen(*current)) < thresh_px
+                camera
+                    .world_to_screen(*start)
+                    .distance(camera.world_to_screen(*current))
+                    < thresh_px
             }
         }
     }
@@ -79,10 +119,31 @@ impl LassoDrag {
     }
 }
 
+/// One independently tracked chunk in a Multi-Lasso selection.
 #[derive(Debug, Clone)]
-pub struct Selection {
+pub struct SelectionChunk {
     pub ids: Vec<u64>,
     pub bounds: Aabb,
+}
+
+impl SelectionChunk {
+    pub fn center(&self) -> DVec2 {
+        (self.bounds.min + self.bounds.max) * 0.5
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Selection {
+    /// Sorted, deduplicated union of all selected stroke/image IDs across all chunks.
+    pub ids: Vec<u64>,
+    /// Overall world bounding box across all chunks.
+    pub bounds: Aabb,
+    /// Individual chunks (1 chunk for single-lasso; N chunks for Multi-Lasso).
+    pub chunks: Vec<SelectionChunk>,
+    /// Incremental selection undo snapshots (each snapshot is `Vec<chunk_ids>`).
+    undo_stack: Vec<Vec<Vec<u64>>>,
+    /// Incremental selection redo snapshots.
+    redo_stack: Vec<Vec<Vec<u64>>>,
 }
 
 impl Default for Selection {
@@ -90,6 +151,9 @@ impl Default for Selection {
         Self {
             ids: Vec::new(),
             bounds: Aabb::EMPTY,
+            chunks: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 }
@@ -99,44 +163,250 @@ impl Selection {
         self.ids.is_empty()
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn is_multi(&self) -> bool {
+        self.chunks.len() >= 2
+    }
+
+    pub fn can_undo_step(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo_step(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn clear_step_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    fn snapshot_chunks(&self) -> Vec<Vec<u64>> {
+        self.chunks.iter().map(|c| c.ids.clone()).collect()
+    }
+
+    fn restore_snapshot(&mut self, snap: Vec<Vec<u64>>, doc: &Document) {
+        self.chunks = snap
+            .into_iter()
+            .filter(|ids| !ids.is_empty())
+            .map(|mut ids| {
+                ids.sort_unstable();
+                ids.dedup();
+                SelectionChunk {
+                    ids,
+                    bounds: Aabb::EMPTY,
+                }
+            })
+            .collect();
+        self.sync_with_doc(doc);
     }
 
     pub fn clear(&mut self) {
         self.ids.clear();
         self.bounds = Aabb::EMPTY;
+        self.chunks.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
+    /// Replaces the entire selection with a single chunk.
     pub fn set(&mut self, mut ids: Vec<u64>, doc: &Document) {
         ids.sort_unstable();
         ids.dedup();
-        self.ids = ids;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.chunks.clear();
+        if !ids.is_empty() {
+            self.chunks.push(SelectionChunk {
+                ids,
+                bounds: Aabb::EMPTY,
+            });
+        }
         self.sync_with_doc(doc);
     }
 
+    /// Merges extra IDs into the active selection (classic Shift+lasso in single-lasso mode).
     pub fn add(&mut self, extra: Vec<u64>, doc: &Document) {
-        self.ids.extend(extra);
-        self.ids.sort_unstable();
-        self.ids.dedup();
+        if extra.is_empty() {
+            return;
+        }
+        if self.chunks.is_empty() {
+            self.set(extra, doc);
+            return;
+        }
+        let existing: HashSet<u64> = self.ids.iter().copied().collect();
+        let fresh: Vec<u64> = extra
+            .into_iter()
+            .filter(|id| !existing.contains(id))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        self.undo_stack.push(self.snapshot_chunks());
+        self.redo_stack.clear();
+        self.chunks[0].ids.extend(fresh);
+        self.chunks[0].ids.sort_unstable();
+        self.chunks[0].ids.dedup();
         self.sync_with_doc(doc);
     }
 
-    /// Drops any IDs that no longer exist in `doc` and recomputes the world bounding box.
-    pub fn sync_with_doc(&mut self, doc: &Document) {
-        self.ids
-            .retain(|id| doc.stroke(*id).is_some() || doc.image(*id).is_some());
-        let mut bounds = Aabb::EMPTY;
-        for &id in &self.ids {
-            if let Some(s) = doc.stroke(id) {
-                bounds.include(s.bounds.min);
-                bounds.include(s.bounds.max);
-            } else if let Some(img) = doc.image(id) {
-                bounds.include(img.bounds.min);
-                bounds.include(img.bounds.max);
+    /// Appends a new distinct chunk (Multi-Lasso additive loop).
+    /// IDs already belonging to earlier chunks are excluded so no item is transformed twice.
+    /// Returns `true` if a non-empty chunk was added.
+    pub fn push_chunk(&mut self, extra: Vec<u64>, doc: &Document) -> bool {
+        let existing: HashSet<u64> = self.ids.iter().copied().collect();
+        let mut fresh: Vec<u64> = extra
+            .into_iter()
+            .filter(|id| !existing.contains(id))
+            .collect();
+        fresh.sort_unstable();
+        fresh.dedup();
+        if fresh.is_empty() {
+            return false;
+        }
+        self.undo_stack.push(self.snapshot_chunks());
+        self.redo_stack.clear();
+        self.chunks.push(SelectionChunk {
+            ids: fresh,
+            bounds: Aabb::EMPTY,
+        });
+        self.sync_with_doc(doc);
+        true
+    }
+
+    /// Upgrades the chunk containing `anchor_id` (e.g. after double-tapping a closed shape
+    /// whose first tap selected only `anchor_id`) so `anchor_id` + all `contents` live in
+    /// that single chunk cleanly, without duplicating IDs from other chunks.
+    pub fn expand_chunk_for_container(
+        &mut self,
+        anchor_id: u64,
+        contents: Vec<u64>,
+        doc: &Document,
+    ) -> bool {
+        if contents.is_empty() {
+            return false;
+        }
+        let target_idx = self
+            .chunks
+            .iter()
+            .position(|c| c.ids.binary_search(&anchor_id).is_ok());
+
+        let Some(idx) = target_idx else {
+            return self.push_chunk(contents, doc);
+        };
+
+        let content_set: HashSet<u64> = contents.iter().copied().collect();
+        // Check if target chunk already contains every ID in `contents`.
+        let already_complete = contents
+            .iter()
+            .all(|id| self.chunks[idx].ids.binary_search(id).is_ok());
+        if already_complete {
+            return false;
+        }
+
+        self.undo_stack.push(self.snapshot_chunks());
+        self.redo_stack.clear();
+
+        // Remove any of these IDs from other chunks so each item belongs to exactly one chunk.
+        for (i, chunk) in self.chunks.iter_mut().enumerate() {
+            if i != idx {
+                chunk.ids.retain(|id| !content_set.contains(id));
             }
         }
-        self.bounds = bounds;
+        self.chunks[idx].ids.extend(contents);
+        self.chunks[idx].ids.sort_unstable();
+        self.chunks[idx].ids.dedup();
+        self.sync_with_doc(doc);
+        true
+    }
+
+    /// Removes `remove_ids` from any chunks containing them (Alt+lasso/tap subtract).
+    /// Returns `true` if any item was removed.
+    pub fn subtract(&mut self, remove_ids: &[u64], doc: &Document) -> bool {
+        if remove_ids.is_empty() || self.ids.is_empty() {
+            return false;
+        }
+        let remove_set: HashSet<u64> = remove_ids.iter().copied().collect();
+        if !self.ids.iter().any(|id| remove_set.contains(id)) {
+            return false;
+        }
+        self.undo_stack.push(self.snapshot_chunks());
+        self.redo_stack.clear();
+        for chunk in &mut self.chunks {
+            chunk.ids.retain(|id| !remove_set.contains(id));
+        }
+        self.sync_with_doc(doc);
+        true
+    }
+
+    /// Undoes the last additive/subtractive selection step without touching `Document` history.
+    pub fn undo_step(&mut self, doc: &Document) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.snapshot_chunks());
+        self.restore_snapshot(prev, doc);
+        true
+    }
+
+    /// Redoes a selection step undone by `undo_step`.
+    pub fn redo_step(&mut self, doc: &Document) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.snapshot_chunks());
+        self.restore_snapshot(next, doc);
+        true
+    }
+
+    /// Replaces chunk IDs after duplication while preserving multi-chunk grouping!
+    pub fn set_chunks(&mut self, chunks: Vec<Vec<u64>>, doc: &Document) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.restore_snapshot(chunks, doc);
+    }
+
+    /// Drops any IDs that no longer exist in `doc` and recomputes per-chunk & overall world bounds.
+    pub fn sync_with_doc(&mut self, doc: &Document) {
+        let mut all_ids = Vec::new();
+        let mut total_bounds = Aabb::EMPTY;
+
+        for chunk in &mut self.chunks {
+            chunk
+                .ids
+                .retain(|id| doc.stroke(*id).is_some() || doc.image(*id).is_some());
+            chunk.ids.sort_unstable();
+            chunk.ids.dedup();
+            let mut cb = Aabb::EMPTY;
+            for &id in &chunk.ids {
+                if let Some(s) = doc.stroke(id) {
+                    cb.include(s.bounds.min);
+                    cb.include(s.bounds.max);
+                } else if let Some(img) = doc.image(id) {
+                    cb.include(img.bounds.min);
+                    cb.include(img.bounds.max);
+                }
+            }
+            chunk.bounds = cb;
+            if !cb.is_empty() {
+                total_bounds.include(cb.min);
+                total_bounds.include(cb.max);
+            }
+            all_ids.extend_from_slice(&chunk.ids);
+        }
+        self.chunks.retain(|c| !c.ids.is_empty());
+        all_ids.sort_unstable();
+        all_ids.dedup();
+        self.ids = all_ids;
+        self.bounds = total_bounds;
     }
 }
 
@@ -152,6 +422,7 @@ pub enum TransformHandle {
     EdgeE,
     EdgeW,
     Rotate,
+    Wheel,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -189,10 +460,10 @@ impl Transform2D {
     #[inline]
     pub fn apply_vector(&self, v: DVec2) -> DVec2 {
         let local = v * self.scale;
-        let (sin, cos) = self.angle.sin_cos();
-        DVec2::new(local.x * cos - local.y * sin, local.x * sin + local.y * cos)
+        rotate_vec(local, self.angle)
     }
 
+    #[allow(dead_code)]
     pub fn apply_stroke(&self, stroke: &Stroke) -> Stroke {
         let width = if self.scale_width {
             (stroke.width * self.scale.x.abs()).max(0.2)
@@ -210,6 +481,7 @@ impl Transform2D {
         Stroke::new(stroke.id, stroke.kind, stroke.color, width, points)
     }
 
+    #[allow(dead_code)]
     pub fn apply_image(&self, img: &CanvasImage) -> CanvasImage {
         CanvasImage::new(
             img.id,
@@ -221,12 +493,27 @@ impl Transform2D {
     }
 }
 
-/// Live interactive transform drag over the current selection (strokes + pasted images together).
+#[inline]
+fn rotate_vec(v: DVec2, angle: f64) -> DVec2 {
+    if angle.abs() < 1e-12 {
+        return v;
+    }
+    let (sin, cos) = angle.sin_cos();
+    DVec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos)
+}
+
+/// Live interactive transform drag (or debounced scroll-wheel transform) over the current selection.
 pub struct TransformSession {
     pub handle: TransformHandle,
     pub orig_bounds: Aabb,
-    orig_strokes: Vec<Stroke>,
-    orig_images: Vec<CanvasImage>,
+    pub multi_rotate_mode: MultiRotateMode,
+    pub spread: f64,
+    pub is_wheel: bool,
+    pub last_wheel_op: WheelOp,
+    orig_chunk_bounds: Vec<Aabb>,
+    chunk_centers: Vec<DVec2>,
+    orig_strokes: Vec<(Stroke, usize)>,
+    orig_images: Vec<(CanvasImage, usize)>,
     start_world: DVec2,
     start_angle: f64,
     pub transform: Transform2D,
@@ -236,28 +523,68 @@ pub struct TransformSession {
 }
 
 impl TransformSession {
+    #[allow(dead_code)]
     pub fn begin(
         selection: &Selection,
         doc: &Document,
         handle: TransformHandle,
         start_world: DVec2,
     ) -> Option<Self> {
+        Self::begin_with_mode(selection, doc, handle, start_world, MultiRotateMode::Orbit)
+    }
+
+    pub fn begin_with_mode(
+        selection: &Selection,
+        doc: &Document,
+        handle: TransformHandle,
+        start_world: DVec2,
+        multi_rotate_mode: MultiRotateMode,
+    ) -> Option<Self> {
         if selection.is_empty() || selection.bounds.is_empty() {
             return None;
         }
-        let orig_strokes: Vec<Stroke> = selection
+        let mut id_to_chunk: HashMap<u64, usize> = HashMap::with_capacity(selection.ids.len());
+        let mut orig_chunk_bounds = Vec::with_capacity(selection.chunks.len().max(1));
+        let mut chunk_centers = Vec::with_capacity(selection.chunks.len().max(1));
+
+        if selection.chunks.is_empty() {
+            orig_chunk_bounds.push(selection.bounds);
+            chunk_centers.push((selection.bounds.min + selection.bounds.max) * 0.5);
+            for &id in &selection.ids {
+                id_to_chunk.insert(id, 0);
+            }
+        } else {
+            for (ci, chunk) in selection.chunks.iter().enumerate() {
+                orig_chunk_bounds.push(chunk.bounds);
+                chunk_centers.push(chunk.center());
+                for &id in &chunk.ids {
+                    id_to_chunk.entry(id).or_insert(ci);
+                }
+            }
+        }
+
+        let orig_strokes: Vec<(Stroke, usize)> = selection
             .ids
             .iter()
-            .filter_map(|&id| doc.stroke(id).cloned())
+            .filter_map(|&id| {
+                let s = doc.stroke(id)?.clone();
+                let ci = id_to_chunk.get(&id).copied().unwrap_or(0);
+                Some((s, ci))
+            })
             .collect();
-        let orig_images: Vec<CanvasImage> = selection
+        let orig_images: Vec<(CanvasImage, usize)> = selection
             .ids
             .iter()
-            .filter_map(|&id| doc.image(id).cloned())
+            .filter_map(|&id| {
+                let img = doc.image(id)?.clone();
+                let ci = id_to_chunk.get(&id).copied().unwrap_or(0);
+                Some((img, ci))
+            })
             .collect();
         if orig_strokes.is_empty() && orig_images.is_empty() {
             return None;
         }
+
         let b = selection.bounds;
         let center = (b.min + b.max) * 0.5;
         let pivot = match handle {
@@ -269,16 +596,24 @@ impl TransformSession {
             TransformHandle::EdgeS => DVec2::new(center.x, b.min.y),
             TransformHandle::EdgeE => DVec2::new(b.min.x, center.y),
             TransformHandle::EdgeW => DVec2::new(b.max.x, center.y),
-            TransformHandle::Interior | TransformHandle::Rotate => center,
+            TransformHandle::Interior | TransformHandle::Rotate | TransformHandle::Wheel => center,
         };
         let start_angle = (start_world - center).y.atan2((start_world - center).x);
-        let mut hidden_ids: HashSet<u64> = orig_strokes.iter().map(|s| s.id).collect();
-        hidden_ids.extend(orig_images.iter().map(|img| img.id));
-        let preview = orig_strokes.clone();
-        let preview_images = orig_images.clone();
+        let mut hidden_ids: HashSet<u64> = orig_strokes.iter().map(|(s, _)| s.id).collect();
+        hidden_ids.extend(orig_images.iter().map(|(img, _)| img.id));
+        let preview: Vec<Stroke> = orig_strokes.iter().map(|(s, _)| s.clone()).collect();
+        let preview_images: Vec<CanvasImage> =
+            orig_images.iter().map(|(img, _)| img.clone()).collect();
+
         Some(Self {
             handle,
             orig_bounds: b,
+            multi_rotate_mode,
+            spread: 1.0,
+            is_wheel: handle == TransformHandle::Wheel,
+            last_wheel_op: WheelOp::Scale,
+            orig_chunk_bounds,
+            chunk_centers,
             orig_strokes,
             orig_images,
             start_world,
@@ -290,7 +625,44 @@ impl TransformSession {
         })
     }
 
+    pub fn begin_wheel(
+        selection: &Selection,
+        doc: &Document,
+        multi_rotate_mode: MultiRotateMode,
+    ) -> Option<Self> {
+        let center = (selection.bounds.min + selection.bounds.max) * 0.5;
+        let mut session = Self::begin_with_mode(
+            selection,
+            doc,
+            TransformHandle::Wheel,
+            center,
+            multi_rotate_mode,
+        )?;
+        session.is_wheel = true;
+        session.transform.scale_width = true;
+        Some(session)
+    }
+
+    pub fn is_orbit_active(&self) -> bool {
+        self.chunk_centers.len() >= 2 && self.multi_rotate_mode == MultiRotateMode::Orbit
+    }
+
+    pub fn is_multi(&self) -> bool {
+        self.chunk_centers.len() >= 2
+    }
+
+    pub fn is_noop(&self) -> bool {
+        self.transform.is_noop() && (self.spread - 1.0).abs() < 1e-9
+    }
+
+    /// Standard drag update (backwards-compatible wrapper with `alt_held = false`).
+    #[allow(dead_code)]
     pub fn update(&mut self, curr_world: DVec2, shift_held: bool) {
+        self.update_with_mods(curr_world, shift_held, false);
+    }
+
+    /// Drag update with `Shift` (constrain axis / snap 15°) and `Alt` (multi-chunk Spread/Condense on corners).
+    pub fn update_with_mods(&mut self, curr_world: DVec2, shift_held: bool, alt_held: bool) {
         let b = self.orig_bounds;
         let size = (b.max - b.min).max(DVec2::splat(1e-3));
         let pivot = self.transform.pivot;
@@ -299,7 +671,6 @@ impl TransformSession {
             TransformHandle::Interior => {
                 let mut delta = curr_world - self.start_world;
                 if shift_held {
-                    // Constrain move to horizontal or vertical axis.
                     if delta.x.abs() >= delta.y.abs() {
                         delta.y = 0.0;
                     } else {
@@ -312,34 +683,60 @@ impl TransformSession {
             | TransformHandle::CornerNE
             | TransformHandle::CornerSE
             | TransformHandle::CornerSW => {
-                let start_vec = self.start_world - pivot;
-                let curr_vec = curr_world - pivot;
-                let denom = start_vec.length_squared();
-                let s = if denom > 1e-6 {
-                    (curr_vec.dot(start_vec) / denom).max(MIN_SCALE)
+                if alt_held && self.chunk_centers.len() >= 2 {
+                    // Alt + Corner Drag in Multi-Lasso -> Spread / Condense spacing around group center!
+                    let center = (b.min + b.max) * 0.5;
+                    let start_vec = self.start_world - center;
+                    let curr_vec = curr_world - center;
+                    let denom = start_vec.length_squared();
+                    let sp = if denom > 1e-6 {
+                        (curr_vec.dot(start_vec) / denom).clamp(MIN_SPREAD, MAX_SPREAD)
+                    } else {
+                        1.0
+                    };
+                    self.transform.pivot = center;
+                    self.transform.scale = DVec2::ONE;
+                    self.transform.scale_width = false;
+                    self.spread = sp;
                 } else {
-                    1.0
-                };
-                self.transform.scale = DVec2::splat(s);
-                self.transform.scale_width = true;
+                    let orig_pivot = match self.handle {
+                        TransformHandle::CornerNW => DVec2::new(b.max.x, b.max.y),
+                        TransformHandle::CornerNE => DVec2::new(b.min.x, b.max.y),
+                        TransformHandle::CornerSE => DVec2::new(b.min.x, b.min.y),
+                        TransformHandle::CornerSW => DVec2::new(b.max.x, b.min.y),
+                        _ => pivot,
+                    };
+                    self.transform.pivot = orig_pivot;
+                    self.spread = 1.0;
+                    let start_vec = self.start_world - orig_pivot;
+                    let curr_vec = curr_world - orig_pivot;
+                    let denom = start_vec.length_squared();
+                    let s = if denom > 1e-6 {
+                        (curr_vec.dot(start_vec) / denom).clamp(MIN_SCALE, MAX_SCALE)
+                    } else {
+                        1.0
+                    };
+                    self.transform.scale = DVec2::splat(s);
+                    self.transform.scale_width = true;
+                }
             }
             TransformHandle::EdgeE => {
-                let sx = ((curr_world.x - pivot.x) / size.x).max(MIN_SCALE);
+                let sx = ((curr_world.x - pivot.x) / size.x).clamp(MIN_SCALE, MAX_SCALE);
                 self.transform.scale = DVec2::new(sx, 1.0);
                 self.transform.scale_width = false;
             }
             TransformHandle::EdgeW => {
-                let sx = ((pivot.x - curr_world.x) / size.x).max(MIN_SCALE);
+                let sx = ((pivot.x - curr_world.x) / size.x).clamp(MIN_SCALE, MAX_SCALE);
                 self.transform.scale = DVec2::new(sx, 1.0);
                 self.transform.scale_width = false;
             }
             TransformHandle::EdgeS => {
-                let sy = ((curr_world.y - pivot.y) / size.y).max(MIN_SCALE);
+                let sy = ((curr_world.y - pivot.y) / size.y).clamp(MIN_SCALE, MAX_SCALE);
                 self.transform.scale = DVec2::new(1.0, sy);
                 self.transform.scale_width = false;
             }
             TransformHandle::EdgeN => {
-                let sy = ((pivot.y - curr_world.y) / size.y).max(MIN_SCALE);
+                let sy = ((pivot.y - curr_world.y) / size.y).clamp(MIN_SCALE, MAX_SCALE);
                 self.transform.scale = DVec2::new(1.0, sy);
                 self.transform.scale_width = false;
             }
@@ -354,41 +751,152 @@ impl TransformSession {
                     self.transform.angle = angle;
                 }
             }
+            TransformHandle::Wheel => {}
         }
 
-        self.preview.clear();
-        self.preview.extend(
-            self.orig_strokes
-                .iter()
-                .map(|s| self.transform.apply_stroke(s)),
-        );
-        self.preview_images.clear();
-        self.preview_images.extend(
-            self.orig_images
-                .iter()
-                .map(|img| self.transform.apply_image(img)),
-        );
+        self.rebuild_preview();
     }
 
-    /// Four corners of the transform box in world space (NW, NE, SE, SW), including live rotation.
+    /// Scroll-wheel uniform scale around selection center (scales stroke widths cleanly).
+    pub fn apply_wheel_scale(&mut self, factor: f64) {
+        let next = (self.transform.scale.x * factor).clamp(MIN_SCALE, MAX_SCALE);
+        self.transform.scale = DVec2::splat(next);
+        self.transform.scale_width = true;
+        self.last_wheel_op = WheelOp::Scale;
+        self.rebuild_preview();
+    }
+
+    /// `Shift + Scroll` rotation (or upright Orbit in Multi-Lasso Orbit mode).
+    pub fn apply_wheel_rotate(&mut self, delta_rad: f64) {
+        self.transform.angle += delta_rad;
+        self.last_wheel_op = WheelOp::Rotate;
+        self.rebuild_preview();
+    }
+
+    /// `Alt + Scroll` multi-chunk Spread / Condense (moves chunks apart/closer without scaling handwriting).
+    pub fn apply_wheel_spread(&mut self, factor: f64) {
+        self.spread = (self.spread * factor).clamp(MIN_SPREAD, MAX_SPREAD);
+        self.last_wheel_op = WheelOp::Spread;
+        self.rebuild_preview();
+    }
+
+    #[inline]
+    fn apply_point_for_chunk(&self, chunk_idx: usize, p: DVec2) -> DVec2 {
+        let t = &self.transform;
+        if self.is_orbit_active() {
+            let c = self.chunk_centers[chunk_idx];
+            let d = (c - t.pivot) * (t.scale * self.spread);
+            let c_new = t.pivot + rotate_vec(d, t.angle) + t.translation;
+            let local = (p - c) * t.scale;
+            c_new + local
+        } else if self.chunk_centers.len() >= 2 && (self.spread - 1.0).abs() > 1e-9 {
+            let c = self.chunk_centers[chunk_idx];
+            let shift = (c - t.pivot) * (self.spread - 1.0);
+            t.apply_point(p + shift)
+        } else {
+            t.apply_point(p)
+        }
+    }
+
+    fn apply_stroke_for_chunk(&self, stroke: &Stroke, chunk_idx: usize) -> Stroke {
+        let width = if self.transform.scale_width {
+            (stroke.width * self.transform.scale.x.abs()).max(0.2)
+        } else {
+            stroke.width
+        };
+        let points: Vec<StrokePoint> = stroke
+            .points
+            .iter()
+            .map(|pt| StrokePoint {
+                pos: self.apply_point_for_chunk(chunk_idx, pt.pos),
+                pressure: pt.pressure,
+            })
+            .collect();
+        Stroke::new(stroke.id, stroke.kind, stroke.color, width, points)
+    }
+
+    fn apply_image_for_chunk(&self, img: &CanvasImage, chunk_idx: usize) -> CanvasImage {
+        let new_center = self.apply_point_for_chunk(chunk_idx, img.center);
+        let (half_u, half_v) = if self.is_orbit_active() {
+            (
+                img.half_u * self.transform.scale,
+                img.half_v * self.transform.scale,
+            )
+        } else {
+            (
+                self.transform.apply_vector(img.half_u),
+                self.transform.apply_vector(img.half_v),
+            )
+        };
+        CanvasImage::new(img.id, img.data.clone(), new_center, half_u, half_v)
+    }
+
+    fn rebuild_preview(&mut self) {
+        self.preview.clear();
+        for (s, ci) in &self.orig_strokes {
+            self.preview.push(self.apply_stroke_for_chunk(s, *ci));
+        }
+        self.preview_images.clear();
+        for (img, ci) in &self.orig_images {
+            self.preview_images
+                .push(self.apply_image_for_chunk(img, *ci));
+        }
+    }
+
+    /// Four corners of the overall transform box in world space (NW, NE, SE, SW).
     pub fn box_corners_world(&self) -> [DVec2; 4] {
         let b = self.orig_bounds;
+        let corners = [
+            DVec2::new(b.min.x, b.min.y),
+            DVec2::new(b.max.x, b.min.y),
+            DVec2::new(b.max.x, b.max.y),
+            DVec2::new(b.min.x, b.max.y),
+        ];
+        if self.is_multi() && (self.spread - 1.0).abs() > 1e-9 {
+            // Recompute tight world AABB around transformed chunk boxes when spreading.
+            let mut total = Aabb::EMPTY;
+            for quad in self.chunk_quads_world() {
+                for p in quad {
+                    total.include(p);
+                }
+            }
+            if !total.is_empty() {
+                return aabb_corners(total);
+            }
+        }
         [
-            self.transform.apply_point(DVec2::new(b.min.x, b.min.y)),
-            self.transform.apply_point(DVec2::new(b.max.x, b.min.y)),
-            self.transform.apply_point(DVec2::new(b.max.x, b.max.y)),
-            self.transform.apply_point(DVec2::new(b.min.x, b.max.y)),
+            self.transform.apply_point(corners[0]),
+            self.transform.apply_point(corners[1]),
+            self.transform.apply_point(corners[2]),
+            self.transform.apply_point(corners[3]),
         ]
+    }
+
+    /// Live transformed world-space quads (NW, NE, SE, SW) for every individual chunk.
+    pub fn chunk_quads_world(&self) -> Vec<[DVec2; 4]> {
+        self.orig_chunk_bounds
+            .iter()
+            .enumerate()
+            .map(|(ci, &b)| {
+                let c = aabb_corners(b);
+                [
+                    self.apply_point_for_chunk(ci, c[0]),
+                    self.apply_point_for_chunk(ci, c[1]),
+                    self.apply_point_for_chunk(ci, c[2]),
+                    self.apply_point_for_chunk(ci, c[3]),
+                ]
+            })
+            .collect()
     }
 
     /// Commits the transformed strokes and images to `doc` as a single undoable step.
     /// Returns `true` if any change was committed.
     pub fn commit(self, doc: &mut Document) -> bool {
-        if self.transform.is_noop() {
+        if self.is_noop() {
             return false;
         }
-        let stroke_ids: Vec<u64> = self.orig_strokes.iter().map(|s| s.id).collect();
-        let image_ids: Vec<u64> = self.orig_images.iter().map(|img| img.id).collect();
+        let stroke_ids: Vec<u64> = self.orig_strokes.iter().map(|(s, _)| s.id).collect();
+        let image_ids: Vec<u64> = self.orig_images.iter().map(|(img, _)| img.id).collect();
         if image_ids.is_empty() {
             doc.commit_replace(stroke_ids, self.preview);
         } else {
@@ -420,7 +928,8 @@ pub fn padded_screen_rect(
     (min_px, max_px)
 }
 
-/// Hit-tests all transform box handles + interior in physical screen pixels.
+/// Hit-tests all transform box handles + interior in physical screen pixels (single AABB).
+#[allow(dead_code)]
 pub fn hit_test_handles(
     bounds: Aabb,
     camera: &Camera,
@@ -430,6 +939,73 @@ pub fn hit_test_handles(
     if bounds.is_empty() {
         return None;
     }
+    if let Some(h) = hit_test_outer_handles_only(bounds, camera, scale_factor, cursor_px) {
+        return Some(h);
+    }
+    let (min_px, max_px) = padded_screen_rect(bounds, camera, scale_factor);
+    if cursor_px.x >= min_px.x
+        && cursor_px.x <= max_px.x
+        && cursor_px.y >= min_px.y
+        && cursor_px.y <= max_px.y
+    {
+        return Some(TransformHandle::Interior);
+    }
+    None
+}
+
+/// Hit-tests selection handles, keeping empty space between Multi-Lasso chunks open
+/// so the user can circle additional chunks right inside the overall bounding box.
+pub fn hit_test_selection(
+    selection: &Selection,
+    multi_lasso: bool,
+    camera: &Camera,
+    scale_factor: f64,
+    cursor_px: DVec2,
+) -> Option<TransformHandle> {
+    if selection.is_empty() || selection.bounds.is_empty() {
+        return None;
+    }
+    // 1. Transform handles (Rotate, Corners, Edges) always take priority.
+    if let Some(h) =
+        hit_test_outer_handles_only(selection.bounds, camera, scale_factor, cursor_px)
+    {
+        return Some(h);
+    }
+    // 2. Interior hit: in Multi-Lasso (or multi-chunk), only inside an actual chunk's box!
+    if (multi_lasso || selection.is_multi()) && !selection.chunks.is_empty() {
+        for chunk in &selection.chunks {
+            if chunk.bounds.is_empty() {
+                continue;
+            }
+            let (min_px, max_px) = padded_screen_rect(chunk.bounds, camera, scale_factor);
+            if cursor_px.x >= min_px.x
+                && cursor_px.x <= max_px.x
+                && cursor_px.y >= min_px.y
+                && cursor_px.y <= max_px.y
+            {
+                return Some(TransformHandle::Interior);
+            }
+        }
+        return None;
+    }
+
+    let (min_px, max_px) = padded_screen_rect(selection.bounds, camera, scale_factor);
+    if cursor_px.x >= min_px.x
+        && cursor_px.x <= max_px.x
+        && cursor_px.y >= min_px.y
+        && cursor_px.y <= max_px.y
+    {
+        return Some(TransformHandle::Interior);
+    }
+    None
+}
+
+fn hit_test_outer_handles_only(
+    bounds: Aabb,
+    camera: &Camera,
+    scale_factor: f64,
+    cursor_px: DVec2,
+) -> Option<TransformHandle> {
     let sf = scale_factor.max(1.0);
     let hit_r = HANDLE_HIT_PT * sf;
     let stem = ROTATE_STEM_PT * sf;
@@ -454,15 +1030,6 @@ pub fn hit_test_handles(
             return Some(handle);
         }
     }
-
-    if cursor_px.x >= min_px.x
-        && cursor_px.x <= max_px.x
-        && cursor_px.y >= min_px.y
-        && cursor_px.y <= max_px.y
-    {
-        return Some(TransformHandle::Interior);
-    }
-
     None
 }
 
@@ -488,6 +1055,7 @@ pub fn recolor_selection(doc: &mut Document, ids: &[u64], color: [u8; 4]) -> boo
     true
 }
 
+#[allow(dead_code)]
 pub fn duplicate_selection(doc: &mut Document, ids: &[u64], offset: DVec2) -> Vec<u64> {
     let orig_strokes: Vec<Stroke> = ids
         .iter()
@@ -510,7 +1078,13 @@ pub fn duplicate_selection(doc: &mut Document, ids: &[u64], offset: DVec2) -> Ve
                 pressure: pt.pressure,
             })
             .collect();
-        clones.push(Stroke::new(new_id, stroke.kind, stroke.color, stroke.width, points));
+        clones.push(Stroke::new(
+            new_id,
+            stroke.kind,
+            stroke.color,
+            stroke.width,
+            points,
+        ));
         new_ids.push(new_id);
     }
     for img in orig_images {
@@ -532,6 +1106,64 @@ pub fn duplicate_selection(doc: &mut Document, ids: &[u64], offset: DVec2) -> Ve
         doc.commit_replace_mixed(Vec::new(), clones, Vec::new(), img_clones);
     }
     new_ids
+}
+
+/// Duplicates a selection while preserving its multi-chunk grouping!
+pub fn duplicate_selection_chunks(
+    doc: &mut Document,
+    selection: &Selection,
+    offset: DVec2,
+) -> Vec<Vec<u64>> {
+    let mut clones = Vec::new();
+    let mut img_clones = Vec::new();
+    let mut new_chunks = Vec::with_capacity(selection.chunks.len());
+
+    for chunk in &selection.chunks {
+        let mut chunk_new_ids = Vec::with_capacity(chunk.ids.len());
+        for &id in &chunk.ids {
+            if let Some(stroke) = doc.stroke(id).cloned() {
+                let new_id = doc.alloc_id();
+                let points: Vec<StrokePoint> = stroke
+                    .points
+                    .into_iter()
+                    .map(|pt| StrokePoint {
+                        pos: pt.pos + offset,
+                        pressure: pt.pressure,
+                    })
+                    .collect();
+                clones.push(Stroke::new(
+                    new_id,
+                    stroke.kind,
+                    stroke.color,
+                    stroke.width,
+                    points,
+                ));
+                chunk_new_ids.push(new_id);
+            } else if let Some(img) = doc.image(id).cloned() {
+                let new_id = doc.alloc_id();
+                img_clones.push(CanvasImage::new(
+                    new_id,
+                    img.data,
+                    img.center + offset,
+                    img.half_u,
+                    img.half_v,
+                ));
+                chunk_new_ids.push(new_id);
+            }
+        }
+        if !chunk_new_ids.is_empty() {
+            new_chunks.push(chunk_new_ids);
+        }
+    }
+
+    if img_clones.is_empty() {
+        if !clones.is_empty() {
+            doc.commit_add(clones);
+        }
+    } else {
+        doc.commit_replace_mixed(Vec::new(), clones, Vec::new(), img_clones);
+    }
+    new_chunks
 }
 
 pub fn delete_selection(doc: &mut Document, ids: &[u64]) -> bool {
@@ -560,7 +1192,12 @@ pub fn delete_selection(doc: &mut Document, ids: &[u64]) -> bool {
 
 // ── R-Tree Powered Lasso Hit-Testing ─────────────────────────────────────────
 
+#[allow(dead_code)]
 pub fn select_by_freeform(doc: &Document, poly: &[DVec2]) -> Vec<u64> {
+    select_by_freeform_mode(doc, poly, LassoHitMode::Partial)
+}
+
+pub fn select_by_freeform_mode(doc: &Document, poly: &[DVec2], mode: LassoHitMode) -> Vec<u64> {
     if poly.len() < 3 {
         return Vec::new();
     }
@@ -570,11 +1207,17 @@ pub fn select_by_freeform(doc: &Document, poly: &[DVec2]) -> Vec<u64> {
     }
     let mut candidates = Vec::new();
     doc.query_visible(bounds, &mut candidates);
-    candidates.retain(|&id| doc.stroke(id).is_some_and(|s| stroke_hits_polygon(s, poly)));
+    candidates.retain(|&id| {
+        doc.stroke(id)
+            .is_some_and(|s| stroke_hits_polygon_mode(s, poly, mode))
+    });
 
     let mut img_candidates = Vec::new();
     doc.query_visible_images(bounds, &mut img_candidates);
-    img_candidates.retain(|&id| doc.image(id).is_some_and(|img| image_hits_polygon(img, poly)));
+    img_candidates.retain(|&id| {
+        doc.image(id)
+            .is_some_and(|img| image_hits_polygon_mode(img, poly, mode))
+    });
 
     candidates.extend(img_candidates);
     candidates.sort_unstable();
@@ -582,16 +1225,26 @@ pub fn select_by_freeform(doc: &Document, poly: &[DVec2]) -> Vec<u64> {
 }
 
 pub fn select_by_box(doc: &Document, rect: Aabb) -> Vec<u64> {
+    select_by_box_mode(doc, rect, LassoHitMode::Partial)
+}
+
+pub fn select_by_box_mode(doc: &Document, rect: Aabb, mode: LassoHitMode) -> Vec<u64> {
     if rect.is_empty() {
         return Vec::new();
     }
     let mut candidates = Vec::new();
     doc.query_visible(rect, &mut candidates);
-    candidates.retain(|&id| doc.stroke(id).is_some_and(|s| stroke_hits_box(s, rect)));
+    candidates.retain(|&id| {
+        doc.stroke(id)
+            .is_some_and(|s| stroke_hits_box_mode(s, rect, mode))
+    });
 
     let mut img_candidates = Vec::new();
     doc.query_visible_images(rect, &mut img_candidates);
-    img_candidates.retain(|&id| doc.image(id).is_some_and(|img| image_hits_box(img, rect)));
+    img_candidates.retain(|&id| {
+        doc.image(id)
+            .is_some_and(|img| image_hits_box_mode(img, rect, mode))
+    });
 
     candidates.extend(img_candidates);
     candidates.sort_unstable();
@@ -605,10 +1258,10 @@ pub fn select_at_point(doc: &Document, world_pt: DVec2, hit_radius: f64) -> Opti
     let mut candidates = Vec::new();
     doc.query_visible(query, &mut candidates);
     candidates.sort_unstable_by(|a, b| b.cmp(a)); // topmost first
-    if let Some(id) = candidates
-        .into_iter()
-        .find(|&id| doc.stroke(id).is_some_and(|s| stroke_near_point(s, world_pt, hit_radius)))
-    {
+    if let Some(id) = candidates.into_iter().find(|&id| {
+        doc.stroke(id)
+            .is_some_and(|s| stroke_near_point(s, world_pt, hit_radius))
+    }) {
         return Some(id);
     }
     let mut img_candidates = Vec::new();
@@ -619,11 +1272,151 @@ pub fn select_at_point(doc: &Document, world_pt: DVec2, hit_radius: f64) -> Opti
         .find(|&id| doc.image(id).is_some_and(|img| img.contains_point(world_pt)))
 }
 
+// ── Closed-Shape "Lite Container" Selection (Double-Tap Helper) ──────────────
+
+fn stroke_closed_polygon(stroke: &Stroke) -> Option<Vec<DVec2>> {
+    if stroke.points.len() < 4 {
+        return None;
+    }
+    let size = stroke.bounds.max - stroke.bounds.min;
+    let min_dim = stroke.width * 2.5;
+    if size.x <= min_dim || size.y <= min_dim {
+        return None;
+    }
+    let diag = size.length();
+    let first = stroke.points.first()?.pos;
+    let last = stroke.points.last()?.pos;
+    let max_gap = (diag * 0.25).max(stroke.width * 3.0);
+    if first.distance(last) > max_gap {
+        return None;
+    }
+
+    let mut poly: Vec<DVec2> = stroke.points.iter().map(|pt| pt.pos).collect();
+    if poly.len() >= 4 && first.distance(last) < 1e-6 {
+        poly.pop();
+    }
+    if poly.len() < 3 {
+        return None;
+    }
+
+    let area = polygon_area(&poly).abs();
+    let bbox_area = size.x * size.y;
+    if area < bbox_area * 0.15 {
+        return None;
+    }
+    Some(poly)
+}
+
+/// Returns true when `stroke` forms a closed shape (Quick Shape Box/Diamond/Circle, or a
+/// hand-drawn closed loop enclosing meaningful area).
+pub fn is_closed_shape_stroke(stroke: &Stroke) -> bool {
+    stroke_closed_polygon(stroke).is_some()
+}
+
+/// Given a closed shape stroke `shape_id`, returns `shape_id` plus every stroke and image
+/// enclosed inside it (using a ≥65% inside-point heuristic so slightly border-grazing
+/// handwriting is captured while outgoing connector arrows are ignored).
+pub fn select_closed_shape_contents(doc: &Document, shape_id: u64) -> Option<Vec<u64>> {
+    let shape = doc.stroke(shape_id)?;
+    let poly = stroke_closed_polygon(shape)?;
+    let shape_area = polygon_area(&poly).abs();
+
+    let mut candidates = Vec::new();
+    doc.query_visible(shape.bounds, &mut candidates);
+
+    let mut result = vec![shape_id];
+    for id in candidates {
+        if id == shape_id {
+            continue;
+        }
+        let Some(s) = doc.stroke(id) else {
+            continue;
+        };
+        if s.points.is_empty() {
+            continue;
+        }
+        let inside_count = s
+            .points
+            .iter()
+            .filter(|pt| point_in_polygon(pt.pos, &poly))
+            .count();
+        // Capture strokes mostly inside the shape (handles border-grazing handwriting,
+        // while rejecting arrows/connectors running outside the box).
+        if inside_count * 100 >= s.points.len() * 65 {
+            result.push(id);
+        }
+    }
+
+    let mut img_candidates = Vec::new();
+    doc.query_visible_images(shape.bounds, &mut img_candidates);
+    for id in img_candidates {
+        let Some(img) = doc.image(id) else {
+            continue;
+        };
+        let img_size = img.bounds.max - img.bounds.min;
+        let img_area = img_size.x * img_size.y;
+        if point_in_polygon(img.center, &poly) && img_area <= shape_area * 1.15 {
+            result.push(id);
+        }
+    }
+
+    result.sort_unstable();
+    result.dedup();
+    Some(result)
+}
+
+/// Finds the smallest closed shape enclosing `world_pt` (so double-tapping empty space
+/// *inside* a box/circle also selects that shape + all its contents).
+pub fn find_enclosing_closed_shape(doc: &Document, world_pt: DVec2) -> Option<u64> {
+    let query = Aabb::from_corners(world_pt, world_pt);
+    let mut candidates = Vec::new();
+    doc.query_visible(query, &mut candidates);
+
+    let mut best: Option<(u64, f64)> = None;
+    for id in candidates {
+        let Some(s) = doc.stroke(id) else {
+            continue;
+        };
+        let Some(poly) = stroke_closed_polygon(s) else {
+            continue;
+        };
+        if point_in_polygon(world_pt, &poly) {
+            let area = polygon_area(&poly).abs();
+            if best.is_none_or(|(_, best_area)| area < best_area) {
+                best = Some((id, area));
+            }
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+fn polygon_area(poly: &[DVec2]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    0.5 * sum
+}
+
+#[allow(dead_code)]
 pub fn image_hits_polygon(img: &CanvasImage, poly: &[DVec2]) -> bool {
+    image_hits_polygon_mode(img, poly, LassoHitMode::Partial)
+}
+
+pub fn image_hits_polygon_mode(img: &CanvasImage, poly: &[DVec2], mode: LassoHitMode) -> bool {
     if poly.len() < 3 {
         return false;
     }
     let corners = img.corners();
+    if mode == LassoHitMode::Full {
+        return corners.iter().all(|&c| point_in_polygon(c, poly));
+    }
     if corners.iter().any(|&c| point_in_polygon(c, poly)) {
         return true;
     }
@@ -643,12 +1436,20 @@ pub fn image_hits_polygon(img: &CanvasImage, poly: &[DVec2]) -> bool {
     false
 }
 
+#[allow(dead_code)]
 pub fn image_hits_box(img: &CanvasImage, rect: Aabb) -> bool {
+    image_hits_box_mode(img, rect, LassoHitMode::Partial)
+}
+
+pub fn image_hits_box_mode(img: &CanvasImage, rect: Aabb, mode: LassoHitMode) -> bool {
     let rect_corners = aabb_corners(rect);
     let img_corners = img.corners();
     let in_rect = |p: DVec2| {
         p.x >= rect.min.x && p.x <= rect.max.x && p.y >= rect.min.y && p.y <= rect.max.y
     };
+    if mode == LassoHitMode::Full {
+        return img_corners.iter().all(|&c| in_rect(c));
+    }
     if img_corners.iter().any(|&c| in_rect(c)) {
         return true;
     }
@@ -678,9 +1479,17 @@ pub fn stroke_near_point(stroke: &Stroke, p: DVec2, hit_radius: f64) -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub fn stroke_hits_polygon(stroke: &Stroke, poly: &[DVec2]) -> bool {
+    stroke_hits_polygon_mode(stroke, poly, LassoHitMode::Partial)
+}
+
+pub fn stroke_hits_polygon_mode(stroke: &Stroke, poly: &[DVec2], mode: LassoHitMode) -> bool {
     if poly.len() < 3 || stroke.points.is_empty() {
         return false;
+    }
+    if mode == LassoHitMode::Full {
+        return stroke.points.iter().all(|pt| point_in_polygon(pt.pos, poly));
     }
     if stroke.points.iter().any(|pt| point_in_polygon(pt.pos, poly)) {
         return true;
@@ -700,13 +1509,21 @@ pub fn stroke_hits_polygon(stroke: &Stroke, poly: &[DVec2]) -> bool {
     false
 }
 
+#[allow(dead_code)]
 pub fn stroke_hits_box(stroke: &Stroke, rect: Aabb) -> bool {
+    stroke_hits_box_mode(stroke, rect, LassoHitMode::Partial)
+}
+
+pub fn stroke_hits_box_mode(stroke: &Stroke, rect: Aabb, mode: LassoHitMode) -> bool {
     if stroke.points.is_empty() {
         return false;
     }
     let in_rect = |p: DVec2| {
         p.x >= rect.min.x && p.x <= rect.max.x && p.y >= rect.min.y && p.y <= rect.max.y
     };
+    if mode == LassoHitMode::Full {
+        return stroke.points.iter().all(|pt| in_rect(pt.pos));
+    }
     if stroke.points.iter().any(|pt| in_rect(pt.pos)) {
         return true;
     }
@@ -784,15 +1601,22 @@ pub fn segments_intersect(a1: DVec2, a2: DVec2, b1: DVec2, b2: DVec2) -> bool {
 mod tests {
     use super::*;
     use crate::ink::InkKind;
+    use crate::shapes::{ShapeKind, build_shape_points};
 
     fn add_line(doc: &mut Document, a: DVec2, b: DVec2) -> u64 {
         let id = doc.alloc_id();
-        doc.commit_add(vec![Stroke::from_positions(id, InkKind::Pen, [255; 4], 2.0, &[a, b])]);
+        doc.commit_add(vec![Stroke::from_positions(
+            id,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &[a, b],
+        )]);
         id
     }
 
     #[test]
-    fn freeform_lasso_selects_enclosed_and_crossing_strokes() {
+    fn freeform_lasso_partial_vs_full_enclosure() {
         let mut doc = Document::new();
         let inside = add_line(&mut doc, DVec2::new(20.0, 20.0), DVec2::new(40.0, 40.0));
         let crossing = add_line(&mut doc, DVec2::new(-50.0, 50.0), DVec2::new(150.0, 50.0));
@@ -804,19 +1628,153 @@ mod tests {
             DVec2::new(100.0, 100.0),
             DVec2::new(0.0, 100.0),
         ];
-        let hits = select_by_freeform(&doc, &square);
-        assert_eq!(hits, vec![inside, crossing]);
-        assert!(!hits.contains(&outside));
+        let partial = select_by_freeform_mode(&doc, &square, LassoHitMode::Partial);
+        assert_eq!(partial, vec![inside, crossing]);
+        assert!(!partial.contains(&outside));
+
+        let full = select_by_freeform_mode(&doc, &square, LassoHitMode::Full);
+        assert_eq!(full, vec![inside], "Full mode must skip crossing connector arrows");
     }
 
     #[test]
     fn box_lasso_selects_correctly() {
         let mut doc = Document::new();
         let a = add_line(&mut doc, DVec2::new(10.0, 10.0), DVec2::new(20.0, 20.0));
+        let crossing = add_line(&mut doc, DVec2::new(30.0, 30.0), DVec2::new(120.0, 30.0));
         let _b = add_line(&mut doc, DVec2::new(300.0, 300.0), DVec2::new(320.0, 320.0));
 
-        let hits = select_by_box(&doc, Aabb::from_corners(DVec2::ZERO, DVec2::splat(50.0)));
-        assert_eq!(hits, vec![a]);
+        let rect = Aabb::from_corners(DVec2::ZERO, DVec2::splat(50.0));
+        assert_eq!(select_by_box(&doc, rect), vec![a, crossing]);
+        assert_eq!(select_by_box_mode(&doc, rect, LassoHitMode::Full), vec![a]);
+    }
+
+    #[test]
+    fn multi_lasso_chunks_incremental_undo_redo_and_subtract() {
+        let mut doc = Document::new();
+        let a = add_line(&mut doc, DVec2::new(0.0, 0.0), DVec2::new(20.0, 0.0));
+        let b = add_line(&mut doc, DVec2::new(100.0, 0.0), DVec2::new(120.0, 0.0));
+        let c = add_line(&mut doc, DVec2::new(200.0, 0.0), DVec2::new(220.0, 0.0));
+
+        let mut sel = Selection::default();
+        assert!(sel.push_chunk(vec![a], &doc));
+        assert!(sel.push_chunk(vec![b], &doc));
+        assert!(sel.push_chunk(vec![c], &doc));
+        assert_eq!(sel.chunk_count(), 3);
+        assert_eq!(sel.ids, vec![a, b, c]);
+
+        // Undo last loop drops only chunk C.
+        assert!(sel.undo_step(&doc));
+        assert_eq!(sel.chunk_count(), 2);
+        assert_eq!(sel.ids, vec![a, b]);
+
+        // Redo restores chunk C.
+        assert!(sel.redo_step(&doc));
+        assert_eq!(sel.chunk_count(), 3);
+        assert_eq!(sel.ids, vec![a, b, c]);
+
+        // Alt-subtract removes B cleanly and is itself undoable.
+        assert!(sel.subtract(&[b], &doc));
+        assert_eq!(sel.chunk_count(), 2);
+        assert_eq!(sel.ids, vec![a, c]);
+        assert!(sel.undo_step(&doc));
+        assert_eq!(sel.chunk_count(), 3);
+    }
+
+    #[test]
+    fn multi_lasso_orbit_keeps_chunks_upright_and_spread_preserves_size() {
+        let mut doc = Document::new();
+        // Two horizontal strokes symmetrically placed at x=-100 and x=+100, y=0.
+        let left = add_line(&mut doc, DVec2::new(-110.0, 0.0), DVec2::new(-90.0, 0.0));
+        let right = add_line(&mut doc, DVec2::new(90.0, 0.0), DVec2::new(110.0, 0.0));
+
+        let mut sel = Selection::default();
+        sel.push_chunk(vec![left], &doc);
+        sel.push_chunk(vec![right], &doc);
+
+        // Orbit by +90 degrees around origin:
+        // left chunk center (-100, 0) -> (0, -100), right chunk center (100, 0) -> (0, 100),
+        // while BOTH strokes stay horizontal (dy == 0)!
+        let mut session =
+            TransformSession::begin_wheel(&sel, &doc, MultiRotateMode::Orbit).unwrap();
+        session.apply_wheel_rotate(std::f64::consts::FRAC_PI_2);
+        assert!(session.commit(&mut doc));
+
+        let s_left = doc.stroke(left).unwrap();
+        let s_right = doc.stroke(right).unwrap();
+        let left_dir = s_left.points[1].pos - s_left.points[0].pos;
+        let right_dir = s_right.points[1].pos - s_right.points[0].pos;
+        assert!(left_dir.y.abs() < 1e-6, "Orbit must keep left chunk horizontal");
+        assert!(right_dir.y.abs() < 1e-6, "Orbit must keep right chunk horizontal");
+        assert!((left_dir.x - 20.0).abs() < 1e-6);
+        let left_mid = (s_left.points[0].pos + s_left.points[1].pos) * 0.5;
+        let right_mid = (s_right.points[0].pos + s_right.points[1].pos) * 0.5;
+        assert!((left_mid - DVec2::new(0.0, -100.0)).length() < 1e-6);
+        assert!((right_mid - DVec2::new(0.0, 100.0)).length() < 1e-6);
+
+        // Spread by 2x moves chunks to y=-200 and y=+200 without changing stroke length (20.0) or width (2.0).
+        sel.sync_with_doc(&doc);
+        let mut sp_session =
+            TransformSession::begin_wheel(&sel, &doc, MultiRotateMode::Orbit).unwrap();
+        sp_session.apply_wheel_spread(2.0);
+        assert!(sp_session.commit(&mut doc));
+
+        let s_left = doc.stroke(left).unwrap();
+        let left_mid = (s_left.points[0].pos + s_left.points[1].pos) * 0.5;
+        assert!((left_mid - DVec2::new(0.0, -200.0)).length() < 1e-6);
+        assert!(((s_left.points[1].pos - s_left.points[0].pos).length() - 20.0).abs() < 1e-6);
+        assert!((s_left.width - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn closed_shape_double_tap_selects_contents_and_skips_outgoing_arrows() {
+        let mut doc = Document::new();
+        let box_pts = build_shape_points(
+            ShapeKind::Box,
+            DVec2::new(0.0, 0.0),
+            DVec2::new(100.0, 80.0),
+            2.0,
+            false,
+        );
+        let box_id = doc.alloc_id();
+        doc.commit_add(vec![Stroke::from_positions(
+            box_id,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &box_pts,
+        )]);
+
+        let note_inside = add_line(&mut doc, DVec2::new(20.0, 30.0), DVec2::new(80.0, 30.0));
+        // Outgoing arrow starting on box edge and pointing far outside
+        let arrow_pts = build_shape_points(
+            ShapeKind::Arrow,
+            DVec2::new(98.0, 40.0),
+            DVec2::new(260.0, 40.0),
+            2.0,
+            false,
+        );
+        let arrow_id = doc.alloc_id();
+        doc.commit_add(vec![Stroke::from_positions(
+            arrow_id,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &arrow_pts,
+        )]);
+
+        assert!(is_closed_shape_stroke(doc.stroke(box_id).unwrap()));
+        assert!(!is_closed_shape_stroke(doc.stroke(arrow_id).unwrap()));
+        assert!(!is_closed_shape_stroke(doc.stroke(note_inside).unwrap()));
+
+        let contents = select_closed_shape_contents(&doc, box_id).unwrap();
+        assert_eq!(contents, vec![box_id, note_inside]);
+        assert!(!contents.contains(&arrow_id));
+
+        // Double-tapping empty space inside the box finds it too.
+        assert_eq!(
+            find_enclosing_closed_shape(&doc, DVec2::new(50.0, 60.0)),
+            Some(box_id)
+        );
     }
 
     #[test]
@@ -827,7 +1785,9 @@ mod tests {
         sel.set(vec![id], &doc);
 
         // Move by (+50, -25)
-        let mut session = TransformSession::begin(&sel, &doc, TransformHandle::Interior, DVec2::new(50.0, 50.0)).unwrap();
+        let mut session =
+            TransformSession::begin(&sel, &doc, TransformHandle::Interior, DVec2::new(50.0, 50.0))
+                .unwrap();
         session.update(DVec2::new(100.0, 25.0), false);
         assert!(session.commit(&mut doc));
         let moved = doc.stroke(id).unwrap();
@@ -844,11 +1804,15 @@ mod tests {
         sel.sync_with_doc(&doc);
         let se = sel.bounds.max;
         let nw = sel.bounds.min;
-        let mut session = TransformSession::begin(&sel, &doc, TransformHandle::CornerSE, se).unwrap();
+        let mut session =
+            TransformSession::begin(&sel, &doc, TransformHandle::CornerSE, se).unwrap();
         session.update(nw + (se - nw) * 2.0, false);
         assert!(session.commit(&mut doc));
         let scaled = doc.stroke(id).unwrap();
-        assert!((scaled.width - 4.0).abs() < 1e-6, "uniform resize should scale width");
+        assert!(
+            (scaled.width - 4.0).abs() < 1e-6,
+            "uniform resize should scale width"
+        );
     }
 
     #[test]
@@ -862,7 +1826,10 @@ mod tests {
         let dup = duplicate_selection(&mut doc, &[id], DVec2::new(20.0, 20.0));
         assert_eq!(dup.len(), 1);
         assert_eq!(doc.len(), 2);
-        assert_eq!(doc.stroke(dup[0]).unwrap().points[0].pos, DVec2::new(20.0, 20.0));
+        assert_eq!(
+            doc.stroke(dup[0]).unwrap().points[0].pos,
+            DVec2::new(20.0, 20.0)
+        );
 
         doc.undo(); // undoes duplicate
         assert_eq!(doc.len(), 1);
@@ -872,8 +1839,8 @@ mod tests {
 
     #[test]
     fn mixed_stroke_and_image_lasso_transform_duplicate_delete_undo() {
-        use std::sync::Arc;
         use crate::images::{CanvasImage, ImageData};
+        use std::sync::Arc;
 
         let mut doc = Document::new();
         let stroke_id = add_line(&mut doc, DVec2::new(10.0, 10.0), DVec2::new(40.0, 10.0));
@@ -903,12 +1870,17 @@ mod tests {
         .unwrap();
         session.update(DVec2::new(150.0, 100.0), false);
         assert!(session.commit(&mut doc));
-        assert!((doc.stroke(stroke_id).unwrap().points[0].pos - DVec2::new(110.0, 60.0)).length() < 1e-6);
+        assert!(
+            (doc.stroke(stroke_id).unwrap().points[0].pos - DVec2::new(110.0, 60.0)).length()
+                < 1e-6
+        );
         assert!((doc.image(img_id).unwrap().center - DVec2::new(160.0, 110.0)).length() < 1e-6);
 
         // Single undo restores both stroke and image atomically.
         assert!(doc.undo());
-        assert!((doc.stroke(stroke_id).unwrap().points[0].pos - DVec2::new(10.0, 10.0)).length() < 1e-6);
+        assert!(
+            (doc.stroke(stroke_id).unwrap().points[0].pos - DVec2::new(10.0, 10.0)).length() < 1e-6
+        );
         assert!((doc.image(img_id).unwrap().center - DVec2::new(60.0, 60.0)).length() < 1e-6);
 
         // Duplicate both together in one undoable step.

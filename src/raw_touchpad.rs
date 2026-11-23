@@ -98,8 +98,33 @@ impl TwoFingerTracker {
         self.last_inertia_time = None;
     }
 
+    /// Resets all active two-finger contact and inertia state (e.g. when the window loses focus).
+    pub fn reset(&mut self) {
+        self.prev_contacts = None;
+        self.initial_dist = 0.0;
+        self.pinch_unlocked = false;
+        self.recent_samples.clear();
+        self.last_two_finger_time = None;
+        self.stop_inertia();
+    }
+
+    /// Clears stale `prev_contacts` if no two-finger packet has arrived within `GESTURE_GAP_LIMIT`.
+    pub fn expire_stale_contacts(&mut self, now: Instant) {
+        if self.prev_contacts.is_some()
+            && self
+                .last_two_finger_time
+                .is_none_or(|t| now.duration_since(t) > Self::GESTURE_GAP_LIMIT)
+        {
+            self.prev_contacts = None;
+            self.initial_dist = 0.0;
+            self.pinch_unlocked = false;
+            self.recent_samples.clear();
+            self.last_two_finger_time = None;
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
-        self.inertia_active || self.prev_contacts.is_some()
+        self.inertia_active
     }
 
     fn compute_release_velocity(&self, now: Instant, scale_factor: f64) -> DVec2 {
@@ -326,6 +351,9 @@ mod imp {
         }
         pub fn stop_inertia(&mut self) {
             self.tracker.stop_inertia();
+        }
+        pub fn reset(&mut self) {
+            self.tracker.reset();
         }
         pub fn suppress_legacy_wheel(&self) -> bool {
             false
@@ -765,7 +793,9 @@ mod imp {
                 }
             }
 
-            let inertia_px = self.tracker.step_inertia(Instant::now());
+            let now = Instant::now();
+            self.tracker.expire_stale_contacts(now);
+            let inertia_px = self.tracker.step_inertia(now);
             if inertia_px.length_squared() > 1e-6 {
                 camera.pan_by_screen_delta(inertia_px);
                 moved = true;
@@ -780,6 +810,18 @@ mod imp {
 
         pub fn stop_inertia(&mut self) {
             self.tracker.stop_inertia();
+        }
+
+        pub fn reset(&mut self) {
+            if let Ok(mut guard) = DECODER.lock()
+                && let Some(decoder) = guard.as_mut()
+            {
+                decoder.pending_packets_left = 0;
+                decoder.pending_contacts.clear();
+                decoder.queue.clear();
+                decoder.last_two_finger_time = None;
+            }
+            self.tracker.reset();
         }
 
         /// Returns `true` right after a Raw HID 2-finger gesture so legacy Windows-synthesized
@@ -958,5 +1000,32 @@ mod tests {
 
         tracker.stop_inertia();
         assert!(!tracker.is_animating());
+    }
+
+    #[test]
+    fn holding_contacts_does_not_busy_animate_and_expires_after_gap() {
+        let mut tracker = TwoFingerTracker::new();
+        let t0 = Instant::now();
+        tracker.push_snapshot(
+            &[
+                TouchContact {
+                    id: 1,
+                    pos: DVec2::new(0.40, 0.50),
+                },
+                TouchContact {
+                    id: 2,
+                    pos: DVec2::new(0.55, 0.50),
+                },
+            ],
+            1.0,
+            t0,
+        );
+        // Active two-finger contact without inertia must not trigger a continuous redraw loop.
+        assert!(!tracker.is_animating());
+        assert!(tracker.prev_contacts.is_some());
+
+        // After GESTURE_GAP_LIMIT passes with no packets, expire_stale_contacts clears prev_contacts.
+        tracker.expire_stale_contacts(t0 + Duration::from_millis(200));
+        assert!(tracker.prev_contacts.is_none());
     }
 }

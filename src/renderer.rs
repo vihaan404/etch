@@ -12,7 +12,7 @@ use crate::camera::Camera;
 use crate::document::{DocChange, Document};
 use crate::images::{CanvasImage, ImageGpuCache, ImageVertex};
 use crate::ink::{Aabb, InkKind, Stroke};
-use crate::stroke_gpu::{InkBuffer, merge_ranges_into};
+use crate::stroke_gpu::{InkBuffer, MERGE_GAP, merge_ranges_with_gap};
 
 /// When the camera drifts this far (world units) from the GPU render origin, all ink buffers are
 /// re-encoded relative to a new origin so f32 vertex precision never degrades.
@@ -155,6 +155,33 @@ pub struct InkStats {
     pub cached_textures: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CullCacheKey {
+    center_x: u64,
+    center_y: u64,
+    zoom: u64,
+    viewport_x: u64,
+    viewport_y: u64,
+    doc_rev: u64,
+    origin_x: u64,
+    origin_y: u64,
+}
+
+impl CullCacheKey {
+    fn from_scene(cam: &Camera, doc_rev: u64, origin: DVec2) -> Self {
+        Self {
+            center_x: cam.center.x.to_bits(),
+            center_y: cam.center.y.to_bits(),
+            zoom: cam.zoom.to_bits(),
+            viewport_x: cam.viewport.x.to_bits(),
+            viewport_y: cam.viewport.y.to_bits(),
+            doc_rev,
+            origin_x: origin.x.to_bits(),
+            origin_y: origin.y.to_bits(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct DrawLists {
     pen: Vec<Range<u32>>,
@@ -191,6 +218,10 @@ pub struct Renderer {
     visible_scratch: Vec<u64>,
     pen_ranges_scratch: Vec<Range<u32>>,
     hl_ranges_scratch: Vec<Range<u32>>,
+    cull_cache_key: Option<CullCacheKey>,
+    cached_pen_ranges: Vec<Range<u32>>,
+    cached_hl_ranges: Vec<Range<u32>>,
+    cached_visible_strokes: usize,
     stats: InkStats,
 
     // Pasted images (mipmapped quads drawn above grid, behind highlighter & ink)
@@ -272,12 +303,9 @@ impl Renderer {
             .find(|f| !f.is_srgb())
             .unwrap_or(caps.formats[0]);
 
-        // Mailbox gives ultra-low latency without tearing; fall back to Fifo (VSync).
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else {
-            wgpu::PresentMode::Fifo
-        };
+        // Use Fifo (VSync) so redraws are naturally paced to the display refresh rate
+        // instead of burning CPU/GPU rendering hundreds of uncapped frames per second on hover.
+        let present_mode = wgpu::PresentMode::Fifo;
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -570,6 +598,10 @@ impl Renderer {
             visible_scratch: Vec::new(),
             pen_ranges_scratch: Vec::new(),
             hl_ranges_scratch: Vec::new(),
+            cull_cache_key: None,
+            cached_pen_ranges: Vec::new(),
+            cached_hl_ranges: Vec::new(),
+            cached_visible_strokes: 0,
             stats: InkStats::default(),
             image_pipeline,
             image_uniform_buffer,
@@ -606,6 +638,10 @@ impl Renderer {
         self.ink_live_highlight.clear();
         self.image_cache.clear();
         self.render_origin = DVec2::ZERO;
+        self.cull_cache_key = None;
+        self.cached_pen_ranges.clear();
+        self.cached_hl_ranges.clear();
+        self.cached_visible_strokes = 0;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -633,6 +669,7 @@ impl Renderer {
     pub fn sync_document(&mut self, doc: &mut Document, camera: &Camera) {
         let drift = (camera.center - self.render_origin).abs().max_element();
         if drift > REBASE_DISTANCE {
+            self.cull_cache_key = None;
             self.render_origin = camera.center.round();
             self.ink_pen.clear();
             self.ink_highlight.clear();
@@ -665,6 +702,9 @@ impl Renderer {
         } else {
             let origin = self.render_origin;
             let changes = doc.take_changes();
+            if !changes.is_empty() {
+                self.cull_cache_key = None;
+            }
             if changes.len() > 1024 {
                 let mut pen_strokes = 0usize;
                 let mut pen_pts = 0usize;
@@ -751,19 +791,32 @@ impl Renderer {
             bytemuck::bytes_of(&image_uniforms),
         );
 
-        // Viewport culling via the document R-tree.
+        // Viewport culling via the document R-tree (cached when camera & doc are unchanged,
+        // making 165-240Hz live pen drawing and hover frames near-0ms even on 50k+ stroke maps).
         let mut lists = DrawLists::default();
         let view = Aabb::from_corners(cam.screen_to_world(DVec2::ZERO), cam.screen_to_world(cam.viewport))
             .expand(2.0 / cam.zoom);
         let doc_bounds = scene.doc.bounds();
+        let cull_key = CullCacheKey::from_scene(cam, scene.doc.revision(), self.render_origin);
         let visible_strokes;
         if doc_bounds.is_empty() {
             visible_strokes = 0;
+            self.cull_cache_key = None;
+        } else if scene.hidden_ids.is_empty() && self.cull_cache_key == Some(cull_key) {
+            visible_strokes = self.cached_visible_strokes + scene.preview_strokes.len();
+            lists.pen.extend_from_slice(&self.cached_pen_ranges);
+            lists.highlight.extend_from_slice(&self.cached_hl_ranges);
         } else if scene.hidden_ids.is_empty() && view.contains(&doc_bounds) {
             // Whole map on screen: skip the query, draw each layer in one call.
-            visible_strokes = scene.doc.len();
+            visible_strokes = scene.doc.len() + scene.preview_strokes.len();
             lists.pen.extend(self.ink_pen.full_range());
             lists.highlight.extend(self.ink_highlight.full_range());
+            self.cached_pen_ranges.clear();
+            self.cached_pen_ranges.extend_from_slice(&lists.pen);
+            self.cached_hl_ranges.clear();
+            self.cached_hl_ranges.extend_from_slice(&lists.highlight);
+            self.cached_visible_strokes = scene.doc.len();
+            self.cull_cache_key = Some(cull_key);
         } else {
             let mut ids = std::mem::take(&mut self.visible_scratch);
             scene.doc.query_visible(view, &mut ids);
@@ -782,9 +835,24 @@ impl Renderer {
                 }
             }
             visible_strokes = count + scene.preview_strokes.len();
-            merge_ranges_into(&mut self.pen_ranges_scratch, &mut lists.pen);
-            merge_ranges_into(&mut self.hl_ranges_scratch, &mut lists.highlight);
+            // When any strokes are hidden (active lasso transform or eraser drag), never bridge
+            // across non-adjacent GPU ranges or hidden strokes in the gap would still be drawn.
+            let merge_gap = if scene.hidden_ids.is_empty() {
+                MERGE_GAP
+            } else {
+                1
+            };
+            merge_ranges_with_gap(&mut self.pen_ranges_scratch, merge_gap, &mut lists.pen);
+            merge_ranges_with_gap(&mut self.hl_ranges_scratch, merge_gap, &mut lists.highlight);
             self.visible_scratch = ids;
+            if scene.hidden_ids.is_empty() {
+                self.cached_pen_ranges.clear();
+                self.cached_pen_ranges.extend_from_slice(&lists.pen);
+                self.cached_hl_ranges.clear();
+                self.cached_hl_ranges.extend_from_slice(&lists.highlight);
+                self.cached_visible_strokes = count;
+                self.cull_cache_key = Some(cull_key);
+            }
         }
 
         // Live (in-progress) stroke + transform / slice-eraser preview strokes.

@@ -636,6 +636,7 @@ dependencies = [
  "png",
  "pollster",
  "rstar",
+ "rustc-hash 2.1.3",
  "wgpu",
  "windows",
  "windows-core",

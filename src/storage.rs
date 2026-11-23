@@ -1213,7 +1213,8 @@ pub struct AutoSaveWorker {
 }
 
 impl AutoSaveWorker {
-    pub fn spawn() -> Self {
+    /// Notifies the event loop after publishing each success or failure, so it can sleep between saves.
+    pub fn spawn(on_result: impl Fn() + Send + 'static) -> Self {
         let (tx, job_rx) = mpsc::channel::<WorkerMsg>();
         let (out_tx, rx) = mpsc::channel::<SaveOutcome>();
 
@@ -1252,6 +1253,7 @@ impl AutoSaveWorker {
                                             revision,
                                             result,
                                         });
+                                        on_result();
                                         path = p2;
                                         snapshot = s2;
                                         revision = r2;
@@ -1272,6 +1274,7 @@ impl AutoSaveWorker {
                                 revision,
                                 result,
                             });
+                            on_result();
                             if let Some(ack) = pending_flush {
                                 let _ = ack.send(());
                             }
@@ -1764,9 +1767,15 @@ mod tests {
         let cam = Camera::new(1280, 720);
         let snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::Charcoal, true, 0);
 
-        let worker = AutoSaveWorker::spawn();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let worker = AutoSaveWorker::spawn(move || {
+            let _ = wake_tx.send(());
+        });
         worker.enqueue(path.clone(), snap, 1);
         worker.flush_blocking();
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         let outcomes = worker.poll_results();
         assert_eq!(outcomes.len(), 1);
         assert!(outcomes[0].result.is_ok());
@@ -1775,6 +1784,34 @@ mod tests {
         assert_eq!(loaded.doc.len(), 1);
         assert_eq!(loaded.meta.canvas_bg, CanvasBg::Charcoal);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_autosave_failure_wakes_the_event_loop() {
+        let dir = temp_dir("autosave_wakeup_failure");
+        let blocker = dir.join("not_a_directory");
+        fs::write(&blocker, b"block canvas creation").unwrap();
+        let path = blocker.join("Auto.etch");
+        let snap = EtchSnapshot::capture(
+            &Document::new(),
+            &Camera::new(1280, 720),
+            CanvasBg::Charcoal,
+            true,
+            0,
+        );
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let worker = AutoSaveWorker::spawn(move || {
+            let _ = wake_tx.send(());
+        });
+        worker.enqueue(path, snap, 1);
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let outcomes = worker.poll_results();
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].result.is_err());
+        drop(worker);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -12,6 +12,8 @@
 //!   automatically fall back to `ptPixelLocation` when it fails.
 //! - Non-pen events (mouse, touch, keyboard) pass untouched to `winit`.
 
+use crate::app::AppEvent;
+
 #[cfg(not(windows))]
 use winit::event_loop::EventLoopProxy;
 #[cfg(not(windows))]
@@ -41,7 +43,7 @@ pub struct PenEvent {
 }
 
 #[cfg(not(windows))]
-pub fn install(_window: &Window, _proxy: EventLoopProxy<PenEvent>) {}
+pub fn install(_window: &Window, _proxy: EventLoopProxy<AppEvent>) {}
 
 #[cfg(windows)]
 pub use imp::install;
@@ -70,17 +72,17 @@ mod imp {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
 
-    use super::{PenEvent, PenPhase};
+    use super::{AppEvent, PenEvent, PenPhase};
 
     struct HookState {
         orig_proc: WNDPROC,
-        proxy: EventLoopProxy<PenEvent>,
+        proxy: EventLoopProxy<AppEvent>,
     }
 
     // Etch has a single main window; OnceLock gives lock-free reads inside WndProc.
     static HOOK: OnceLock<HookState> = OnceLock::new();
 
-    pub fn install(window: &Window, proxy: EventLoopProxy<PenEvent>) {
+    pub fn install(window: &Window, proxy: EventLoopProxy<AppEvent>) {
         let Ok(handle) = window.window_handle() else {
             return;
         };
@@ -154,7 +156,12 @@ mod imp {
         }
     }
 
-    fn handle_pen_message(hwnd: HWND, msg: u32, wparam: WPARAM, proxy: &EventLoopProxy<PenEvent>) -> bool {
+    fn handle_pen_message(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        proxy: &EventLoopProxy<AppEvent>,
+    ) -> bool {
         let pointer_id = (wparam & 0xFFFF) as u32;
         let mut info = MaybeUninit::<POINTER_INFO>::uninit();
         if unsafe { GetPointerInfo(pointer_id, info.as_mut_ptr()) } == 0 {
@@ -194,14 +201,14 @@ mod imp {
                         } else {
                             1.0
                         };
-                        let _ = proxy.send_event(PenEvent {
+                        let _ = proxy.send_event(AppEvent::Pen(PenEvent {
                             id: pointer_id,
                             phase: classify_phase(msg, flags, is_latest),
                             x,
                             y,
                             pressure,
                             barrel: (flags & POINTER_FLAG_SECONDBUTTON) != 0,
-                        });
+                        }));
                     }
                 }
                 return true;
@@ -224,14 +231,14 @@ mod imp {
 
         if let Some((x, y)) = pointer_to_client(hwnd, &pinfo) {
             let flags = pinfo.pointerFlags;
-            let _ = proxy.send_event(PenEvent {
+            let _ = proxy.send_event(AppEvent::Pen(PenEvent {
                 id: pointer_id,
                 phase: classify_phase(msg, flags, true),
                 x,
                 y,
                 pressure,
                 barrel: (flags & POINTER_FLAG_SECONDBUTTON) != 0,
-            });
+            }));
         }
         true
     }

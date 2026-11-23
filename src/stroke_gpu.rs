@@ -6,11 +6,11 @@
 //! Visible strokes are drawn as a handful of merged instance ranges, so even 100k strokes cost
 //! only a few draw calls.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
+use rustc_hash::FxHashMap;
 
 use crate::ink::{InkKind, Stroke};
 
@@ -25,7 +25,7 @@ pub struct GpuPoint {
 const POINT_SIZE: u64 = std::mem::size_of::<GpuPoint>() as u64;
 const MIN_CAPACITY: usize = 4096;
 /// Gaps (in points) between visible ranges that are cheaper to draw through than to split.
-const MERGE_GAP: u32 = 512;
+pub const MERGE_GAP: u32 = 512;
 
 pub fn pack_color(c: [u8; 4]) -> u32 {
     u32::from_le_bytes(c)
@@ -79,12 +79,23 @@ pub fn merge_ranges(mut ranges: Vec<Range<u32>>) -> Vec<Range<u32>> {
 }
 
 /// Sorts `ranges` in-place and appends merged ranges into `out` (reusing both buffers).
+#[allow(dead_code)]
 pub fn merge_ranges_into(ranges: &mut [Range<u32>], out: &mut Vec<Range<u32>>) {
+    merge_ranges_with_gap(ranges, MERGE_GAP, out);
+}
+
+/// Sorts `ranges` in-place and merges ranges separated by at most `max_gap` points.
+///
+/// Pass `max_gap = 1` whenever `hidden_ids` is non-empty: adjacent strokes in the GPU buffer are
+/// separated by a single negative-radius terminator point (skipped by the vertex shader), whereas
+/// any hidden stroke occupies at least 2 points, so `max_gap = 1` coalesces contiguous visible
+/// strokes while **never** bridging over a hidden stroke.
+pub fn merge_ranges_with_gap(ranges: &mut [Range<u32>], max_gap: u32, out: &mut Vec<Range<u32>>) {
     out.clear();
     ranges.sort_unstable_by_key(|r| r.start);
     for r in ranges.iter() {
         if let Some(last) = out.last_mut()
-            && r.start <= last.end + MERGE_GAP
+            && r.start <= last.end + max_gap
         {
             last.end = last.end.max(r.end);
             continue;
@@ -97,7 +108,7 @@ pub struct InkBuffer {
     label: &'static str,
     cpu: Vec<GpuPoint>,
     /// stroke id → (first point, point count)
-    ranges: HashMap<u64, (u32, u32)>,
+    ranges: FxHashMap<u64, (u32, u32)>,
     dead_points: usize,
     buffer: wgpu::Buffer,
     capacity: usize,
@@ -120,7 +131,7 @@ impl InkBuffer {
         Self {
             label,
             cpu: Vec::new(),
-            ranges: HashMap::new(),
+            ranges: FxHashMap::default(),
             dead_points: 0,
             buffer,
             capacity,
@@ -350,5 +361,20 @@ mod tests {
     fn merge_ranges_coalesces_nearby() {
         let merged = merge_ranges(vec![2000..2010, 0..10, 20..30, 100_000..100_005]);
         assert_eq!(merged, vec![0..30, 2000..2010, 100_000..100_005]);
+    }
+
+    #[test]
+    fn merge_ranges_exact_never_bridges_hidden_stroke() {
+        // Adjacent strokes: A=[0,1] (seg 0..1), B=[2,3] (seg 2..3), C=[4,5] (seg 4..5).
+        // With B hidden, A and C must NOT merge (gap is 3 > 1).
+        let mut ranges = vec![0..1, 4..5];
+        let mut out = Vec::new();
+        merge_ranges_with_gap(&mut ranges, 1, &mut out);
+        assert_eq!(out, vec![0..1, 4..5]);
+
+        // Contiguous visible strokes A and B (separated only by A's 1 terminator point) DO merge.
+        let mut adj = vec![2..3, 0..1];
+        merge_ranges_with_gap(&mut adj, 1, &mut out);
+        assert_eq!(out, vec![0..3]);
     }
 }
