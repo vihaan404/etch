@@ -182,6 +182,7 @@ impl Default for UiState {
 
 #[derive(Debug, Clone, Copy)]
 pub enum UiAction {
+    SetMaxFps(crate::storage::MaxFps),
     SetPaletteCollapsed(bool),
     ToggleToolsExpanded,
     ToggleColorsExpanded,

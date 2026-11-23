@@ -34,10 +34,11 @@ use crate::selection::{
 };
 use crate::shapes::{ShapeBuilder, ShapeKind, build_shape_points};
 use crate::storage::{
-    AutoSaveWorker, EtchSnapshot, LibraryState, SortMode, create_folder, create_new_canvas,
+    AutoSaveWorker, EtchSnapshot, LibraryState, MaxFps, SortMode, create_folder, create_new_canvas,
     default_library_root, delete_canvas, delete_folder, duplicate_canvas, ensure_library_root,
-    list_canvases, list_folders, load_etch, load_library_state, move_canvas, rename_canvas,
-    rename_folder, sanitize_name, save_etch_atomic, save_library_state, unix_now_secs,
+    list_canvases, list_folders, load_etch, load_library_state, load_max_fps, move_canvas,
+    rename_canvas, rename_folder, sanitize_name, save_etch_atomic, save_library_state,
+    save_max_fps, unix_now_secs,
 };
 use crate::ui::color_wheel::{PICKER_WIDTH, show_color_picker};
 use crate::ui::compact_palette::{
@@ -167,6 +168,8 @@ pub struct EtchApp {
     window_occluded: bool,
     window_size: (u32, u32),
     repaint_deadline: Option<Instant>,
+    max_fps: MaxFps,
+    deferred_frame_deadline: Option<Instant>,
 
     camera: Camera,
     scale_factor: f64,
@@ -277,6 +280,8 @@ impl EtchApp {
             window_occluded: false,
             window_size: (0, 0),
             repaint_deadline: None,
+            max_fps: load_max_fps(&library_root),
+            deferred_frame_deadline: None,
             camera: Camera::new(1440, 900),
             scale_factor: 1.0,
             doc: Document::new(),
@@ -590,7 +595,8 @@ impl EtchApp {
     }
 
     fn request_redraw(&self) {
-        if self.can_draw()
+        if self.deferred_frame_deadline.is_none()
+            && self.can_draw()
             && let Some(window) = &self.window
         {
             window.request_redraw();
@@ -609,6 +615,7 @@ impl EtchApp {
 
     fn suspend_rendering(&mut self) {
         self.repaint_deadline = None;
+        self.deferred_frame_deadline = None;
         self.reset_touchpad_gestures();
     }
 
@@ -1107,6 +1114,13 @@ impl EtchApp {
 
     fn apply_ui_action(&mut self, action: UiAction) {
         match action {
+            UiAction::SetMaxFps(limit) => {
+                self.max_fps = limit;
+                if let Err(err) = save_max_fps(&self.library_root, limit) {
+                    self.set_toast(format!("Could not save Max FPS: {err}"));
+                }
+                self.request_redraw();
+            }
             UiAction::SetPaletteCollapsed(c) => {
                 self.ui.palette_collapsed = c;
                 self.request_redraw();
@@ -1921,6 +1935,7 @@ impl EtchApp {
             tools_expanded: self.ui.tools_expanded,
             colors_expanded: self.ui.colors_expanded,
             is_fullscreen,
+            max_fps: self.max_fps,
             canvas_title: &canvas_title,
             can_rename_title: self.active_canvas_path.is_some(),
             tool: self.tool,
@@ -4351,6 +4366,15 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                     self.suspend_rendering();
                     return;
                 }
+                let now = Instant::now();
+                if let Some(deadline) =
+                    frame_limit_deadline(self.max_fps, self.last_frame_instant, now)
+                {
+                    // Keep one pending redraw while input events continue to update the app.
+                    self.deferred_frame_deadline = Some(deadline);
+                    return;
+                }
+                self.deferred_frame_deadline = None;
                 self.repaint_deadline = None;
                 if let Some(deadline) = self.wheel_transform_deadline
                     && Instant::now() >= deadline
@@ -4373,7 +4397,6 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                     }
                 }
 
-                let now = Instant::now();
                 let dt_ms = now.duration_since(self.last_frame_instant).as_secs_f64() * 1000.0;
                 self.last_frame_instant = now;
                 // Only update EMA during active frames (ignore long idle gaps).
@@ -4404,17 +4427,29 @@ impl ApplicationHandler<AppEvent> for EtchApp {
         }
         if !self.can_draw() {
             self.suspend_rendering();
-        } else if self
-            .repaint_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            self.repaint_deadline = None;
-            self.request_redraw();
+        } else {
+            let now = Instant::now();
+            let frame_due = self
+                .deferred_frame_deadline
+                .is_some_and(|deadline| now >= deadline);
+            let repaint_due = self
+                .repaint_deadline
+                .is_some_and(|deadline| now >= deadline);
+            if frame_due {
+                self.deferred_frame_deadline = None;
+            }
+            if repaint_due {
+                self.repaint_deadline = None;
+            }
+            if frame_due || repaint_due {
+                self.request_redraw();
+            }
         }
         let next_deadline = [
             self.tick_autosave(),
             self.wheel_transform_deadline,
             self.repaint_deadline,
+            self.deferred_frame_deadline,
         ]
         .into_iter()
         .flatten()
@@ -4425,6 +4460,12 @@ impl ApplicationHandler<AppEvent> for EtchApp {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
+}
+
+fn frame_limit_deadline(limit: MaxFps, last_frame: Instant, now: Instant) -> Option<Instant> {
+    let fps = limit.fps()?;
+    let deadline = last_frame + Duration::from_secs_f64(1.0 / f64::from(fps));
+    (now < deadline).then_some(deadline)
 }
 
 fn frame_is_drawable(occluded: bool, minimized: bool, size: (u32, u32)) -> bool {
@@ -4478,6 +4519,27 @@ mod scheduling_tests {
             Some(now + Duration::from_secs(1))
         );
         assert_eq!(repaint_deadline(now, Duration::MAX), None);
+    }
+
+    #[test]
+    fn capped_frames_wait_until_their_next_interval() {
+        let last_frame = Instant::now();
+        assert_eq!(
+            frame_limit_deadline(MaxFps::MatchDisplay, last_frame, last_frame),
+            None
+        );
+        for (limit, interval_ns) in [
+            (MaxFps::Fps120, 8_333_333),
+            (MaxFps::Fps100, 10_000_000),
+            (MaxFps::Fps60, 16_666_667),
+        ] {
+            let deadline = last_frame + Duration::from_nanos(interval_ns);
+            assert_eq!(
+                frame_limit_deadline(limit, last_frame, deadline - Duration::from_nanos(1)),
+                Some(deadline),
+            );
+            assert_eq!(frame_limit_deadline(limit, last_frame, deadline), None);
+        }
     }
 
     #[test]

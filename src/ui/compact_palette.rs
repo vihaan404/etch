@@ -17,6 +17,7 @@ use crate::eraser::EraserMode;
 use crate::ink::InkKind;
 use crate::selection::{LassoHitMode, LassoMode};
 use crate::shapes::ShapeKind;
+use crate::storage::MaxFps;
 
 use super::icons::{ToolIcon, draw_icon};
 use super::presets::{
@@ -69,6 +70,7 @@ pub struct CompactPaletteView<'a> {
     pub tools_expanded: bool,
     pub colors_expanded: bool,
     pub is_fullscreen: bool,
+    pub max_fps: MaxFps,
     pub canvas_title: &'a str,
     pub can_rename_title: bool,
     pub tool: ActiveToolKind,
@@ -95,6 +97,15 @@ enum SegContent<'a> {
     Icon(ToolIcon),
     Text(&'a str, f32),
     BgDot([u8; 3]),
+}
+
+fn max_fps_label(limit: MaxFps) -> &'static str {
+    match limit {
+        MaxFps::MatchDisplay => "Match display",
+        MaxFps::Fps120 => "120 FPS",
+        MaxFps::Fps100 => "100 FPS",
+        MaxFps::Fps60 => "60 FPS",
+    }
 }
 
 struct SegSpec<'a> {
@@ -139,6 +150,24 @@ pub fn show_compact_palette(
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+
+                ui.label("Max FPS");
+                let mut max_fps = view.max_fps;
+                let selector = egui::ComboBox::from_id_salt("max_fps")
+                    .selected_text(max_fps_label(max_fps))
+                    .width(112.0)
+                    .show_ui(ui, |ui| {
+                        for limit in MaxFps::OPTIONS {
+                            ui.selectable_value(&mut max_fps, limit, max_fps_label(limit));
+                        }
+                    });
+                let changed = max_fps != view.max_fps;
+                if selector.response.clicked() || changed {
+                    selector.response.surrender_focus();
+                }
+                if changed {
+                    action = Some(UiAction::SetMaxFps(max_fps));
+                }
 
                 let bg_tip = format!("Canvas background: {} (B)", view.canvas_bg.label());
                 let fs_tip = if view.is_fullscreen {

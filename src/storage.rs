@@ -1623,6 +1623,55 @@ pub fn save_library_state(root: &Path, state: &LibraryState) {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MaxFps {
+    #[default]
+    MatchDisplay,
+    Fps120,
+    Fps100,
+    Fps60,
+}
+
+impl MaxFps {
+    pub const OPTIONS: [Self; 4] = [Self::MatchDisplay, Self::Fps120, Self::Fps100, Self::Fps60];
+
+    pub fn fps(self) -> Option<u32> {
+        match self {
+            Self::MatchDisplay => None,
+            Self::Fps120 => Some(120),
+            Self::Fps100 => Some(100),
+            Self::Fps60 => Some(60),
+        }
+    }
+}
+
+const MAX_FPS_FILE: &str = ".etch_max_fps";
+
+pub fn load_max_fps(root: &Path) -> MaxFps {
+    let Ok(text) = fs::read_to_string(root.join(MAX_FPS_FILE)) else {
+        return MaxFps::default();
+    };
+    let fps = text.trim().parse::<u32>().ok();
+    MaxFps::OPTIONS
+        .into_iter()
+        .find(|limit| limit.fps() == fps)
+        .unwrap_or_default()
+}
+
+pub fn save_max_fps(root: &Path, limit: MaxFps) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    let tmp = root.join(format!("{MAX_FPS_FILE}.{}.tmp", std::process::id()));
+    let value = limit
+        .fps()
+        .map_or_else(|| "display".to_owned(), |fps| fps.to_string());
+    fs::write(&tmp, value)?;
+    let result = fs::rename(&tmp, root.join(MAX_FPS_FILE));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Formats a Unix timestamp as a concise human-readable date (e.g. `21 Nov 2026`).
 pub fn format_unix_date(secs: u64) -> String {
     if secs == 0 {
@@ -1660,6 +1709,24 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn max_fps_persists_each_choice_and_defaults_for_missing_or_invalid_files() {
+        let dir = temp_dir("max_fps");
+        assert_eq!(load_max_fps(&dir), MaxFps::MatchDisplay);
+        for limit in [
+            MaxFps::Fps60,
+            MaxFps::Fps100,
+            MaxFps::Fps120,
+            MaxFps::MatchDisplay,
+        ] {
+            save_max_fps(&dir, limit).unwrap();
+            assert_eq!(load_max_fps(&dir), limit);
+        }
+        fs::write(dir.join(MAX_FPS_FILE), "165").unwrap();
+        assert_eq!(load_max_fps(&dir), MaxFps::MatchDisplay);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
