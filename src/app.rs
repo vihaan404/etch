@@ -609,12 +609,20 @@ impl EtchApp {
 
     fn suspend_rendering(&mut self) {
         self.repaint_deadline = None;
+        self.reset_touchpad_gestures();
+    }
+
+    fn reset_touchpad_gestures(&mut self) {
         if let Some(raw_tp) = &mut self.raw_touchpad {
             raw_tp.reset();
         }
         if let Some(tp) = &mut self.touchpad {
             tp.reset();
         }
+    }
+
+    fn canvas_accepts_touchpad_gestures(&self) -> bool {
+        self.view == AppView::Canvas && self.export_modal.is_none()
     }
 
     fn begin_stroke(&mut self, cursor: DVec2) {
@@ -1595,6 +1603,7 @@ impl EtchApp {
 
     fn open_export_modal(&mut self) {
         self.commit_wheel_transform_if_any();
+        self.reset_touchpad_gestures();
         let default_scope = if self.selection.is_empty() {
             ExportScope::FullCanvas
         } else {
@@ -1618,6 +1627,13 @@ impl EtchApp {
         });
         self.update_cursor_icon();
         self.request_redraw();
+    }
+
+    fn close_export_modal(&mut self) {
+        // Discard any touchpad input that arrived while the dialog was open.
+        self.reset_touchpad_gestures();
+        self.export_modal = None;
+        self.update_cursor_icon();
     }
 
     fn exports_dir(&self) -> PathBuf {
@@ -1792,7 +1808,9 @@ impl EtchApp {
                         let dest = self.exports_dir().join(format!("{}.png", sanitize_name(stem)));
                         if let Some(renderer) = &mut self.renderer {
                             let bounds = loaded.doc.bounds();
-                            match renderer.export_canvas_png(
+                            // The gallery canvas uses a different document's GPU buffers.
+                            renderer.reset_document();
+                            let result = renderer.export_canvas_png(
                                 &dest,
                                 &mut loaded.doc,
                                 bounds,
@@ -1800,14 +1818,11 @@ impl EtchApp {
                                 false,
                                 2.0,
                                 None,
-                            ) {
+                            );
+                            // The active canvas must rebuild its GPU buffers even if writing the PNG fails.
+                            renderer.reset_document();
+                            match result {
                                 Ok((w, h)) => {
-                                    // Reset GPU buffer so active canvas re-syncs cleanly.
-                                    renderer.reset_document();
-                                    self.doc = Document::from_parts(
-                                        self.doc.strokes().cloned().collect(),
-                                        self.doc.images().cloned().collect(),
-                                    );
                                     self.set_toast(format!(
                                         "Exported {}.png ({w}×{h} px)",
                                         sanitize_name(stem)
@@ -2886,8 +2901,7 @@ impl EtchApp {
             self.pending_export_request = Some((dest, modal.scope, modal.scale, modal.include_grid));
         }
         if close {
-            self.export_modal = None;
-            self.update_cursor_icon();
+            self.close_export_modal();
         } else {
             self.export_modal = Some(modal);
         }
@@ -3597,12 +3611,7 @@ impl ApplicationHandler<AppEvent> for EtchApp {
             WindowEvent::Focused(false) => {
                 // Never leave a half-drawn stroke, drag, stuck spring-pan, or touchpad gesture when alt-tabbing away.
                 self.end_primary_action(None, true);
-                if let Some(raw_tp) = &mut self.raw_touchpad {
-                    raw_tp.reset();
-                }
-                if let Some(tp) = &mut self.touchpad {
-                    tp.reset();
-                }
+                self.reset_touchpad_gestures();
                 self.active_touch_id = None;
                 self.pen_down_on_ui = false;
                 self.space_held = false;
@@ -3680,8 +3689,7 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                         && !event.repeat
                         && resolve_key_code(&event) == Some(KeyCode::Escape)
                     {
-                        self.export_modal = None;
-                        self.update_cursor_icon();
+                        self.close_export_modal();
                         self.request_redraw();
                     }
                     return;
@@ -4349,7 +4357,7 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                 {
                     self.commit_wheel_transform_if_any();
                 }
-                if self.view == AppView::Canvas && self.export_modal.is_none() {
+                if self.canvas_accepts_touchpad_gestures() {
                     let locked_zoom = self.zoom_locked.then_some(self.camera.zoom);
                     // Pump Raw HID Precision Touchpad (works even while Huion pen hovers or draws!).
                     if let Some(raw_tp) = &mut self.raw_touchpad {
@@ -4380,7 +4388,7 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                 // Keep animating smoothly while a touchpad gesture or its inertia tail is active.
                 let dm_active = self.touchpad.as_ref().is_some_and(|tp| tp.is_active());
                 let raw_active = self.raw_touchpad.as_ref().is_some_and(|rt| rt.is_animating());
-                if self.view == AppView::Canvas && (dm_active || raw_active) {
+                if self.canvas_accepts_touchpad_gestures() && (dm_active || raw_active) {
                     self.request_redraw();
                 }
             }

@@ -215,6 +215,7 @@ pub struct Renderer {
     ink_live_pen: InkBuffer,
     ink_live_highlight: InkBuffer,
     render_origin: DVec2,
+    document_needs_rebuild: bool,
     visible_scratch: Vec<u64>,
     pen_ranges_scratch: Vec<Range<u32>>,
     hl_ranges_scratch: Vec<Range<u32>>,
@@ -595,6 +596,7 @@ impl Renderer {
             ink_live_pen,
             ink_live_highlight,
             render_origin: DVec2::ZERO,
+            document_needs_rebuild: false,
             visible_scratch: Vec::new(),
             pen_ranges_scratch: Vec::new(),
             hl_ranges_scratch: Vec::new(),
@@ -629,7 +631,7 @@ impl Renderer {
         self.stats
     }
 
-    /// Clears all cached GPU ink buffers and image textures so a newly loaded document uploads cleanly from scratch.
+    /// Clears the GPU caches and forces the next document sync to upload all ink.
     pub fn reset_document(&mut self) {
         self.ink_pen.reset_and_shrink(&self.device, &self.points_layout);
         self.ink_highlight
@@ -638,6 +640,7 @@ impl Renderer {
         self.ink_live_highlight.clear();
         self.image_cache.clear();
         self.render_origin = DVec2::ZERO;
+        self.document_needs_rebuild = true;
         self.cull_cache_key = None;
         self.cached_pen_ranges.clear();
         self.cached_hl_ranges.clear();
@@ -668,9 +671,12 @@ impl Renderer {
     /// Applies document changes to the GPU ink caches (images upload lazily in `prepare`).
     pub fn sync_document(&mut self, doc: &mut Document, camera: &Camera) {
         let drift = (camera.center - self.render_origin).abs().max_element();
-        if drift > REBASE_DISTANCE {
+        if self.document_needs_rebuild || drift > REBASE_DISTANCE {
+            self.document_needs_rebuild = false;
             self.cull_cache_key = None;
-            self.render_origin = camera.center.round();
+            if drift > REBASE_DISTANCE {
+                self.render_origin = camera.center.round();
+            }
             self.ink_pen.clear();
             self.ink_highlight.clear();
             if doc.len() > 1024 {
