@@ -56,32 +56,44 @@ impl DmTransform {
 /// pan), and remains jump-free even if `camera.zoom` hits `MIN_ZOOM` or `MAX_ZOOM`.
 #[allow(dead_code)]
 pub fn apply_dm_delta(camera: &mut Camera, prev: DmTransform, cur: DmTransform) -> bool {
-    apply_dm_delta_with_zoom(camera, prev, cur, true)
+    apply_dm_delta_with_zoom(camera, prev, cur, DVec2::ZERO, true)
 }
 
 /// Applies the incremental DirectManipulation delta to `camera`. When `allow_zoom` is `false`,
-/// zoom is suppressed before `camera.zoom_at` can mutate `camera.center`.
+/// zoom and its scale-induced translation around `anchor` are suppressed so a stationary
+/// off-origin pinch neither zooms nor moves `camera.center`, while simultaneous panning still works.
 pub fn apply_dm_delta_with_zoom(
     camera: &mut Camera,
     prev: DmTransform,
     cur: DmTransform,
+    anchor: DVec2,
     allow_zoom: bool,
 ) -> bool {
-    let raw_d_scale = if allow_zoom {
-        cur.scale / prev.scale.max(1e-6)
-    } else {
-        1.0
-    };
-    let raw_d_tx = cur.tx - prev.tx * raw_d_scale;
-    let raw_d_ty = cur.ty - prev.ty * raw_d_scale;
+    let dm_d_scale = cur.scale / prev.scale.max(1e-6);
+    if !allow_zoom {
+        // Under DirectManipulation, screen point `anchor` maps from `anchor` to
+        // `dm_d_scale * anchor + (cur.T - dm_d_scale * prev.T)`.
+        // Its net pan displacement is `(cur.T - dm_d_scale * prev.T) + (dm_d_scale - 1) * anchor`,
+        // which cancels the scale-induced translation around `anchor` while preserving true pan.
+        let pan_x = (cur.tx - prev.tx * dm_d_scale) + (dm_d_scale - 1.0) * anchor.x;
+        let pan_y = (cur.ty - prev.ty * dm_d_scale) + (dm_d_scale - 1.0) * anchor.y;
+        if pan_x.abs() < 1e-4 && pan_y.abs() < 1e-4 {
+            return false;
+        }
+        camera.pan_by_screen_delta(DVec2::new(pan_x, pan_y));
+        return true;
+    }
 
-    if (raw_d_scale - 1.0).abs() < 1e-6 && raw_d_tx.abs() < 1e-4 && raw_d_ty.abs() < 1e-4 {
+    let raw_d_tx = cur.tx - prev.tx * dm_d_scale;
+    let raw_d_ty = cur.ty - prev.ty * dm_d_scale;
+
+    if (dm_d_scale - 1.0).abs() < 1e-6 && raw_d_tx.abs() < 1e-4 && raw_d_ty.abs() < 1e-4 {
         return false;
     }
 
     let old_zoom = camera.zoom;
-    if allow_zoom && (raw_d_scale - 1.0).abs() >= 1e-6 {
-        camera.zoom_at(DVec2::ZERO, raw_d_scale);
+    if (dm_d_scale - 1.0).abs() >= 1e-6 {
+        camera.zoom_at(DVec2::ZERO, dm_d_scale);
     }
     let actual_d_scale = camera.zoom / old_zoom;
 
@@ -96,6 +108,7 @@ pub fn apply_dm_delta_with_zoom(
 
 #[cfg(not(windows))]
 mod imp {
+    use glam::DVec2;
     use crate::camera::Camera;
     use winit::window::Window;
 
@@ -106,7 +119,7 @@ mod imp {
             None
         }
         pub fn resize(&mut self, _width: u32, _height: u32) {}
-        pub fn update(&mut self, _camera: &mut Camera, _allow_zoom: bool) -> bool {
+        pub fn update(&mut self, _camera: &mut Camera, _anchor: DVec2, _allow_zoom: bool) -> bool {
             false
         }
         pub fn is_active(&self) -> bool {
@@ -144,6 +157,7 @@ mod imp {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
 
+    use glam::DVec2;
     use super::{DmTransform, apply_dm_delta_with_zoom};
     use crate::camera::Camera;
 
@@ -369,7 +383,7 @@ mod imp {
 
         /// Pumps DirectManipulation for the current frame and applies any 2D pan/zoom delta
         /// directly to `camera`. Returns `true` if the camera moved.
-        pub fn update(&mut self, camera: &mut Camera, allow_zoom: bool) -> bool {
+        pub fn update(&mut self, camera: &mut Camera, anchor: DVec2, allow_zoom: bool) -> bool {
             let had_contact = CONTACT_PENDING.swap(false, Ordering::AcqRel);
             if !had_contact && !self.state.borrow().active && !self.state.borrow().needs_reset {
                 return false;
@@ -387,7 +401,7 @@ mod imp {
                     let prev = st.last_transform;
                     let cur = st.latest_transform;
                     st.last_transform = cur;
-                    moved = apply_dm_delta_with_zoom(camera, prev, cur, allow_zoom);
+                    moved = apply_dm_delta_with_zoom(camera, prev, cur, anchor, allow_zoom);
                 }
                 let r = st.needs_reset;
                 st.needs_reset = false;
@@ -572,8 +586,52 @@ mod tests {
             tx: 0.0,
             ty: 0.0,
         };
-        assert!(!apply_dm_delta_with_zoom(&mut cam, prev, cur, false));
+        assert!(!apply_dm_delta_with_zoom(&mut cam, prev, cur, DVec2::ZERO, false));
         assert_eq!(cam.zoom, 1.25);
         assert_eq!(cam.center, DVec2::new(100.0, 200.0));
+    }
+
+    #[test]
+    fn dm_zoom_locked_off_origin_stationary_pinch_keeps_center_fixed() {
+        let mut cam = Camera::new(1440, 900);
+        cam.center = DVec2::new(300.0, -150.0);
+        cam.zoom = 0.8;
+
+        // Stationary pinch around off-origin anchor A = (900, 350) produces nonzero (tx, ty) = (1 - S) * A.
+        let anchor = DVec2::new(900.0, 350.0);
+        let s1 = 1.35;
+        let f1 = DmTransform {
+            scale: s1,
+            tx: (1.0 - s1) * anchor.x,
+            ty: (1.0 - s1) * anchor.y,
+        };
+        assert!(!apply_dm_delta_with_zoom(&mut cam, DmTransform::IDENTITY, f1, anchor, false));
+        assert_eq!(cam.zoom, 0.8);
+        assert_eq!(cam.center, DVec2::new(300.0, -150.0));
+
+        // Second frame of the same stationary pinch (S1 -> S2) must also keep center fixed.
+        let s2 = 1.75;
+        let f2 = DmTransform {
+            scale: s2,
+            tx: (1.0 - s2) * anchor.x,
+            ty: (1.0 - s2) * anchor.y,
+        };
+        assert!(!apply_dm_delta_with_zoom(&mut cam, f1, f2, anchor, false));
+        assert_eq!(cam.zoom, 0.8);
+        assert_eq!(cam.center, DVec2::new(300.0, -150.0));
+
+        // Simultaneous pinch + pan (+24, -16) under zoom_locked still pans by exact (+24, -16) without zooming.
+        let s3 = 2.0;
+        let dm_d_scale = s3 / s2;
+        let pan = DVec2::new(24.0, -16.0);
+        let f3 = DmTransform {
+            scale: s3,
+            tx: f2.tx * dm_d_scale + (1.0 - dm_d_scale) * anchor.x + pan.x,
+            ty: f2.ty * dm_d_scale + (1.0 - dm_d_scale) * anchor.y + pan.y,
+        };
+        assert!(apply_dm_delta_with_zoom(&mut cam, f2, f3, anchor, false));
+        assert_eq!(cam.zoom, 0.8);
+        let expected_center = DVec2::new(300.0, -150.0) - pan / 0.8;
+        assert!((cam.center - expected_center).length() < 1e-9);
     }
 }

@@ -51,11 +51,41 @@ const MAX_META_LEN: usize = 64 * 1024;
 const MAX_THUMB_LEN: usize = 16 * 1024 * 1024;
 const MAX_ASSET_COUNT: usize = 100_000;
 const MAX_ASSET_PNG_LEN: usize = 128 * 1024 * 1024;
+const MAX_TOTAL_DECODED_IMAGE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_IMAGE_COUNT: usize = 200_000;
 const MAX_STROKE_COUNT: usize = 5_000_000;
 const MAX_POINTS_PER_STROKE: usize = 2_000_000;
 const MAX_TOTAL_POINTS: usize = 25_000_000;
 const MAX_DECOMPRESSED_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct EtchLimits {
+    max_meta_len: usize,
+    max_thumb_len: usize,
+    max_asset_count: usize,
+    max_asset_png_len: usize,
+    max_total_decoded_image_bytes: usize,
+    max_image_count: usize,
+    max_stroke_count: usize,
+    max_points_per_stroke: usize,
+    max_total_points: usize,
+    max_decompressed_payload_bytes: u64,
+}
+
+impl EtchLimits {
+    const DEFAULT: Self = Self {
+        max_meta_len: MAX_META_LEN,
+        max_thumb_len: MAX_THUMB_LEN,
+        max_asset_count: MAX_ASSET_COUNT,
+        max_asset_png_len: MAX_ASSET_PNG_LEN,
+        max_total_decoded_image_bytes: MAX_TOTAL_DECODED_IMAGE_BYTES,
+        max_image_count: MAX_IMAGE_COUNT,
+        max_stroke_count: MAX_STROKE_COUNT,
+        max_points_per_stroke: MAX_POINTS_PER_STROKE,
+        max_total_points: MAX_TOTAL_POINTS,
+        max_decompressed_payload_bytes: MAX_DECOMPRESSED_PAYLOAD_BYTES,
+    };
+}
 
 const MIN_ASSET_HEADER_BYTES: u64 = 12; // w(4) + h(4) + png_len(4)
 const IMAGE_PLACEMENT_BYTES: u64 = 60; // id(8) + asset_idx(4) + 6 * f64(48)
@@ -339,12 +369,158 @@ fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, S
     Ok(out)
 }
 
+fn png_decoded_rgba_bytes(png_bytes: &[u8]) -> Result<usize, String> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let reader = decoder
+        .read_info()
+        .map_err(|e| format!("Embedded PNG header error: {e}"))?;
+    let info = reader.info();
+    if info.width == 0 || info.height == 0 {
+        return Err("Embedded PNG has zero dimensions".to_owned());
+    }
+    (info.width as usize)
+        .checked_mul(info.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Embedded PNG dimensions overflow RGBA byte size".to_owned())
+}
+
 fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
         .map_err(|e| format!("Embedded PNG decode error: {e}"))?;
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     Ok((w, h, rgba.into_raw()))
+}
+
+fn validate_snapshot_for_write(
+    snapshot: &EtchSnapshot,
+    unique_assets: &[&Arc<ImageData>],
+    meta_len: usize,
+    thumb_len: usize,
+    limits: EtchLimits,
+) -> Result<(), String> {
+    if meta_len > limits.max_meta_len || meta_len > u32::MAX as usize {
+        return Err(format!(
+            "Canvas metadata length {meta_len} exceeds limit {}",
+            limits.max_meta_len
+        ));
+    }
+    if !snapshot.meta.camera_center.is_finite()
+        || !snapshot.meta.camera_zoom.is_finite()
+        || snapshot.meta.camera_zoom <= 0.0
+    {
+        return Err("Canvas metadata has non-finite or invalid camera".to_owned());
+    }
+    if thumb_len > limits.max_thumb_len || thumb_len > u32::MAX as usize {
+        return Err(format!(
+            "Canvas thumbnail length {thumb_len} exceeds limit {}",
+            limits.max_thumb_len
+        ));
+    }
+    if unique_assets.len() > limits.max_asset_count || unique_assets.len() > u32::MAX as usize {
+        return Err(format!(
+            "Canvas image asset count {} exceeds limit {}",
+            unique_assets.len(),
+            limits.max_asset_count
+        ));
+    }
+    let mut total_decoded_image_bytes: usize = 0;
+    for asset in unique_assets {
+        let png_bytes = asset.png_bytes()?;
+        if png_bytes.len() > limits.max_asset_png_len || png_bytes.len() > u32::MAX as usize {
+            return Err(format!(
+                "Image asset PNG length {} exceeds limit {}",
+                png_bytes.len(),
+                limits.max_asset_png_len
+            ));
+        }
+        total_decoded_image_bytes = total_decoded_image_bytes
+            .checked_add(asset.rgba.len())
+            .ok_or_else(|| "Total decoded image memory overflows budget".to_owned())?;
+        if total_decoded_image_bytes > limits.max_total_decoded_image_bytes {
+            return Err(format!(
+                "Total decoded image memory {} exceeds limit {}",
+                total_decoded_image_bytes, limits.max_total_decoded_image_bytes
+            ));
+        }
+    }
+
+    if snapshot.images.len() > limits.max_image_count || snapshot.images.len() > u32::MAX as usize {
+        return Err(format!(
+            "Canvas image placement count {} exceeds limit {}",
+            snapshot.images.len(),
+            limits.max_image_count
+        ));
+    }
+    for img in &snapshot.images {
+        if img.id == u64::MAX {
+            return Err("Image ID u64::MAX is reserved".to_owned());
+        }
+        if !img.center.is_finite() || !img.half_u.is_finite() || !img.half_v.is_finite() {
+            return Err(format!("Image {} contains non-finite transform", img.id));
+        }
+    }
+
+    if snapshot.strokes.len() > limits.max_stroke_count
+        || snapshot.strokes.len() > u32::MAX as usize
+    {
+        return Err(format!(
+            "Canvas stroke count {} exceeds limit {}",
+            snapshot.strokes.len(),
+            limits.max_stroke_count
+        ));
+    }
+    let mut total_points: usize = 0;
+    for stroke in &snapshot.strokes {
+        if stroke.id == u64::MAX {
+            return Err("Stroke ID u64::MAX is reserved".to_owned());
+        }
+        if !stroke.width.is_finite() || stroke.width < 0.0 {
+            return Err(format!("Stroke {} has invalid width", stroke.id));
+        }
+        if stroke.points.is_empty() {
+            return Err(format!("Stroke {} has no points", stroke.id));
+        }
+        if stroke.points.len() > limits.max_points_per_stroke
+            || stroke.points.len() > u32::MAX as usize
+        {
+            return Err(format!(
+                "Stroke {} point count {} exceeds limit {}",
+                stroke.id,
+                stroke.points.len(),
+                limits.max_points_per_stroke
+            ));
+        }
+        total_points = total_points
+            .checked_add(stroke.points.len())
+            .ok_or_else(|| "Total stroke point count overflows budget".to_owned())?;
+        if total_points > limits.max_total_points {
+            return Err(format!(
+                "Total stroke point count {total_points} exceeds limit {}",
+                limits.max_total_points
+            ));
+        }
+        for pt in stroke.points.iter() {
+            if !pt.pos.is_finite() || !pt.pressure.is_finite() {
+                return Err(format!("Stroke {} contains non-finite point data", stroke.id));
+            }
+        }
+    }
+
+    let uncompressed_payload_bytes = 4u64
+        .checked_add((snapshot.images.len() as u64).checked_mul(IMAGE_PLACEMENT_BYTES).ok_or_else(|| "Payload size overflow".to_owned())?)
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add((snapshot.strokes.len() as u64).checked_mul(MIN_STROKE_HEADER_BYTES)?))
+        .and_then(|n| n.checked_add((total_points as u64).checked_mul(STROKE_POINT_BYTES)?))
+        .ok_or_else(|| "Uncompressed payload size overflows budget".to_owned())?;
+    if uncompressed_payload_bytes > limits.max_decompressed_payload_bytes {
+        return Err(format!(
+            "Uncompressed canvas payload {uncompressed_payload_bytes} bytes exceeds limit {}",
+            limits.max_decompressed_payload_bytes
+        ));
+    }
+
+    Ok(())
 }
 
 fn collect_unique_assets(snapshot: &EtchSnapshot) -> (HashMap<u64, u32>, Vec<&Arc<ImageData>>) {
@@ -633,7 +809,14 @@ fn encode_payload_v1(snapshot: &EtchSnapshot) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Compression finish error: {e}"))
 }
 
-fn decode_payload(mut bytes: &[u8]) -> Result<(Vec<Stroke>, Vec<CanvasImage>), String> {
+fn decode_payload(bytes: &[u8]) -> Result<(Vec<Stroke>, Vec<CanvasImage>), String> {
+    decode_payload_with_budget(bytes, MAX_TOTAL_DECODED_IMAGE_BYTES)
+}
+
+fn decode_payload_with_budget(
+    mut bytes: &[u8],
+    max_total_rgba_bytes: usize,
+) -> Result<(Vec<Stroke>, Vec<CanvasImage>), String> {
     let err = |e: std::io::Error| format!("Corrupt .etch payload: {e}");
     let asset_count = read_u32(&mut bytes).map_err(err)? as usize;
     let mut assets: Vec<Arc<ImageData>> = try_alloc_vec(
@@ -642,6 +825,7 @@ fn decode_payload(mut bytes: &[u8]) -> Result<(Vec<Stroke>, Vec<CanvasImage>), S
         Some(bytes.len() as u64 / MIN_ASSET_HEADER_BYTES),
         "v1 image asset",
     )?;
+    let mut total_rgba_bytes: usize = 0;
     for _ in 0..asset_count {
         let _w = read_u32(&mut bytes).map_err(err)?;
         let _h = read_u32(&mut bytes).map_err(err)?;
@@ -656,14 +840,33 @@ fn decode_payload(mut bytes: &[u8]) -> Result<(Vec<Stroke>, Vec<CanvasImage>), S
         }
         let (png_slice, rest) = bytes.split_at(png_len);
         bytes = rest;
+        let expected_rgba_bytes = png_decoded_rgba_bytes(png_slice)?;
+        total_rgba_bytes = total_rgba_bytes
+            .checked_add(expected_rgba_bytes)
+            .ok_or_else(|| "Corrupt .etch file: decoded image memory overflows budget".to_owned())?;
+        if total_rgba_bytes > max_total_rgba_bytes {
+            return Err(format!(
+                "Corrupt .etch file: cumulative decoded image memory {total_rgba_bytes} exceeds cap {max_total_rgba_bytes}"
+            ));
+        }
         let (w, h, rgba) = decode_png_to_rgba(png_slice)?;
+        if rgba.len() != expected_rgba_bytes {
+            return Err("Decoded PNG RGBA length mismatch".to_owned());
+        }
         let data = ImageData::new(w, h, rgba)
             .ok_or_else(|| "Invalid decoded image dimensions".to_owned())?;
         assets.push(Arc::new(data));
     }
 
     let remaining = bytes.len() as u64;
-    decode_doc_placements_and_strokes(&mut bytes, &assets, remaining)
+    let result = decode_doc_placements_and_strokes(&mut bytes, &assets, remaining)?;
+    if !bytes.is_empty() {
+        return Err(format!(
+            "Corrupt .etch v1 payload: {} unexpected trailing bytes",
+            bytes.len()
+        ));
+    }
+    Ok(result)
 }
 
 /// Returns the hidden sibling rolling-backup path for a canvas (e.g. `.DBMS.etch.bak`).
@@ -698,6 +901,37 @@ fn is_recovered_from_backup(path: &Path) -> bool {
 fn clear_recovered_marker(path: &Path) {
     if let Ok(mut guard) = recovered_paths().lock() {
         guard.remove(path);
+    }
+}
+
+fn transfer_recovered_marker(old_path: &Path, new_path: &Path) {
+    if let Ok(mut guard) = recovered_paths().lock()
+        && guard.remove(old_path)
+    {
+        guard.insert(new_path.to_path_buf());
+    }
+}
+
+fn transfer_recovered_markers_under_folder(old_folder: &Path, new_folder: &Path) {
+    if let Ok(mut guard) = recovered_paths().lock() {
+        let moved: Vec<(PathBuf, PathBuf)> = guard
+            .iter()
+            .filter_map(|p| {
+                p.strip_prefix(old_folder)
+                    .ok()
+                    .map(|rel| (p.clone(), new_folder.join(rel)))
+            })
+            .collect();
+        for (old_p, new_p) in moved {
+            guard.remove(&old_p);
+            guard.insert(new_p);
+        }
+    }
+}
+
+fn clear_recovered_markers_under_folder(folder: &Path) {
+    if let Ok(mut guard) = recovered_paths().lock() {
+        guard.retain(|p| !p.starts_with(folder));
     }
 }
 
@@ -795,16 +1029,32 @@ fn rename_with_retry(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
 /// Atomically writes an `.etch` snapshot to `path` (temp file + `sync_all` + rolling `.bak`
 /// preservation + retry-hardened atomic rename).
 pub fn save_etch_atomic(path: &Path, snapshot: &EtchSnapshot) -> Result<(), String> {
+    save_etch_atomic_with_limits(path, snapshot, EtchLimits::DEFAULT)
+}
+
+fn save_etch_atomic_with_limits(
+    path: &Path,
+    snapshot: &EtchSnapshot,
+    limits: EtchLimits,
+) -> Result<(), String> {
+    let meta_bytes = encode_meta(&snapshot.meta);
+    let thumb_png = render_thumbnail_png(snapshot, THUMB_WIDTH, THUMB_HEIGHT)?;
+    let (asset_map, unique_assets) = collect_unique_assets(snapshot);
+    warm_png_caches_parallel(&unique_assets)?;
+    validate_snapshot_for_write(
+        snapshot,
+        &unique_assets,
+        meta_bytes.len(),
+        thumb_png.len(),
+        limits,
+    )?;
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create folder: {e}"))?;
     }
 
-    let meta_bytes = encode_meta(&snapshot.meta);
-    let thumb_png = render_thumbnail_png(snapshot, THUMB_WIDTH, THUMB_HEIGHT)?;
-    let (asset_map, unique_assets) = collect_unique_assets(snapshot);
-    warm_png_caches_parallel(&unique_assets)?;
     let compressed_payload = encode_v2_doc_payload(snapshot, &asset_map)?;
 
     // Write to a sibling temp file in the same directory so rename stays on the same volume.
@@ -920,9 +1170,33 @@ fn read_etch_summary_raw(read_from: &Path, logical_path: &Path) -> Result<EtchSu
 }
 
 fn decode_assets_parallel(raw_assets: Vec<Vec<u8>>) -> Result<Vec<Arc<ImageData>>, String> {
+    decode_assets_parallel_with_budget(raw_assets, MAX_TOTAL_DECODED_IMAGE_BYTES)
+}
+
+fn decode_assets_parallel_with_budget(
+    raw_assets: Vec<Vec<u8>>,
+    max_total_rgba_bytes: usize,
+) -> Result<Vec<Arc<ImageData>>, String> {
     if raw_assets.is_empty() {
         return Ok(Vec::new());
     }
+
+    // Pre-validate cumulative decoded RGBA memory budget from PNG headers before allocating pixels.
+    let mut expected_sizes = Vec::with_capacity(raw_assets.len());
+    let mut total_rgba_bytes: usize = 0;
+    for png_bytes in &raw_assets {
+        let rgba_bytes = png_decoded_rgba_bytes(png_bytes)?;
+        total_rgba_bytes = total_rgba_bytes
+            .checked_add(rgba_bytes)
+            .ok_or_else(|| "Corrupt .etch file: decoded image memory overflows budget".to_owned())?;
+        if total_rgba_bytes > max_total_rgba_bytes {
+            return Err(format!(
+                "Corrupt .etch file: cumulative decoded image memory {total_rgba_bytes} exceeds cap {max_total_rgba_bytes}"
+            ));
+        }
+        expected_sizes.push(rgba_bytes);
+    }
+
     let workers = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -932,8 +1206,12 @@ fn decode_assets_parallel(raw_assets: Vec<Vec<u8>>) -> Result<Vec<Arc<ImageData>
     if workers <= 1 {
         return raw_assets
             .into_iter()
-            .map(|png_bytes| {
+            .zip(expected_sizes)
+            .map(|(png_bytes, expected_rgba_bytes)| {
                 let (w, h, rgba) = decode_png_to_rgba(&png_bytes)?;
+                if rgba.len() != expected_rgba_bytes {
+                    return Err("Decoded PNG RGBA length mismatch".to_owned());
+                }
                 let data = ImageData::new_with_png(w, h, rgba, png_bytes)
                     .ok_or_else(|| "Invalid decoded image dimensions".to_owned())?;
                 Ok(Arc::new(data))
@@ -941,35 +1219,60 @@ fn decode_assets_parallel(raw_assets: Vec<Vec<u8>>) -> Result<Vec<Arc<ImageData>
             .collect();
     }
 
-    let slots: Vec<std::sync::Mutex<Option<Result<Arc<ImageData>, String>>>> =
-        (0..raw_assets.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    // Move each encoded PNG buffer into its worker without cloning.
+    let inputs: Vec<Mutex<Option<Vec<u8>>>> =
+        raw_assets.into_iter().map(|b| Mutex::new(Some(b))).collect();
+    let slots: Vec<Mutex<Option<Result<Arc<ImageData>, String>>>> =
+        (0..inputs.len()).map(|_| Mutex::new(None)).collect();
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
 
     thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
-                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= raw_assets.len() {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let png_bytes = &raw_assets[i];
-                let res = decode_png_to_rgba(png_bytes).and_then(|(w, h, rgba)| {
-                    ImageData::new_with_png(w, h, rgba, png_bytes.clone())
+                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= inputs.len() {
+                    break;
+                }
+                let png_bytes = inputs[i].lock().unwrap().take().unwrap();
+                let res = decode_png_to_rgba(&png_bytes).and_then(|(w, h, rgba)| {
+                    if rgba.len() != expected_sizes[i] {
+                        return Err("Decoded PNG RGBA length mismatch".to_owned());
+                    }
+                    ImageData::new_with_png(w, h, rgba, png_bytes)
                         .map(Arc::new)
                         .ok_or_else(|| "Invalid decoded image dimensions".to_owned())
                 });
+                if res.is_err() {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 *slots[i].lock().unwrap() = Some(res);
             });
         }
     });
 
-    let mut assets = Vec::with_capacity(raw_assets.len());
+    let mut assets = Vec::with_capacity(slots.len());
+    let mut first_err: Option<String> = None;
     for slot in slots {
-        let res = slot
-            .into_inner()
-            .unwrap()
-            .ok_or_else(|| "Missing decoded image asset".to_owned())?;
-        assets.push(res?);
+        match slot.into_inner().unwrap() {
+            Some(Ok(img)) => assets.push(img),
+            Some(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            None => {
+                if first_err.is_none() {
+                    first_err = Some("Missing decoded image asset".to_owned());
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(assets)
 }
@@ -1018,6 +1321,17 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
         }
         let payload_len_u64 = read_u64(&mut r).map_err(|e| format!("Read payload len: {e}"))?;
         remaining -= 8;
+        if payload_len_u64 > remaining {
+            return Err(format!(
+                "Truncated .etch v1 file: payload length {payload_len_u64} exceeds remaining {remaining} bytes"
+            ));
+        }
+        if payload_len_u64 != remaining {
+            return Err(format!(
+                "Corrupt .etch v1 file: {} unexpected trailing bytes after payload",
+                remaining - payload_len_u64
+            ));
+        }
         let payload_len = usize::try_from(payload_len_u64)
             .map_err(|_| format!("Corrupt .etch v1 payload length {payload_len_u64}"))?;
         let mut payload_buf = try_alloc_bytes(
@@ -1041,6 +1355,9 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
                     return Err(format!(
                         "Decompressed .etch v1 payload exceeds limit ({MAX_DECOMPRESSED_PAYLOAD_BYTES} bytes)"
                     ));
+                }
+                if dec.into_inner().total_in() != payload_len_u64 {
+                    return Err("Corrupt .etch v1 payload: unexpected trailing compressed data".to_owned());
                 }
                 out
             }
@@ -1090,6 +1407,12 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
                 "Truncated .etch v2 file: payload length {payload_len} exceeds remaining {remaining} bytes"
             ));
         }
+        if payload_len != remaining {
+            return Err(format!(
+                "Corrupt .etch v2 file: {} unexpected trailing bytes after payload",
+                remaining - payload_len
+            ));
+        }
         let limited = r.by_ref().take(payload_len);
         match codec {
             CODEC_RAW => {
@@ -1099,12 +1422,43 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
                     ));
                 }
                 let mut br = BufReader::with_capacity(64 * 1024, limited);
-                decode_doc_placements_and_strokes(&mut br, &assets, payload_len)?
+                let decoded = decode_doc_placements_and_strokes(&mut br, &assets, payload_len)?;
+                let mut trailing = [0u8; 1];
+                match br.read(&mut trailing) {
+                    Ok(0) => decoded,
+                    Ok(_) => {
+                        return Err(
+                            "Corrupt .etch v2 raw payload: unexpected trailing data".to_owned()
+                        );
+                    }
+                    Err(e) => return Err(format!("Corrupt .etch v2 raw payload: {e}")),
+                }
             }
             CODEC_ZLIB => {
-                let bounded = ZlibDecoder::new(limited).take(MAX_DECOMPRESSED_PAYLOAD_BYTES + 1);
+                let dec = flate2::bufread::ZlibDecoder::new(limited);
+                let bounded = dec.take(MAX_DECOMPRESSED_PAYLOAD_BYTES + 1);
                 let mut br = BufReader::with_capacity(64 * 1024, bounded);
-                decode_doc_placements_and_strokes(&mut br, &assets, MAX_DECOMPRESSED_PAYLOAD_BYTES)?
+                let decoded =
+                    decode_doc_placements_and_strokes(&mut br, &assets, MAX_DECOMPRESSED_PAYLOAD_BYTES)?;
+                let mut trailing = [0u8; 1];
+                match br.read(&mut trailing) {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        return Err(
+                            "Corrupt .etch v2 payload: unexpected trailing decompressed data"
+                                .to_owned(),
+                        );
+                    }
+                    Err(e) => return Err(format!("Corrupt .etch v2 compressed stream: {e}")),
+                }
+                let dec = br.into_inner().into_inner();
+                if dec.total_in() != payload_len {
+                    return Err(format!(
+                        "Corrupt .etch v2 payload: {} unexpected trailing compressed bytes",
+                        payload_len.saturating_sub(dec.total_in())
+                    ));
+                }
+                decoded
             }
             other => return Err(format!("Unsupported .etch compression codec {other}")),
         }
@@ -1797,11 +2151,14 @@ pub fn rename_folder(old_path: &Path, new_raw_name: &str) -> Result<PathBuf, Str
         return Err(format!("Folder \"{name}\" already exists"));
     }
     fs::rename(old_path, &new_path).map_err(|e| format!("Failed to rename folder: {e}"))?;
+    transfer_recovered_markers_under_folder(old_path, &new_path);
     Ok(new_path)
 }
 
 pub fn delete_folder(path: &Path) -> Result<(), String> {
-    fs::remove_dir_all(path).map_err(|e| format!("Failed to delete folder: {e}"))
+    fs::remove_dir_all(path).map_err(|e| format!("Failed to delete folder: {e}"))?;
+    clear_recovered_markers_under_folder(path);
+    Ok(())
 }
 
 /// Allocates a unique `.etch` file path inside `folder` (e.g. `Untitled.etch`, `Untitled 2.etch`).
@@ -1848,6 +2205,7 @@ pub fn rename_canvas(old_path: &Path, new_raw_name: &str) -> Result<PathBuf, Str
     if old_bak.is_file() {
         let _ = rename_with_retry(&old_bak, &backup_path_for(&new_path));
     }
+    transfer_recovered_marker(old_path, &new_path);
     Ok(new_path)
 }
 
@@ -1876,6 +2234,7 @@ pub fn move_canvas(path: &Path, dest_folder: &Path) -> Result<PathBuf, String> {
     if old_bak.is_file() {
         let _ = rename_with_retry(&old_bak, &backup_path_for(&dest));
     }
+    transfer_recovered_marker(path, &dest);
     Ok(dest)
 }
 
@@ -2700,6 +3059,218 @@ mod tests {
         fs::write(&orphan_bak, &bak_before).unwrap();
         delete_canvas(&orphan).unwrap();
         assert!(!orphan_bak.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovered_backup_protection_transfers_across_rename_move_and_folder_rename() {
+        let dir = temp_dir("bak_transfer");
+        let folder_a = dir.join("FolderA");
+        let folder_b = dir.join("FolderB");
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::create_dir_all(&folder_b).unwrap();
+        let cam = Camera::new(1440, 900);
+
+        let make_recovered = |path: &Path| -> Vec<u8> {
+            let mut doc = Document::new();
+            let id1 = doc.alloc_id();
+            doc.commit_add(vec![Stroke::from_positions(
+                id1,
+                InkKind::Pen,
+                [255; 4],
+                2.0,
+                &[DVec2::ZERO, DVec2::new(10.0, 0.0)],
+            )]);
+            save_etch_atomic(path, &EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 0))
+                .unwrap();
+
+            let id2 = doc.alloc_id();
+            doc.commit_add(vec![Stroke::from_positions(
+                id2,
+                InkKind::Pen,
+                [255; 4],
+                2.0,
+                &[DVec2::new(20.0, 0.0), DVec2::new(30.0, 0.0)],
+            )]);
+            save_etch_atomic(path, &EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 0))
+                .unwrap();
+
+            let bak_bytes = fs::read(backup_path_for(path)).unwrap();
+            fs::write(path, b"CORRUPT_PRIMARY").unwrap();
+            let recovered = load_etch(path).unwrap();
+            assert!(recovered.recovered_from_backup);
+            bak_bytes
+        };
+
+        let empty_snap = EtchSnapshot::capture(&Document::new(), &cam, CanvasBg::PitchBlack, true, 0);
+
+        // 1. rename_canvas transfers protection
+        let p1 = folder_a.join("One.etch");
+        let bak1 = make_recovered(&p1);
+        let p1_renamed = rename_canvas(&p1, "OneRenamed").unwrap();
+        save_etch_atomic(&p1_renamed, &empty_snap).unwrap();
+        assert_eq!(
+            fs::read(backup_path_for(&p1_renamed)).unwrap(),
+            bak1,
+            "rename_canvas must preserve recovered .bak on first save"
+        );
+
+        // 2. move_canvas transfers protection
+        let p2 = folder_a.join("Two.etch");
+        let bak2 = make_recovered(&p2);
+        let p2_moved = move_canvas(&p2, &folder_b).unwrap();
+        save_etch_atomic(&p2_moved, &empty_snap).unwrap();
+        assert_eq!(
+            fs::read(backup_path_for(&p2_moved)).unwrap(),
+            bak2,
+            "move_canvas must preserve recovered .bak on first save"
+        );
+
+        // 3. rename_folder transfers protection for canvases inside it
+        let p3 = folder_b.join("Three.etch");
+        let bak3 = make_recovered(&p3);
+        let folder_b_renamed = rename_folder(&folder_b, "FolderBRenamed").unwrap();
+        let p3_after = folder_b_renamed.join("Three.etch");
+        save_etch_atomic(&p3_after, &empty_snap).unwrap();
+        assert_eq!(
+            fs::read(backup_path_for(&p3_after)).unwrap(),
+            bak3,
+            "rename_folder must preserve recovered .bak on first save"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cumulative_decoded_image_budget_is_enforced_for_v1_and_v2() {
+        // Two 16x16 RGBA images = 2 * 1024 = 2048 decoded RGBA bytes total.
+        let img1 = Arc::new(ImageData::new(16, 16, vec![200u8; 16 * 16 * 4]).unwrap());
+        let img2 = Arc::new(ImageData::new(16, 16, vec![100u8; 16 * 16 * 4]).unwrap());
+        let png1 = img1.png_bytes().unwrap().to_vec();
+        let png2 = img2.png_bytes().unwrap().to_vec();
+
+        // v2 parallel decoder: succeeds at exact budget (2048), fails below budget (1500)
+        assert!(decode_assets_parallel_with_budget(vec![png1.clone(), png2.clone()], 2048).is_ok());
+        assert!(decode_assets_parallel_with_budget(vec![png1.clone(), png2.clone()], 1500).is_err());
+
+        // v1 payload decoder: build uncompressed v1 payload with both assets
+        let mut doc = Document::new();
+        let id1 = doc.alloc_id();
+        let id2 = doc.alloc_id();
+        doc.commit_add_images(vec![
+            CanvasImage::from_size(id1, img1, DVec2::ZERO, DVec2::splat(16.0)),
+            CanvasImage::from_size(id2, img2, DVec2::splat(32.0), DVec2::splat(16.0)),
+        ]);
+        let cam = Camera::new(1440, 900);
+        let snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 0);
+        let compressed_v1 = encode_payload_v1(&snap).unwrap();
+        let mut raw_v1 = Vec::new();
+        ZlibDecoder::new(compressed_v1.as_slice())
+            .read_to_end(&mut raw_v1)
+            .unwrap();
+
+        assert!(decode_payload_with_budget(&raw_v1, 2048).is_ok());
+        assert!(decode_payload_with_budget(&raw_v1, 1500).is_err());
+    }
+
+    #[test]
+    fn writer_validates_reader_limits_before_replacing_existing_file() {
+        let dir = temp_dir("writer_limits");
+        let path = dir.join("Guarded.etch");
+        let cam = Camera::new(1440, 900);
+
+        // First write a valid file.
+        let mut doc = Document::new();
+        let id1 = doc.alloc_id();
+        doc.commit_add(vec![Stroke::from_positions(
+            id1,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &[DVec2::ZERO, DVec2::new(10.0, 0.0)],
+        )]);
+        save_etch_atomic(&path, &EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 0))
+            .unwrap();
+        let original_bytes = fs::read(&path).unwrap();
+
+        // Attempt to save with tighter limits (e.g. max_stroke_count = 0) -> must fail
+        // and leave the existing valid file untouched on disk.
+        let mut tight = EtchLimits::DEFAULT;
+        tight.max_stroke_count = 0;
+        let snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 0);
+        assert!(save_etch_atomic_with_limits(&path, &snap, tight).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+
+        // Also reject non-finite camera and u64::MAX ID under default limits.
+        let mut bad_cam_snap = snap.clone();
+        bad_cam_snap.meta.camera_zoom = f64::NAN;
+        assert!(save_etch_atomic(&path, &bad_cam_snap).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+
+        let mut bad_id_snap = snap;
+        bad_id_snap.strokes[0].id = u64::MAX;
+        assert!(save_etch_atomic(&path, &bad_id_snap).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_compressed_decoder_rejects_trailing_data_and_bad_zlib_trailer() {
+        let dir = temp_dir("v2_eof");
+        let cam = Camera::new(1440, 900);
+        let mut doc = Document::new();
+        let id1 = doc.alloc_id();
+        doc.commit_add(vec![Stroke::from_positions(
+            id1,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &[DVec2::ZERO, DVec2::new(10.0, 0.0)],
+        )]);
+        let snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 0);
+
+        let write_custom_v2 = |path: &Path, compressed_payload: &[u8]| {
+            let meta_bytes = encode_meta(&snap.meta);
+            let mut f = fs::File::create(path).unwrap();
+            f.write_all(ETCH_MAGIC).unwrap();
+            write_u32(&mut f, ETCH_VERSION).unwrap();
+            f.write_all(&[CODEC_ZLIB, 0, 0, 0]).unwrap();
+            write_u32(&mut f, meta_bytes.len() as u32).unwrap();
+            f.write_all(&meta_bytes).unwrap();
+            write_u32(&mut f, 0).unwrap(); // empty thumb
+            write_u32(&mut f, 0).unwrap(); // 0 assets
+            write_u64(&mut f, compressed_payload.len() as u64).unwrap();
+            f.write_all(compressed_payload).unwrap();
+        };
+
+        // 1. Trailing decompressed bytes inside valid zlib stream
+        let (asset_map, _) = collect_unique_assets(&snap);
+        let mut raw_with_trailing = Vec::new();
+        write_doc_placements_and_strokes(&mut raw_with_trailing, &snap, &asset_map).unwrap();
+        raw_with_trailing.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw_with_trailing).unwrap();
+        let compressed_trailing_decompressed = enc.finish().unwrap();
+        let p_trailing_dec = dir.join("trailing_dec.etch");
+        write_custom_v2(&p_trailing_dec, &compressed_trailing_decompressed);
+        assert!(load_etch(&p_trailing_dec).is_err());
+
+        // 2. Trailing compressed bytes after valid zlib stream
+        let mut compressed_with_extra = encode_v2_doc_payload(&snap, &asset_map).unwrap();
+        compressed_with_extra.extend_from_slice(&[0x01, 0x02, 0x03]);
+        let p_trailing_comp = dir.join("trailing_comp.etch");
+        write_custom_v2(&p_trailing_comp, &compressed_with_extra);
+        assert!(load_etch(&p_trailing_comp).is_err());
+
+        // 3. Corrupted zlib Adler-32 trailer byte
+        let mut bad_checksum = encode_v2_doc_payload(&snap, &asset_map).unwrap();
+        let last = bad_checksum.last_mut().unwrap();
+        *last ^= 0xFF;
+        let p_bad_checksum = dir.join("bad_checksum.etch");
+        write_custom_v2(&p_bad_checksum, &bad_checksum);
+        assert!(load_etch(&p_bad_checksum).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

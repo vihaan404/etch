@@ -159,6 +159,13 @@ enum BarSliderKind {
     Scale,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutosaveKey {
+    doc_rev: u64,
+    canvas_bg: CanvasBg,
+    grid_enabled: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SaveMarker {
     doc_rev: u64,
@@ -169,6 +176,18 @@ struct SaveMarker {
 }
 
 impl SaveMarker {
+    fn autosave_key(&self) -> AutosaveKey {
+        AutosaveKey {
+            doc_rev: self.doc_rev,
+            canvas_bg: self.canvas_bg,
+            grid_enabled: self.grid_enabled,
+        }
+    }
+
+    fn autosave_differs_from(&self, other: &Self) -> bool {
+        self.autosave_key() != other.autosave_key()
+    }
+
     fn view_differs_from(&self, other: &Self) -> bool {
         (self.camera_center - other.camera_center).length_squared() > 1e-6
             || (self.camera_zoom - other.camera_zoom).abs() > 1e-9
@@ -196,6 +215,13 @@ enum AutosavePlan {
     SaveNow,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushAction {
+    Done,
+    WaitInFlight,
+    EnqueueAndWait,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct SaveOutcomeEffect {
     invalidate_thumb: bool,
@@ -208,28 +234,31 @@ struct SaveTracker {
     pending: Vec<PendingSave>,
     dirty_since: Option<Instant>,
     last_change_at: Option<Instant>,
-    last_observed_doc_rev: u64,
+    last_observed_autosave_key: AutosaveKey,
     consecutive_failures: u32,
     next_retry_at: Option<Instant>,
+    last_error: Option<String>,
 }
 
 impl SaveTracker {
     fn new() -> Self {
+        let confirmed = SaveMarker {
+            doc_rev: 0,
+            camera_center: DVec2::ZERO,
+            camera_zoom: 1.0,
+            canvas_bg: CanvasBg::PitchBlack,
+            grid_enabled: true,
+        };
         Self {
-            confirmed: SaveMarker {
-                doc_rev: 0,
-                camera_center: DVec2::ZERO,
-                camera_zoom: 1.0,
-                canvas_bg: CanvasBg::PitchBlack,
-                grid_enabled: true,
-            },
+            confirmed,
             next_generation: 0,
             pending: Vec::new(),
             dirty_since: None,
             last_change_at: None,
-            last_observed_doc_rev: 0,
+            last_observed_autosave_key: confirmed.autosave_key(),
             consecutive_failures: 0,
             next_retry_at: None,
+            last_error: None,
         }
     }
 
@@ -237,13 +266,18 @@ impl SaveTracker {
         self.confirmed = marker;
         self.dirty_since = None;
         self.last_change_at = None;
-        self.last_observed_doc_rev = marker.doc_rev;
+        self.last_observed_autosave_key = marker.autosave_key();
         self.consecutive_failures = 0;
         self.next_retry_at = None;
+        self.last_error = None;
     }
 
     fn is_doc_dirty(&self, current: SaveMarker) -> bool {
         current.doc_rev != self.confirmed.doc_rev
+    }
+
+    fn is_autosave_dirty(&self, current: SaveMarker) -> bool {
+        current.autosave_differs_from(&self.confirmed)
     }
 
     fn is_view_dirty(&self, current: SaveMarker) -> bool {
@@ -258,8 +292,29 @@ impl SaveTracker {
         !self.pending.is_empty()
     }
 
+    fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
     fn latest_pending_for(&self, path: &Path) -> Option<&PendingSave> {
         self.pending.iter().rev().find(|p| p.path == path)
+    }
+
+    fn plan_blocking_flush(&self, active_path: Option<&Path>, current: SaveMarker) -> FlushAction {
+        if self.is_any_dirty(active_path.is_some(), current) {
+            let already_queued = active_path
+                .and_then(|p| self.latest_pending_for(p))
+                .is_some_and(|pending| pending.marker.matches(&current));
+            if already_queued {
+                FlushAction::WaitInFlight
+            } else {
+                FlushAction::EnqueueAndWait
+            }
+        } else if self.has_in_flight() {
+            FlushAction::WaitInFlight
+        } else {
+            FlushAction::Done
+        }
     }
 
     fn record_enqueue(&mut self, path: PathBuf, marker: SaveMarker, manual: bool) -> u64 {
@@ -273,7 +328,9 @@ impl SaveTracker {
         });
         self.dirty_since = None;
         self.last_change_at = None;
+        self.last_observed_autosave_key = marker.autosave_key();
         self.next_retry_at = None;
+        self.last_error = None;
         generation
     }
 
@@ -309,6 +366,7 @@ impl SaveTracker {
                     self.confirmed = last.marker;
                     self.consecutive_failures = 0;
                     self.next_retry_at = None;
+                    self.last_error = None;
                 }
                 SaveOutcomeEffect {
                     invalidate_thumb: true,
@@ -321,6 +379,7 @@ impl SaveTracker {
                     let shift = self.consecutive_failures.saturating_sub(1).min(4);
                     let backoff_secs = (2u64 << shift).min(30);
                     self.next_retry_at = Some(now + Duration::from_secs(backoff_secs));
+                    self.last_error = Some(err.clone());
                 }
                 SaveOutcomeEffect {
                     invalidate_thumb: false,
@@ -331,8 +390,9 @@ impl SaveTracker {
     }
 
     /// Decides whether a debounced background auto-save should run now.
-    /// Intentionally ignores camera-only pans (`is_view_dirty()` without `is_doc_dirty()`)
-    /// so panning/zooming never triggers full `.etch` snapshot + thumbnail rewrites.
+    /// Intentionally ignores camera-only pans (`camera_center`/`camera_zoom` without document,
+    /// background, or grid changes) so panning/zooming never triggers full `.etch` rewrites,
+    /// while still autosaving document edits, grid/background changes, and failed manual save retries.
     fn plan_autosave(
         &mut self,
         active_path: Option<&Path>,
@@ -345,24 +405,26 @@ impl SaveTracker {
             self.last_change_at = None;
             return AutosavePlan::Idle;
         };
-        if !self.is_doc_dirty(current) {
+        let retrying_failed_view_save = self.next_retry_at.is_some() && self.is_view_dirty(current);
+        if !self.is_autosave_dirty(current) && !retrying_failed_view_save {
             self.dirty_since = None;
             self.last_change_at = None;
             return AutosavePlan::Idle;
         }
-        // If an in-flight save for this path already covers the current document revision,
+        // If an in-flight save for this path already covers the current autosave state,
         // wait for its SaveCompleted confirmation instead of re-enqueueing duplicates.
-        if self
-            .latest_pending_for(path)
-            .is_some_and(|p| p.marker.doc_rev == current.doc_rev)
-        {
+        if self.latest_pending_for(path).is_some_and(|p| {
+            p.marker.autosave_key() == current.autosave_key()
+                && (!retrying_failed_view_save || p.marker.matches(&current))
+        }) {
             self.dirty_since = None;
             self.last_change_at = None;
             return AutosavePlan::Idle;
         }
 
-        if current.doc_rev != self.last_observed_doc_rev {
-            self.last_observed_doc_rev = current.doc_rev;
+        let cur_key = current.autosave_key();
+        if cur_key != self.last_observed_autosave_key {
+            self.last_observed_autosave_key = cur_key;
             self.last_change_at = Some(now);
             // A fresh edit resets failure backoff so normal debounce applies.
             self.next_retry_at = None;
@@ -1500,8 +1562,11 @@ impl EtchApp {
                 }
             }
             UiAction::WindowClose => {
-                self.flush_if_dirty_or_in_flight();
-                self.should_close = true;
+                if let Err(err) = self.flush_if_dirty_or_in_flight() {
+                    self.set_toast(format!("Save failed — close cancelled: {err}"));
+                } else {
+                    self.should_close = true;
+                }
                 self.request_redraw();
             }
             UiAction::StartRenameTitle => {
@@ -1525,16 +1590,19 @@ impl EtchApp {
                     if !clean.is_empty()
                         && let Some(old_path) = self.active_canvas_path.clone()
                     {
-                        self.flush_if_dirty_or_in_flight();
-                        match rename_canvas(&old_path, &clean) {
-                            Ok(new_path) => {
-                                self.active_canvas_path = Some(new_path);
-                                self.gallery.invalidate_thumb(&old_path);
-                                self.gallery.refresh();
-                                self.persist_library_state();
-                                self.update_window_title();
+                        if let Err(err) = self.flush_if_dirty_or_in_flight() {
+                            self.set_toast(format!("Save failed — rename cancelled: {err}"));
+                        } else {
+                            match rename_canvas(&old_path, &clean) {
+                                Ok(new_path) => {
+                                    self.active_canvas_path = Some(new_path);
+                                    self.gallery.invalidate_thumb(&old_path);
+                                    self.gallery.refresh();
+                                    self.persist_library_state();
+                                    self.update_window_title();
+                                }
+                                Err(err) => self.set_toast(err),
                             }
-                            Err(err) => self.set_toast(err),
                         }
                     }
                     self.request_redraw();
@@ -1892,24 +1960,42 @@ impl EtchApp {
 
     /// Flushes any dirty document/view state and waits for all in-flight background saves
     /// to complete before switching canvases, entering Gallery, renaming, or closing.
-    fn flush_if_dirty_or_in_flight(&mut self) {
+    ///
+    /// Re-checks dirty state after waiting on an in-flight save so a reverted view state
+    /// (e.g. A -> B -> Ctrl+S -> A -> close while B is still in flight) is flushed cleanly
+    /// instead of leaving B on disk. Returns `Err` if the save fails and unsaved changes remain.
+    fn flush_if_dirty_or_in_flight(&mut self) -> Result<(), String> {
         self.commit_wheel_transform_if_any();
-        if self.is_any_dirty() {
+        for _ in 0..2 {
             let current = self.current_save_marker();
-            let already_queued = self
-                .active_canvas_path
-                .as_deref()
-                .and_then(|p| self.save_tracker.latest_pending_for(p))
-                .is_some_and(|pending| pending.marker.matches(&current));
-            if already_queued {
-                self.autosave.flush_blocking();
-                self.process_save_outcomes();
-            } else {
-                self.flush_save_now(true, false);
+            match self
+                .save_tracker
+                .plan_blocking_flush(self.active_canvas_path.as_deref(), current)
+            {
+                FlushAction::Done => return Ok(()),
+                FlushAction::WaitInFlight => {
+                    self.autosave.flush_blocking();
+                    self.process_save_outcomes();
+                }
+                FlushAction::EnqueueAndWait => {
+                    self.flush_save_now(true, false);
+                }
             }
-        } else if self.save_tracker.has_in_flight() {
-            self.autosave.flush_blocking();
-            self.process_save_outcomes();
+            if let Some(err) = self.save_tracker.last_error().map(str::to_owned) {
+                if self.is_any_dirty() {
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        }
+        if self.is_any_dirty() {
+            Err(self
+                .save_tracker
+                .last_error()
+                .unwrap_or("Unsaved changes could not be flushed")
+                .to_owned())
+        } else {
+            Ok(())
         }
     }
 
@@ -1930,7 +2016,8 @@ impl EtchApp {
             return Ok(());
         }
 
-        self.flush_if_dirty_or_in_flight();
+        self.flush_if_dirty_or_in_flight()
+            .map_err(|err| format!("Save failed — cannot switch canvas: {err}"))?;
 
         let loaded = load_etch(path)?;
         self.end_primary_action(None, true);
@@ -1974,7 +2061,7 @@ impl EtchApp {
         self.ui.wheel_popup = None;
         self.ui.color_picker_open = false;
         self.export_modal = None;
-        self.flush_if_dirty_or_in_flight();
+        let _ = self.flush_if_dirty_or_in_flight();
         self.gallery.refresh();
         self.view = AppView::Gallery;
         self.update_window_title();
@@ -2143,13 +2230,17 @@ impl EtchApp {
                 }
             }
             GalleryAction::CreateCanvas(folder) => {
-                match create_new_canvas(&folder, "Untitled", self.canvas_bg) {
-                    Ok(path) => {
-                        if let Err(err) = self.open_canvas_from_path(&path) {
-                            self.set_toast(err);
+                if let Err(err) = self.flush_if_dirty_or_in_flight() {
+                    self.set_toast(format!("Save failed — cannot create new canvas: {err}"));
+                } else {
+                    match create_new_canvas(&folder, "Untitled", self.canvas_bg) {
+                        Ok(path) => {
+                            if let Err(err) = self.open_canvas_from_path(&path) {
+                                self.set_toast(err);
+                            }
                         }
+                        Err(err) => self.set_toast(err),
                     }
-                    Err(err) => self.set_toast(err),
                 }
             }
             GalleryAction::RenameCanvas(old, new_name) => match rename_canvas(&old, &new_name) {
@@ -2178,19 +2269,17 @@ impl EtchApp {
                 }
                 Err(err) => self.set_toast(err),
             },
-            GalleryAction::DeleteCanvas(path) => {
-                if self.active_canvas_path.as_deref() == Some(path.as_path()) {
-                    self.active_canvas_path = None;
-                }
-                match delete_canvas(&path) {
-                    Ok(()) => {
-                        self.gallery.invalidate_thumb(&path);
-                        self.gallery.refresh();
-                        self.persist_library_state();
+            GalleryAction::DeleteCanvas(path) => match delete_canvas(&path) {
+                Ok(()) => {
+                    if self.active_canvas_path.as_deref() == Some(path.as_path()) {
+                        self.active_canvas_path = None;
                     }
-                    Err(err) => self.set_toast(err),
+                    self.gallery.invalidate_thumb(&path);
+                    self.gallery.refresh();
+                    self.persist_library_state();
                 }
-            }
+                Err(err) => self.set_toast(err),
+            },
             GalleryAction::ExportCanvasPng(path) => {
                 match load_etch(&path) {
                     Ok(mut loaded) => {
@@ -4329,9 +4418,13 @@ impl ApplicationHandler<AppEvent> for EtchApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                self.flush_if_dirty_or_in_flight();
-                self.persist_library_state();
-                event_loop.exit();
+                if let Err(err) = self.flush_if_dirty_or_in_flight() {
+                    self.set_toast(format!("Save failed — close cancelled: {err}"));
+                    self.request_redraw();
+                } else {
+                    self.persist_library_state();
+                    event_loop.exit();
+                }
             }
             WindowEvent::Resized(new_size) => {
                 self.window_size = (new_size.width, new_size.height);
@@ -5101,14 +5194,14 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                 }
                 if self.canvas_accepts_touchpad_gestures() {
                     let allow_zoom = !self.zoom_locked;
+                    let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
                     // Pump Raw HID Precision Touchpad (works even while Huion pen hovers or draws!).
                     if let Some(raw_tp) = &mut self.raw_touchpad {
-                        let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
                         raw_tp.update(&mut self.camera, anchor, self.scale_factor, allow_zoom);
                     }
                     // Pump Windows DirectManipulation fallback (touchscreen / non-HID touchpad).
                     if let Some(touchpad) = &mut self.touchpad {
-                        touchpad.update(&mut self.camera, allow_zoom);
+                        touchpad.update(&mut self.camera, anchor, allow_zoom);
                     }
                 }
 
@@ -5338,6 +5431,205 @@ mod save_tracker_tests {
         assert!(eff.invalidate_thumb);
         assert!(!tracker.has_in_flight());
         assert!(!tracker.is_any_dirty(true, m2));
+    }
+
+    #[test]
+    fn blocking_flush_reports_failure_when_dirty_save_fails() {
+        let mut tracker = SaveTracker::new();
+        let path = PathBuf::from("fail_close.etch");
+        let t0 = Instant::now();
+        tracker.reset_confirmed(marker(0, 0.0));
+
+        let dirty = marker(1, 0.0);
+        assert_eq!(
+            tracker.plan_blocking_flush(Some(&path), dirty),
+            FlushAction::EnqueueAndWait
+        );
+        let gen1 = tracker.record_enqueue(path.clone(), dirty, false);
+        tracker.on_outcome(
+            &SaveOutcome {
+                path: path.clone(),
+                revision: gen1,
+                result: Err("permission denied".to_owned()),
+            },
+            Some(&path),
+            t0,
+        );
+
+        // Save failed: document is still dirty and last_error is populated so close/switch aborts.
+        assert!(tracker.is_any_dirty(true, dirty));
+        assert_eq!(tracker.last_error(), Some("permission denied"));
+    }
+
+    #[test]
+    fn pending_manual_save_reverted_view_state_flushes_reverted_state() {
+        let mut tracker = SaveTracker::new();
+        let path = PathBuf::from("revert_pan.etch");
+        let t0 = Instant::now();
+        let state_a = marker(1, 0.0);
+        let state_b = marker(1, 500.0);
+        tracker.reset_confirmed(state_a);
+
+        // User pans A -> B, presses Ctrl+S (gen1 for B is in flight), then pans back to A.
+        let gen1 = tracker.record_enqueue(path.clone(), state_b, true);
+
+        // Phase 1 of blocking flush: current == A == old confirmed, but gen1 (B) is in flight -> WaitInFlight.
+        assert_eq!(
+            tracker.plan_blocking_flush(Some(&path), state_a),
+            FlushAction::WaitInFlight
+        );
+        // gen1 finishes writing B to disk -> confirmed advances to B.
+        tracker.on_outcome(
+            &SaveOutcome {
+                path: path.clone(),
+                revision: gen1,
+                result: Ok(()),
+            },
+            Some(&path),
+            t0,
+        );
+        assert!(tracker.last_error().is_none());
+
+        // Phase 2 re-check: current (A) now differs from newly confirmed (B) -> EnqueueAndWait!
+        assert!(tracker.is_any_dirty(true, state_a));
+        assert_eq!(
+            tracker.plan_blocking_flush(Some(&path), state_a),
+            FlushAction::EnqueueAndWait
+        );
+        let gen2 = tracker.record_enqueue(path.clone(), state_a, false);
+        tracker.on_outcome(
+            &SaveOutcome {
+                path: path.clone(),
+                revision: gen2,
+                result: Ok(()),
+            },
+            Some(&path),
+            t0 + Duration::from_millis(50),
+        );
+
+        assert!(!tracker.is_any_dirty(true, state_a));
+        assert_eq!(
+            tracker.plan_blocking_flush(Some(&path), state_a),
+            FlushAction::Done
+        );
+    }
+
+    #[test]
+    fn grid_and_background_changes_trigger_autosave_unlike_camera_pan() {
+        let mut tracker = SaveTracker::new();
+        let path = PathBuf::from("bg_grid.etch");
+        let t0 = Instant::now();
+        let base = marker(2, 0.0);
+        tracker.reset_confirmed(base);
+
+        // Background change triggers debounced autosave.
+        let mut bg_changed = base;
+        bg_changed.canvas_bg = CanvasBg::AhmniSlate;
+        assert!(matches!(
+            tracker.plan_autosave(Some(&path), bg_changed, false, t0),
+            AutosavePlan::WaitUntil(_)
+        ));
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), bg_changed, false, t0 + Duration::from_secs(2)),
+            AutosavePlan::SaveNow
+        );
+
+        // Confirm bg change, then toggle grid -> also triggers debounced autosave.
+        let gen1 = tracker.record_enqueue(path.clone(), bg_changed, false);
+        tracker.on_outcome(
+            &SaveOutcome {
+                path: path.clone(),
+                revision: gen1,
+                result: Ok(()),
+            },
+            Some(&path),
+            t0 + Duration::from_secs(2),
+        );
+
+        let mut grid_changed = bg_changed;
+        grid_changed.grid_enabled = false;
+        let t1 = t0 + Duration::from_secs(3);
+        assert!(matches!(
+            tracker.plan_autosave(Some(&path), grid_changed, false, t1),
+            AutosavePlan::WaitUntil(_)
+        ));
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), grid_changed, false, t1 + Duration::from_secs(2)),
+            AutosavePlan::SaveNow
+        );
+    }
+
+    #[test]
+    fn failed_manual_ctrl_s_before_autosave_tick_preserves_retry_backoff() {
+        let mut tracker = SaveTracker::new();
+        let path = PathBuf::from("manual_retry.etch");
+        let t0 = Instant::now();
+        tracker.reset_confirmed(marker(0, 0.0));
+
+        // User edits to doc_rev=1 and immediately presses Ctrl+S BEFORE plan_autosave observes doc_rev=1.
+        let m1 = marker(1, 0.0);
+        let gen1 = tracker.record_enqueue(path.clone(), m1, true);
+        let t_fail = t0 + Duration::from_millis(100);
+        tracker.on_outcome(
+            &SaveOutcome {
+                path: path.clone(),
+                revision: gen1,
+                result: Err("io busy".to_owned()),
+            },
+            Some(&path),
+            t_fail,
+        );
+
+        // First post-failure tick must NOT clear next_retry_at (should wait for the ~2s backoff deadline,
+        // not reset to 1.5s debounce!).
+        let expected_retry = t_fail + Duration::from_secs(2);
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), m1, false, t_fail + Duration::from_millis(200)),
+            AutosavePlan::WaitUntil(expected_retry)
+        );
+        // At 1.6s (past normal 1.5s debounce, before 2s backoff), must still wait!
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), m1, false, t_fail + Duration::from_millis(1600)),
+            AutosavePlan::WaitUntil(expected_retry)
+        );
+        // At 2.0s (backoff elapsed), retries immediately!
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), m1, false, expected_retry),
+            AutosavePlan::SaveNow
+        );
+
+        // Also test failed manual Ctrl+S on a camera-only change retries with backoff.
+        let m_cam = marker(1, 300.0);
+        let gen2 = tracker.record_enqueue(path.clone(), m1, false);
+        tracker.on_outcome(
+            &SaveOutcome {
+                path: path.clone(),
+                revision: gen2,
+                result: Ok(()),
+            },
+            Some(&path),
+            expected_retry,
+        );
+        let gen3 = tracker.record_enqueue(path.clone(), m_cam, true);
+        let t_fail2 = expected_retry + Duration::from_millis(100);
+        tracker.on_outcome(
+            &SaveOutcome {
+                path: path.clone(),
+                revision: gen3,
+                result: Err("io busy".to_owned()),
+            },
+            Some(&path),
+            t_fail2,
+        );
+        let expected_retry2 = t_fail2 + Duration::from_secs(2);
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), m_cam, false, t_fail2 + Duration::from_millis(100)),
+            AutosavePlan::WaitUntil(expected_retry2)
+        );
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), m_cam, false, expected_retry2),
+            AutosavePlan::SaveNow
+        );
     }
 }
 

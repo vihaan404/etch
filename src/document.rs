@@ -96,6 +96,9 @@ impl Document {
     /// the R-trees and ID maps.
     pub fn from_parts(mut strokes: Vec<Stroke>, mut images: Vec<CanvasImage>) -> Result<Self, String> {
         for s in &strokes {
+            if s.id == u64::MAX {
+                return Err("Stroke ID u64::MAX is reserved".to_owned());
+            }
             if !s.width.is_finite() || s.width < 0.0 {
                 return Err(format!("Invalid stroke {} width: {}", s.id, s.width));
             }
@@ -112,6 +115,9 @@ impl Document {
             }
         }
         for img in &images {
+            if img.id == u64::MAX {
+                return Err("Image ID u64::MAX is reserved".to_owned());
+            }
             if !img.center.is_finite() || !img.half_u.is_finite() || !img.half_v.is_finite() {
                 return Err(format!("Image {} contains non-finite transform", img.id));
             }
@@ -761,11 +767,24 @@ mod tests {
         // Non-finite image transform
         let bad_img = CanvasImage::new(
             9,
-            data,
+            data.clone(),
             DVec2::new(f64::INFINITY, 0.0),
             DVec2::new(5.0, 0.0),
             DVec2::new(0.0, 5.0),
         );
         assert!(Document::from_parts(vec![], vec![bad_img]).is_err());
+
+        // u64::MAX stroke or image ID must be rejected so next_id cannot overflow on alloc_id()
+        let max_stroke = Stroke::from_positions(
+            u64::MAX,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &[DVec2::ZERO, DVec2::ONE],
+        );
+        assert!(Document::from_parts(vec![max_stroke], vec![]).is_err());
+
+        let max_img = CanvasImage::from_size(u64::MAX, data, DVec2::ZERO, DVec2::splat(10.0));
+        assert!(Document::from_parts(vec![], vec![max_img]).is_err());
     }
 }
