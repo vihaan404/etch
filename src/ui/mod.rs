@@ -12,7 +12,7 @@ use std::time::Instant;
 use egui::Pos2;
 
 use crate::eraser::EraserMode;
-use crate::selection::LassoMode;
+use crate::selection::{LassoHitMode, LassoMode};
 use crate::shapes::ShapeKind;
 
 use self::presets::{
@@ -205,7 +205,11 @@ pub enum UiAction {
     TogglePan,
     ToggleLassoMode,
     SetLassoMode(LassoMode),
+    SelectSingleLasso,
+    SelectMultiLasso,
+    #[allow(dead_code)]
     ToggleMultiLasso,
+    SetLassoHitMode(LassoHitMode),
     ToggleLassoHitMode,
     ToggleMultiRotateMode,
     ToggleEraserMode,

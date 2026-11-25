@@ -39,13 +39,33 @@ pub enum LassoHitMode {
     Full,
 }
 
-/// How multi-chunk selections rotate:
+/// How multi-chunk selections transform:
+/// - `Local`: rotates, scales, and flips each chunk in place around its own center (Ahmni style).
 /// - `Orbit`: rotates each chunk's position around the shared pivot while keeping handwriting upright.
-/// - `Rigid`: rotates all strokes/images rigidly as one locked unit.
+/// - `Rigid`: rotates/scales all strokes and images rigidly as one locked unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MultiRotateMode {
+    Local,
     Orbit,
     Rigid,
+}
+
+impl MultiRotateMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Local => Self::Orbit,
+            Self::Orbit => Self::Rigid,
+            Self::Rigid => Self::Local,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Orbit => "Orbit",
+            Self::Rigid => "Rigid",
+        }
+    }
 }
 
 /// Which scroll-wheel transform operation was performed most recently (for HUD readout badge).
@@ -215,6 +235,19 @@ impl Selection {
         self.chunks.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
+    }
+
+    /// Clears the selection while keeping a snapshot on `undo_stack` so `Ctrl+Z`
+    /// can restore an accidentally cleared Multi-Lasso selection.
+    pub fn clear_undoable(&mut self) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        self.undo_stack.push(self.snapshot_chunks());
+        self.redo_stack.clear();
+        self.ids.clear();
+        self.bounds = Aabb::EMPTY;
+        self.chunks.clear();
     }
 
     /// Replaces the entire selection with a single chunk.
@@ -423,6 +456,7 @@ pub enum TransformHandle {
     EdgeW,
     Rotate,
     Wheel,
+    Slider,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -596,7 +630,10 @@ impl TransformSession {
             TransformHandle::EdgeS => DVec2::new(center.x, b.min.y),
             TransformHandle::EdgeE => DVec2::new(b.min.x, center.y),
             TransformHandle::EdgeW => DVec2::new(b.max.x, center.y),
-            TransformHandle::Interior | TransformHandle::Rotate | TransformHandle::Wheel => center,
+            TransformHandle::Interior
+            | TransformHandle::Rotate
+            | TransformHandle::Wheel
+            | TransformHandle::Slider => center,
         };
         let start_angle = (start_world - center).y.atan2((start_world - center).x);
         let mut hidden_ids: HashSet<u64> = orig_strokes.iter().map(|(s, _)| s.id).collect();
@@ -641,6 +678,25 @@ impl TransformSession {
         session.is_wheel = true;
         session.transform.scale_width = true;
         Some(session)
+    }
+
+    pub fn begin_slider(
+        selection: &Selection,
+        doc: &Document,
+        multi_rotate_mode: MultiRotateMode,
+    ) -> Option<Self> {
+        let center = (selection.bounds.min + selection.bounds.max) * 0.5;
+        Self::begin_with_mode(
+            selection,
+            doc,
+            TransformHandle::Slider,
+            center,
+            multi_rotate_mode,
+        )
+    }
+
+    pub fn is_local_active(&self) -> bool {
+        self.chunk_centers.len() >= 2 && self.multi_rotate_mode == MultiRotateMode::Local
     }
 
     pub fn is_orbit_active(&self) -> bool {
@@ -751,9 +807,36 @@ impl TransformSession {
                     self.transform.angle = angle;
                 }
             }
-            TransformHandle::Wheel => {}
+            TransformHandle::Wheel | TransformHandle::Slider => {}
         }
 
+        self.rebuild_preview();
+    }
+
+    /// Sets the live rotation angle (used by the Ahmni-style selection bar Rotate slider).
+    pub fn set_angle(&mut self, angle_rad: f64) {
+        self.transform.angle = angle_rad;
+        self.last_wheel_op = WheelOp::Rotate;
+        self.rebuild_preview();
+    }
+
+    /// Sets the live uniform scale factor (used by the selection bar Scale slider).
+    pub fn set_uniform_scale(&mut self, scale: f64) {
+        let s = scale.clamp(MIN_SCALE, MAX_SCALE);
+        self.transform.scale = DVec2::splat(s);
+        self.transform.scale_width = true;
+        self.last_wheel_op = WheelOp::Scale;
+        self.rebuild_preview();
+    }
+
+    /// Sets horizontal or vertical mirror flip (per-chunk in `Local` mode, whole group otherwise).
+    pub fn set_flip(&mut self, horizontal: bool) {
+        self.transform.scale = if horizontal {
+            DVec2::new(-1.0, 1.0)
+        } else {
+            DVec2::new(1.0, -1.0)
+        };
+        self.transform.scale_width = false;
         self.rebuild_preview();
     }
 
@@ -783,7 +866,12 @@ impl TransformSession {
     #[inline]
     fn apply_point_for_chunk(&self, chunk_idx: usize, p: DVec2) -> DVec2 {
         let t = &self.transform;
-        if self.is_orbit_active() {
+        if self.is_local_active() {
+            let c = self.chunk_centers[chunk_idx];
+            let c_new = c + (c - t.pivot) * (self.spread - 1.0) + t.translation;
+            let local = rotate_vec((p - c) * t.scale, t.angle);
+            c_new + local
+        } else if self.is_orbit_active() {
             let c = self.chunk_centers[chunk_idx];
             let d = (c - t.pivot) * (t.scale * self.spread);
             let c_new = t.pivot + rotate_vec(d, t.angle) + t.translation;
@@ -852,8 +940,9 @@ impl TransformSession {
             DVec2::new(b.max.x, b.max.y),
             DVec2::new(b.min.x, b.max.y),
         ];
-        if self.is_multi() && (self.spread - 1.0).abs() > 1e-9 {
-            // Recompute tight world AABB around transformed chunk boxes when spreading.
+        if self.is_local_active() || (self.is_multi() && (self.spread - 1.0).abs() > 1e-9) {
+            // Recompute tight world AABB around transformed chunk boxes when rotating/scaling
+            // in place or spreading chunks.
             let mut total = Aabb::EMPTY;
             for quad in self.chunk_quads_world() {
                 for p in quad {
@@ -886,6 +975,15 @@ impl TransformSession {
                     self.apply_point_for_chunk(ci, c[3]),
                 ]
             })
+            .collect()
+    }
+
+    /// Live transformed world-space centers for every individual chunk (for Local pivot markers).
+    pub fn chunk_centers_world(&self) -> Vec<DVec2> {
+        self.chunk_centers
+            .iter()
+            .enumerate()
+            .map(|(ci, &c)| self.apply_point_for_chunk(ci, c))
             .collect()
     }
 
@@ -1034,6 +1132,36 @@ fn hit_test_outer_handles_only(
 }
 
 // ── Selection Actions (Atomic Undo) ──────────────────────────────────────────
+
+/// Rotates the active selection immediately by `angle_rad` as a single undoable step,
+/// respecting `multi_rotate_mode` (`Local` spins each chunk in place around its own center).
+pub fn rotate_selection_instant(
+    selection: &Selection,
+    doc: &mut Document,
+    mode: MultiRotateMode,
+    angle_rad: f64,
+) -> bool {
+    let Some(mut session) = TransformSession::begin_slider(selection, doc, mode) else {
+        return false;
+    };
+    session.set_angle(angle_rad);
+    session.commit(doc)
+}
+
+/// Flips the active selection horizontally or vertically as a single undoable step
+/// (each chunk flips around its own center in `Local` mode).
+pub fn flip_selection_instant(
+    selection: &Selection,
+    doc: &mut Document,
+    mode: MultiRotateMode,
+    horizontal: bool,
+) -> bool {
+    let Some(mut session) = TransformSession::begin_slider(selection, doc, mode) else {
+        return false;
+    };
+    session.set_flip(horizontal);
+    session.commit(doc)
+}
 
 pub fn recolor_selection(doc: &mut Document, ids: &[u64], color: [u8; 4]) -> bool {
     let mut remove = Vec::new();
@@ -1415,7 +1543,20 @@ pub fn image_hits_polygon_mode(img: &CanvasImage, poly: &[DVec2], mode: LassoHit
     }
     let corners = img.corners();
     if mode == LassoHitMode::Full {
-        return corners.iter().all(|&c| point_in_polygon(c, poly));
+        if !corners.iter().all(|&c| point_in_polygon(c, poly)) {
+            return false;
+        }
+        let n = poly.len();
+        for i in 0..4 {
+            let a1 = corners[i];
+            let a2 = corners[(i + 1) % 4];
+            for j in 0..n {
+                if segments_intersect(a1, a2, poly[j], poly[(j + 1) % n]) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     if corners.iter().any(|&c| point_in_polygon(c, poly)) {
         return true;
@@ -1489,7 +1630,20 @@ pub fn stroke_hits_polygon_mode(stroke: &Stroke, poly: &[DVec2], mode: LassoHitM
         return false;
     }
     if mode == LassoHitMode::Full {
-        return stroke.points.iter().all(|pt| point_in_polygon(pt.pos, poly));
+        if !stroke.points.iter().all(|pt| point_in_polygon(pt.pos, poly)) {
+            return false;
+        }
+        // Reject if any stroke segment exits a concave polygon even when its vertices lie inside.
+        let n = poly.len();
+        for seg in stroke.points.windows(2) {
+            let (a1, a2) = (seg[0].pos, seg[1].pos);
+            for i in 0..n {
+                if segments_intersect(a1, a2, poly[i], poly[(i + 1) % n]) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     if stroke.points.iter().any(|pt| point_in_polygon(pt.pos, poly)) {
         return true;
@@ -1678,6 +1832,126 @@ mod tests {
         assert_eq!(sel.ids, vec![a, c]);
         assert!(sel.undo_step(&doc));
         assert_eq!(sel.chunk_count(), 3);
+
+        // Undoable clear lets Ctrl+Z recover all circled chunks cleanly.
+        sel.clear_undoable();
+        assert!(sel.is_empty());
+        assert!(sel.undo_step(&doc));
+        assert_eq!(sel.chunk_count(), 3);
+        assert_eq!(sel.ids, vec![a, b, c]);
+    }
+
+    #[test]
+    fn concave_full_enclosure_rejects_crossing_straight_arrow() {
+        let mut doc = Document::new();
+        // C-shaped concave polygon opening to the right:
+        // top arm x:[0..100], y:[0..20]; spine x:[0..20], y:[0..100]; bottom arm x:[0..100], y:[80..100].
+        let c_poly = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(100.0, 0.0),
+            DVec2::new(100.0, 20.0),
+            DVec2::new(20.0, 20.0),
+            DVec2::new(20.0, 80.0),
+            DVec2::new(100.0, 80.0),
+            DVec2::new(100.0, 100.0),
+            DVec2::new(0.0, 100.0),
+        ];
+        // Straight 2-point arrow bridging top arm (80,10) to bottom arm (80,90):
+        // both endpoints are inside, but the segment cuts across empty exterior x=80, y=20..80!
+        let bridging_arrow = add_line(&mut doc, DVec2::new(80.0, 10.0), DVec2::new(80.0, 90.0));
+        // Label fully inside the top arm.
+        let inside_label = add_line(&mut doc, DVec2::new(30.0, 10.0), DVec2::new(70.0, 10.0));
+
+        let full = select_by_freeform_mode(&doc, &c_poly, LassoHitMode::Full);
+        assert_eq!(
+            full,
+            vec![inside_label],
+            "Full mode must reject straight strokes that cut outside a concave loop"
+        );
+        let partial = select_by_freeform_mode(&doc, &c_poly, LassoHitMode::Partial);
+        assert!(partial.contains(&bridging_arrow));
+        assert!(partial.contains(&inside_label));
+    }
+
+    #[test]
+    fn multi_lasso_local_in_place_rotate_scale_flip_keeps_chunk_centers_fixed() {
+        let mut doc = Document::new();
+        // Two asymmetric L-shaped labels placed far apart at (-200, 0) and (+200, 50),
+        // plus an unselected connector arrow between them.
+        let label_a = doc.alloc_id();
+        doc.commit_add(vec![Stroke::from_positions(
+            label_a,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &[
+                DVec2::new(-220.0, -10.0),
+                DVec2::new(-180.0, -10.0),
+                DVec2::new(-180.0, 10.0),
+            ],
+        )]);
+        let label_b = doc.alloc_id();
+        doc.commit_add(vec![Stroke::from_positions(
+            label_b,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &[
+                DVec2::new(180.0, 40.0),
+                DVec2::new(220.0, 40.0),
+                DVec2::new(220.0, 60.0),
+            ],
+        )]);
+        let arrow = add_line(&mut doc, DVec2::new(-160.0, 0.0), DVec2::new(160.0, 50.0));
+
+        let mut sel = Selection::default();
+        sel.push_chunk(vec![label_a], &doc);
+        sel.push_chunk(vec![label_b], &doc);
+        let orig_center_a = sel.chunks[0].center();
+        let orig_center_b = sel.chunks[1].center();
+
+        // 1. Rotate 180 deg in place (Ahmni's signature branch-label fix):
+        assert!(rotate_selection_instant(
+            &sel,
+            &mut doc,
+            MultiRotateMode::Local,
+            std::f64::consts::PI,
+        ));
+        sel.sync_with_doc(&doc);
+        assert!(
+            (sel.chunks[0].center() - orig_center_a).length() < 1e-6,
+            "Label A center must stay fixed during Local 180° rotate"
+        );
+        assert!(
+            (sel.chunks[1].center() - orig_center_b).length() < 1e-6,
+            "Label B center must stay fixed during Local 180° rotate"
+        );
+        // First point of label_a (-220, -10) should now be at (-180, +10) around center (-200, 0).
+        let sa = doc.stroke(label_a).unwrap();
+        assert!((sa.points[0].pos - DVec2::new(-180.0, 10.0)).length() < 1e-6);
+        // Unselected arrow is untouched.
+        assert_eq!(doc.stroke(arrow).unwrap().points[0].pos, DVec2::new(-160.0, 0.0));
+
+        // Single undo restores both labels atomically!
+        assert!(doc.undo());
+        assert!((doc.stroke(label_a).unwrap().points[0].pos - DVec2::new(-220.0, -10.0)).length() < 1e-6);
+
+        // 2. Scale 2x in place around each chunk's own center:
+        sel.sync_with_doc(&doc);
+        let mut s_sess = TransformSession::begin_slider(&sel, &doc, MultiRotateMode::Local).unwrap();
+        s_sess.set_uniform_scale(2.0);
+        assert!(s_sess.commit(&mut doc));
+        sel.sync_with_doc(&doc);
+        assert!((sel.chunks[0].center() - orig_center_a).length() < 1e-6);
+        assert!((sel.chunks[1].center() - orig_center_b).length() < 1e-6);
+        assert!((doc.stroke(label_a).unwrap().width - 4.0).abs() < 1e-6);
+
+        // 3. Flip H in place preserves centers and stroke width:
+        assert!(flip_selection_instant(&sel, &mut doc, MultiRotateMode::Local, true));
+        sel.sync_with_doc(&doc);
+        assert!((sel.chunks[0].center() - orig_center_a).length() < 1e-6);
+        assert!((sel.chunks[1].center() - orig_center_b).length() < 1e-6);
+        assert!((doc.stroke(label_a).unwrap().width - 4.0).abs() < 1e-6);
     }
 
     #[test]

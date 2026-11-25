@@ -28,17 +28,18 @@ use crate::renderer::{Renderer, Scene};
 use crate::selection::{
     BOX_PAD_PT, LassoDrag, LassoHitMode, LassoMode, MultiRotateMode, ROTATE_STEM_PT, Selection,
     TransformHandle, TransformSession, WheelOp, delete_selection, duplicate_selection_chunks,
-    find_enclosing_closed_shape, hit_test_selection, is_closed_shape_stroke, padded_screen_rect,
-    recolor_selection, select_at_point, select_by_box, select_by_box_mode, select_by_freeform_mode,
+    find_enclosing_closed_shape, flip_selection_instant, hit_test_selection,
+    is_closed_shape_stroke, padded_screen_rect, recolor_selection, rotate_selection_instant,
+    select_at_point, select_by_box, select_by_box_mode, select_by_freeform_mode,
     select_closed_shape_contents,
 };
 use crate::shapes::{ShapeBuilder, ShapeKind, build_shape_points};
 use crate::storage::{
-    AutoSaveWorker, EtchSnapshot, LibraryState, MaxFps, SortMode, create_folder, create_new_canvas,
-    default_library_root, delete_canvas, delete_folder, duplicate_canvas, ensure_library_root,
-    list_canvases, list_folders, load_etch, load_library_state, load_max_fps, move_canvas,
-    rename_canvas, rename_folder, sanitize_name, save_etch_atomic, save_library_state,
-    save_max_fps, unix_now_secs,
+    AutoSaveWorker, EtchSnapshot, LassoPrefs, LibraryState, MaxFps, SortMode, create_folder,
+    create_new_canvas, default_library_root, delete_canvas, delete_folder, duplicate_canvas,
+    ensure_library_root, list_canvases, list_folders, load_etch, load_lasso_prefs,
+    load_library_state, load_max_fps, move_canvas, rename_canvas, rename_folder, sanitize_name,
+    save_etch_atomic, save_lasso_prefs, save_library_state, save_max_fps, unix_now_secs,
 };
 use crate::ui::color_wheel::{PICKER_WIDTH, show_color_picker};
 use crate::ui::compact_palette::{
@@ -152,6 +153,12 @@ impl DragAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarSliderKind {
+    Rotate,
+    Scale,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TempToolKey {
     key: KeyCode,
@@ -182,11 +189,17 @@ pub struct EtchApp {
     temp_tool: Option<TempToolKey>,
     revert_tool_after_drag: Option<ActiveTool>,
 
-    // Selection, transform & eraser state (M2 + Multi-Lasso)
+    // Selection, transform & eraser state (M2 + Ahmni-style Multi-Lasso)
     lasso_mode: LassoMode,
     multi_lasso: bool,
-    lasso_hit_mode: LassoHitMode,
+    single_lasso_hit_mode: LassoHitMode,
+    multi_lasso_hit_mode: LassoHitMode,
     multi_rotate_mode: MultiRotateMode,
+    multi_subtract_mode: bool,
+    multi_move_mode: bool,
+    active_bar_slider: Option<BarSliderKind>,
+    bar_slider_angle_deg: f32,
+    bar_slider_scale: f32,
     lasso_drag: Option<LassoDrag>,
     selection: Selection,
     transform: Option<TransformSession>,
@@ -271,6 +284,7 @@ impl EtchApp {
         let autosave = AutoSaveWorker::spawn(move || {
             let _ = save_proxy.send_event(AppEvent::SaveCompleted);
         });
+        let lasso_prefs = load_lasso_prefs(&library_root);
 
         Self {
             window: None,
@@ -296,8 +310,14 @@ impl EtchApp {
             revert_tool_after_drag: None,
             lasso_mode: LassoMode::Freeform,
             multi_lasso: false,
-            lasso_hit_mode: LassoHitMode::Partial,
-            multi_rotate_mode: MultiRotateMode::Orbit,
+            single_lasso_hit_mode: lasso_prefs.single_hit_mode,
+            multi_lasso_hit_mode: lasso_prefs.multi_hit_mode,
+            multi_rotate_mode: MultiRotateMode::Local,
+            multi_subtract_mode: false,
+            multi_move_mode: false,
+            active_bar_slider: None,
+            bar_slider_angle_deg: 0.0,
+            bar_slider_scale: 1.0,
             lasso_drag: None,
             selection: Selection::default(),
             transform: None,
@@ -402,16 +422,78 @@ impl EtchApp {
         self.request_redraw();
     }
 
+    fn active_lasso_hit_mode(&self) -> LassoHitMode {
+        if self.multi_lasso {
+            self.multi_lasso_hit_mode
+        } else {
+            self.single_lasso_hit_mode
+        }
+    }
+
+    fn set_active_lasso_hit_mode(&mut self, mode: LassoHitMode) {
+        if self.multi_lasso {
+            self.multi_lasso_hit_mode = mode;
+        } else {
+            self.single_lasso_hit_mode = mode;
+        }
+        let prefs = LassoPrefs {
+            single_hit_mode: self.single_lasso_hit_mode,
+            multi_hit_mode: self.multi_lasso_hit_mode,
+        };
+        let _ = save_lasso_prefs(&self.library_root, prefs);
+        let prefix = if self.multi_lasso { "Multi-Lasso" } else { "Lasso" };
+        self.set_toast(match mode {
+            LassoHitMode::Full => format!("{prefix}: Full enclosure (skips arrows)"),
+            LassoHitMode::Partial => format!("{prefix}: Partial touch"),
+        });
+    }
+
+    fn is_lasso_subtracting(&self) -> bool {
+        self.modifiers.alt_key() || (self.multi_lasso && self.multi_subtract_mode)
+    }
+
+    /// In Loop-First Multi-Lasso (Ahmni style), canvas drags always draw new loops
+    /// unless the user explicitly enables Move/Handles (`✥`) or holds `Ctrl`.
+    fn multi_handles_enabled(&self) -> bool {
+        !self.multi_lasso || self.multi_move_mode || self.modifiers.control_key()
+    }
+
+    fn reset_multi_bar_state(&mut self) {
+        self.multi_subtract_mode = false;
+        self.multi_move_mode = false;
+        self.active_bar_slider = None;
+        self.bar_slider_angle_deg = 0.0;
+        self.bar_slider_scale = 1.0;
+    }
+
     fn commit_wheel_transform_if_any(&mut self) {
-        if self.wheel_transform_deadline.take().is_some()
-            && let Some(session) = self.transform.take()
-        {
+        let should_commit = self.wheel_transform_deadline.take().is_some()
+            || self
+                .transform
+                .as_ref()
+                .is_some_and(|s| s.handle == TransformHandle::Slider);
+        if should_commit && let Some(session) = self.transform.take() {
             if session.commit(&mut self.doc) {
                 self.selection.clear_step_history();
                 self.selection.sync_with_doc(&self.doc);
             }
+            self.bar_slider_angle_deg = 0.0;
+            self.bar_slider_scale = 1.0;
             self.request_redraw();
         }
+    }
+
+    fn activate_lasso_variant(&mut self, multi: bool) {
+        self.commit_wheel_transform_if_any();
+        let switched_variant = self.tool == ActiveTool::Lasso && self.multi_lasso != multi;
+        if switched_variant {
+            // Switching Single Lasso (branch move) -> Multi-Lasso (label circling) starts clean.
+            self.selection.clear();
+            self.last_lasso_tap = None;
+        }
+        self.multi_lasso = multi;
+        self.reset_multi_bar_state();
+        self.select_tool(ActiveTool::Lasso);
     }
 
     fn select_tool(&mut self, tool: ActiveTool) {
@@ -419,6 +501,7 @@ impl EtchApp {
         if self.tool != tool && tool != ActiveTool::Lasso {
             self.selection.clear();
             self.last_lasso_tap = None;
+            self.reset_multi_bar_state();
         }
         match tool {
             ActiveTool::Pen => {
@@ -472,15 +555,19 @@ impl EtchApp {
             || self.selection.is_empty()
             || self.is_pan_active()
             || self.is_zoom_drag_modifier_active()
-            || self.modifiers.alt_key()
+            || self.is_lasso_subtracting()
+            || !self.multi_handles_enabled()
             || self.pointer_over_ui
         {
             return None;
         }
         let cursor = self.cursor_pos?;
+        // When Move/Handles is explicitly enabled in Multi-Lasso, allow dragging anywhere
+        // inside the outer bounds too so thin scattered text nodes are easy to grab.
+        let restrict_to_chunks = self.multi_lasso && !self.multi_move_mode;
         hit_test_selection(
             &self.selection,
-            self.multi_lasso,
+            restrict_to_chunks,
             &self.camera,
             self.scale_factor,
             cursor,
@@ -527,7 +614,7 @@ impl EtchApp {
             TransformHandle::EdgeN | TransformHandle::EdgeS => CursorIcon::NsResize,
             TransformHandle::EdgeE | TransformHandle::EdgeW => CursorIcon::EwResize,
             TransformHandle::Rotate => CursorIcon::Grab,
-            TransformHandle::Wheel => CursorIcon::Default,
+            TransformHandle::Wheel | TransformHandle::Slider => CursorIcon::Default,
         };
         let icon = match self.drag_action {
             DragAction::Pan => CursorIcon::Grabbing,
@@ -761,12 +848,13 @@ impl EtchApp {
             ActiveTool::Pen | ActiveTool::Highlighter => self.begin_stroke(cursor),
             ActiveTool::Shape => self.begin_shape(cursor),
             ActiveTool::Lasso => {
-                let alt = self.modifiers.alt_key();
+                let subtracting = self.is_lasso_subtracting();
                 let shift = self.modifiers.shift_key();
                 let ctrl = self.modifiers.control_key();
+                let handles_enabled = self.multi_handles_enabled();
 
                 // Double-tap a closed shape (border OR empty interior) -> select shape + all contents!
-                if !alt
+                if !subtracting
                     && !ctrl
                     && let Some((t_prev, pos_prev, prev_id_opt)) = self.last_lasso_tap
                     && t_prev.elapsed().as_millis() <= 400
@@ -785,13 +873,15 @@ impl EtchApp {
                         } else {
                             self.selection.set(contents, &self.doc);
                         }
-                        if let Some(session) = TransformSession::begin_with_mode(
-                            &self.selection,
-                            &self.doc,
-                            TransformHandle::Interior,
-                            world,
-                            self.multi_rotate_mode,
-                        ) {
+                        if handles_enabled
+                            && let Some(session) = TransformSession::begin_with_mode(
+                                &self.selection,
+                                &self.doc,
+                                TransformHandle::Interior,
+                                world,
+                                self.multi_rotate_mode,
+                            )
+                        {
                             if let Some(t) = &mut self.temp_tool
                                 && matches!(t.key, KeyCode::KeyA | KeyCode::KeyL)
                             {
@@ -805,11 +895,12 @@ impl EtchApp {
                     }
                 }
 
-                if !alt
+                if !subtracting
+                    && handles_enabled
                     && !self.selection.is_empty()
                     && let Some(handle) = hit_test_selection(
                         &self.selection,
-                        self.multi_lasso,
+                        self.multi_lasso && !self.multi_move_mode,
                         &self.camera,
                         self.scale_factor,
                         cursor,
@@ -950,12 +1041,13 @@ impl EtchApp {
                     && !cancelled
                 {
                     let shift = self.modifiers.shift_key();
-                    let alt = self.modifiers.alt_key();
+                    let subtracting = self.is_lasso_subtracting();
+                    let hit_mode = self.active_lasso_hit_mode();
                     if drag.is_tap(&self.camera, self.scale_factor) {
                         let hit_r = 10.0 * self.scale_factor / self.camera.zoom;
                         let tap_px = self.camera.world_to_screen(drag.anchor_world());
                         if let Some(id) = select_at_point(&self.doc, drag.anchor_world(), hit_r) {
-                            if alt {
+                            if subtracting {
                                 self.selection.subtract(&[id], &self.doc);
                                 self.last_lasso_tap = None;
                             } else if self.multi_lasso {
@@ -972,23 +1064,26 @@ impl EtchApp {
                             let enclosing =
                                 find_enclosing_closed_shape(&self.doc, drag.anchor_world());
                             self.last_lasso_tap = Some((Instant::now(), tap_px, enclosing));
-                            if !shift && !alt && !(self.multi_lasso && enclosing.is_some()) {
+                            // In Multi-Lasso (Ahmni style), never wipe circled chunks on a stray
+                            // empty-canvas tap — require explicit Esc or the bar's × button.
+                            if !shift && !subtracting && !self.multi_lasso {
                                 self.selection.clear();
+                                self.reset_multi_bar_state();
                             }
                         }
                     } else {
                         self.last_lasso_tap = None;
                         let hits = match drag {
                             LassoDrag::Freeform(pts) => {
-                                select_by_freeform_mode(&self.doc, &pts, self.lasso_hit_mode)
+                                select_by_freeform_mode(&self.doc, &pts, hit_mode)
                             }
                             LassoDrag::Box { start, current } => select_by_box_mode(
                                 &self.doc,
                                 Aabb::from_corners(start, current),
-                                self.lasso_hit_mode,
+                                hit_mode,
                             ),
                         };
-                        if alt {
+                        if subtracting {
                             self.selection.subtract(&hits, &self.doc);
                         } else if self.multi_lasso {
                             self.selection.push_chunk(hits, &self.doc);
@@ -997,6 +1092,9 @@ impl EtchApp {
                         } else {
                             self.selection.set(hits, &self.doc);
                         }
+                    }
+                    if self.selection.is_empty() {
+                        self.reset_multi_bar_state();
                     }
                 }
                 self.drag_action = DragAction::None;
@@ -1035,7 +1133,12 @@ impl EtchApp {
         self.builder.is_some()
             || self.shape_builder.is_some()
             || self.lasso_drag.is_some()
-            || (self.transform.is_some() && self.wheel_transform_deadline.is_none())
+            || (self.transform.is_some()
+                && self.wheel_transform_deadline.is_none()
+                && self
+                    .transform
+                    .as_ref()
+                    .is_some_and(|s| s.handle != TransformHandle::Slider))
             || self.eraser.is_some()
     }
 
@@ -1296,33 +1399,48 @@ impl EtchApp {
                 self.lasso_mode = m;
                 self.request_redraw();
             }
+            UiAction::SelectSingleLasso => {
+                self.temp_tool = None;
+                self.activate_lasso_variant(false);
+            }
+            UiAction::SelectMultiLasso => {
+                self.temp_tool = None;
+                self.activate_lasso_variant(true);
+                let hit = match self.active_lasso_hit_mode() {
+                    LassoHitMode::Full => "Full",
+                    LassoHitMode::Partial => "Partial",
+                };
+                self.set_toast(format!(
+                    "Multi-Lasso ({hit} · {} in-place)",
+                    self.multi_rotate_mode.label()
+                ));
+            }
             UiAction::ToggleMultiLasso => {
-                self.multi_lasso = !self.multi_lasso;
+                let next = !self.multi_lasso;
+                self.activate_lasso_variant(next);
                 self.set_toast(if self.multi_lasso {
-                    "Multi-Lasso ON (chunks accumulate · Orbit upright)"
+                    "Multi-Lasso ON (Full · Local in-place)"
                 } else {
                     "Single Lasso"
                 });
             }
+            UiAction::SetLassoHitMode(mode) => {
+                self.set_active_lasso_hit_mode(mode);
+            }
             UiAction::ToggleLassoHitMode => {
-                self.lasso_hit_mode = match self.lasso_hit_mode {
+                let next = match self.active_lasso_hit_mode() {
                     LassoHitMode::Partial => LassoHitMode::Full,
                     LassoHitMode::Full => LassoHitMode::Partial,
                 };
-                self.set_toast(match self.lasso_hit_mode {
-                    LassoHitMode::Full => "Lasso: Full enclosure only",
-                    LassoHitMode::Partial => "Lasso: Partial touch",
-                });
+                self.set_active_lasso_hit_mode(next);
             }
             UiAction::ToggleMultiRotateMode => {
                 self.commit_wheel_transform_if_any();
-                self.multi_rotate_mode = match self.multi_rotate_mode {
-                    MultiRotateMode::Orbit => MultiRotateMode::Rigid,
-                    MultiRotateMode::Rigid => MultiRotateMode::Orbit,
-                };
+                self.multi_rotate_mode = self.multi_rotate_mode.next();
                 self.set_toast(match self.multi_rotate_mode {
-                    MultiRotateMode::Orbit => "Multi-Lasso Rotate: Orbit (upright text)",
-                    MultiRotateMode::Rigid => "Multi-Lasso Rotate: Rigid",
+                    MultiRotateMode::Local => "Multi-Lasso: Local (rotate/scale each node in place)",
+                    MultiRotateMode::Orbit => "Multi-Lasso: Orbit (move around hub, keep text upright)",
+                    MultiRotateMode::Rigid => "Multi-Lasso: Rigid (locked group)",
                 });
             }
             UiAction::ToggleEraserMode => {
@@ -1942,7 +2060,7 @@ impl EtchApp {
             shape_kind: self.shape_kind,
             lasso_mode: self.lasso_mode,
             multi_lasso: self.multi_lasso,
-            lasso_hit_mode: self.lasso_hit_mode,
+            lasso_hit_mode: self.active_lasso_hit_mode(),
             eraser_mode: self.eraser_mode,
             is_pan_active: self.is_pan_active(),
             grid_enabled: self.grid_enabled,
@@ -2132,7 +2250,7 @@ impl EtchApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "1-8 Presets · C Colors · Tab Palette · Space/H Pan · E Eraser · A Lasso (Scroll Resize · Shift+Scroll Rotate) · F Fit · G Grid · F1 Hints · F3 Stats  ·  {coords}"
+                                "1-8 Presets · C Colors · Tab Palette · Space/H Pan · E Eraser · A Lasso · S Multi-Lasso (O Mode · Shift+X Full · Ctrl+Drag Move · Shift+Scroll Rotate) · F Fit · G Grid · F1 Hints · F3 Stats  ·  {coords}"
                             ))
                             .font(FontId::monospace(11.0))
                             .color(Color32::from_rgb(105, 112, 126)),
@@ -2288,11 +2406,12 @@ impl EtchApp {
                         if self.drag_action == DragAction::None
                             && self.hovered_transform_handle().is_none()
                         {
-                            painter.circle_stroke(
-                                pos_pt,
-                                5.5,
-                                Stroke::new(1.1, Color32::from_rgba_unmultiplied(56, 189, 248, 170)),
-                            );
+                            let ring_col = if self.is_lasso_subtracting() {
+                                Color32::from_rgba_unmultiplied(248, 113, 113, 200)
+                            } else {
+                                Color32::from_rgba_unmultiplied(56, 189, 248, 170)
+                            };
+                            painter.circle_stroke(pos_pt, 5.5, Stroke::new(1.1, ring_col));
                         }
                     }
                 }
@@ -2340,7 +2459,7 @@ impl EtchApp {
 
         // 1. In-progress lasso path / box
         if let Some(drag) = &self.lasso_drag {
-            let subtracting = self.modifiers.alt_key();
+            let subtracting = self.is_lasso_subtracting();
             let lasso_col = if subtracting {
                 Color32::from_rgb(248, 113, 113)
             } else {
@@ -2414,6 +2533,11 @@ impl EtchApp {
         }
 
         let hovered = self.hovered_transform_handle();
+        let handles_enabled = self.multi_handles_enabled();
+        let is_slider_transform = self
+            .transform
+            .as_ref()
+            .is_some_and(|s| s.handle == TransformHandle::Slider);
 
         if let Some(session) = &self.transform {
             // Draw individual live chunk outlines in Multi-Lasso!
@@ -2442,18 +2566,26 @@ impl EtchApp {
                         chunk_stroke,
                     ));
                 }
-                // Subtle center pivot crosshair when orbiting / rotating / spreading
-                let piv = world_to_pt(session.transform.pivot);
-                let piv_col = Color32::from_rgba_unmultiplied(125, 211, 252, 180);
-                painter.line_segment(
-                    [Pos2::new(piv.x - 6.0, piv.y), Pos2::new(piv.x + 6.0, piv.y)],
-                    Stroke::new(1.2, piv_col),
-                );
-                painter.line_segment(
-                    [Pos2::new(piv.x, piv.y - 6.0), Pos2::new(piv.x, piv.y + 6.0)],
-                    Stroke::new(1.2, piv_col),
-                );
-                painter.circle_stroke(piv, 3.0, Stroke::new(1.1, piv_col));
+                let piv_col = Color32::from_rgba_unmultiplied(125, 211, 252, 200);
+                if session.is_local_active() {
+                    // Per-chunk pivot dots show every chunk rotating/scaling around its own center!
+                    for cw in session.chunk_centers_world() {
+                        let pt = world_to_pt(cw);
+                        painter.circle_filled(pt, 2.6, piv_col);
+                    }
+                } else {
+                    // Subtle group center pivot crosshair when orbiting / rigid rotating / spreading
+                    let piv = world_to_pt(session.transform.pivot);
+                    painter.line_segment(
+                        [Pos2::new(piv.x - 6.0, piv.y), Pos2::new(piv.x + 6.0, piv.y)],
+                        Stroke::new(1.2, piv_col),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(piv.x, piv.y - 6.0), Pos2::new(piv.x, piv.y + 6.0)],
+                        Stroke::new(1.2, piv_col),
+                    );
+                    painter.circle_stroke(piv, 3.0, Stroke::new(1.1, piv_col));
+                }
             }
 
             // Live transformed outer quad (supports rotation!)
@@ -2464,7 +2596,6 @@ impl EtchApp {
                 world_to_pt(corners_w[2]),
                 world_to_pt(corners_w[3]),
             ];
-            // Expand slightly outward along local axes so box never hugs ink tightly.
             let pad = BOX_PAD_PT as f32;
             let ex = (c[1] - c[0]).normalized();
             let ey = (c[3] - c[0]).normalized();
@@ -2474,50 +2605,59 @@ impl EtchApp {
                 c[2] += (ex + ey) * pad;
                 c[3] += (-ex + ey) * pad;
             }
-            let outer_col = if session.is_multi() {
-                Color32::from_rgba_unmultiplied(56, 189, 248, 120)
-            } else {
-                cyan
-            };
-            painter.add(egui::Shape::closed_line(c.to_vec(), Stroke::new(1.5, outer_col)));
-            for pt in c {
-                let r = Rect::from_center_size(pt, Vec2::splat(7.5));
-                painter.rect_filled(r, 1.5, handle_fill);
-                painter.rect_stroke(r, 1.5, Stroke::new(1.5, cyan), egui::StrokeKind::Middle);
-            }
-            // Side midpoint handles (stay visible during transform)
-            for i in 0..4 {
-                let mid = Pos2::new(
-                    (c[i].x + c[(i + 1) % 4].x) * 0.5,
-                    (c[i].y + c[(i + 1) % 4].y) * 0.5,
-                );
-                painter.circle_filled(mid, 3.0, handle_fill);
-                painter.circle_stroke(mid, 3.0, Stroke::new(1.3, cyan));
-            }
-            // Rotation stem + knob
-            let top_mid = Pos2::new((c[0].x + c[1].x) * 0.5, (c[0].y + c[1].y) * 0.5);
-            let up = if ey.length_sq() > 0.5 { -ey } else { Vec2::new(0.0, -1.0) };
-            let rot_pos = top_mid + up * ROTATE_STEM_PT as f32;
-            painter.line_segment([top_mid, rot_pos], Stroke::new(1.2, cyan));
-            painter.circle_filled(rot_pos, 5.0, cyan);
-            if session.is_orbit_active() {
-                painter.circle_stroke(
-                    rot_pos,
-                    8.0,
-                    Stroke::new(1.1, Color32::from_rgba_unmultiplied(125, 211, 252, 185)),
-                );
+            if !session.is_multi() || handles_enabled {
+                let outer_col = if session.is_multi() {
+                    Color32::from_rgba_unmultiplied(56, 189, 248, 120)
+                } else {
+                    cyan
+                };
+                painter.add(egui::Shape::closed_line(c.to_vec(), Stroke::new(1.5, outer_col)));
+                for pt in c {
+                    let r = Rect::from_center_size(pt, Vec2::splat(7.5));
+                    painter.rect_filled(r, 1.5, handle_fill);
+                    painter.rect_stroke(r, 1.5, Stroke::new(1.5, cyan), egui::StrokeKind::Middle);
+                }
+                for i in 0..4 {
+                    let mid = Pos2::new(
+                        (c[i].x + c[(i + 1) % 4].x) * 0.5,
+                        (c[i].y + c[(i + 1) % 4].y) * 0.5,
+                    );
+                    painter.circle_filled(mid, 3.0, handle_fill);
+                    painter.circle_stroke(mid, 3.0, Stroke::new(1.3, cyan));
+                }
+                let top_mid = Pos2::new((c[0].x + c[1].x) * 0.5, (c[0].y + c[1].y) * 0.5);
+                let up = if ey.length_sq() > 0.5 { -ey } else { Vec2::new(0.0, -1.0) };
+                let rot_pos = top_mid + up * ROTATE_STEM_PT as f32;
+                painter.line_segment([top_mid, rot_pos], Stroke::new(1.2, cyan));
+                painter.circle_filled(rot_pos, 5.0, cyan);
+                if session.is_orbit_active() || session.is_local_active() {
+                    painter.circle_stroke(
+                        rot_pos,
+                        8.0,
+                        Stroke::new(1.1, Color32::from_rgba_unmultiplied(125, 211, 252, 185)),
+                    );
+                }
             }
 
             // Tiny live readout badge
-            let badge = match session.handle {
-                TransformHandle::Rotate => {
-                    let deg = session.transform.angle.to_degrees();
-                    if session.is_orbit_active() {
-                        format!("Orbit {deg:+.0}°")
-                    } else {
-                        format!("{deg:+.0}°")
-                    }
+            let rot_badge = |deg: f64| {
+                if session.is_local_active() {
+                    format!("Local {deg:+.0}°")
+                } else if session.is_orbit_active() {
+                    format!("Orbit {deg:+.0}°")
+                } else {
+                    format!("{deg:+.0}°")
                 }
+            };
+            let scale_badge = |s: f64| {
+                if session.is_local_active() {
+                    format!("Local {s:.2}×")
+                } else {
+                    format!("{s:.2}×")
+                }
+            };
+            let badge = match session.handle {
+                TransformHandle::Rotate => rot_badge(session.transform.angle.to_degrees()),
                 TransformHandle::CornerNW
                 | TransformHandle::CornerNE
                 | TransformHandle::CornerSE
@@ -2525,7 +2665,7 @@ impl EtchApp {
                     if (session.spread - 1.0).abs() > 1e-4 {
                         format!("Spread {:.2}×", session.spread)
                     } else {
-                        format!("{:.2}×", session.transform.scale.x)
+                        scale_badge(session.transform.scale.x)
                     }
                 }
                 TransformHandle::EdgeE | TransformHandle::EdgeW => {
@@ -2538,16 +2678,9 @@ impl EtchApp {
                     "{:+.0}, {:+.0}",
                     session.transform.translation.x, session.transform.translation.y
                 ),
-                TransformHandle::Wheel => match session.last_wheel_op {
-                    WheelOp::Scale => format!("{:.2}×", session.transform.scale.x),
-                    WheelOp::Rotate => {
-                        let deg = session.transform.angle.to_degrees();
-                        if session.is_orbit_active() {
-                            format!("Orbit {deg:+.0}°")
-                        } else {
-                            format!("{deg:+.0}°")
-                        }
-                    }
+                TransformHandle::Wheel | TransformHandle::Slider => match session.last_wheel_op {
+                    WheelOp::Scale => scale_badge(session.transform.scale.x),
+                    WheelOp::Rotate => rot_badge(session.transform.angle.to_degrees()),
                     WheelOp::Spread => format!("Spread {:.2}×", session.spread),
                 },
             };
@@ -2569,10 +2702,12 @@ impl EtchApp {
                 egui::StrokeKind::Middle,
             );
             painter.galley(bg.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
-            return;
+            if !is_slider_transform {
+                return;
+            }
         }
 
-        // Idle selection transform box
+        // Idle selection transform box (skipped while a live Slider transform is drawing chunk quads)
         let (min_px, max_px) =
             padded_screen_rect(self.selection.bounds, &self.camera, self.scale_factor);
         let rect = Rect::from_min_max(
@@ -2582,125 +2717,144 @@ impl EtchApp {
         let mid_x = rect.center().x;
         let mid_y = rect.center().y;
         let is_multi = self.selection.is_multi();
+        let multi_ui = self.multi_lasso || is_multi;
 
-        if is_multi {
-            // Draw each individual chunk's own crisp padded frame + subtle fill tint
-            // (leaving empty space between chunks visibly open for circling more chunks!).
-            let chunk_fill_alpha = if hovered == Some(TransformHandle::Interior) {
-                26
-            } else {
-                14
-            };
-            for chunk in &self.selection.chunks {
-                if chunk.bounds.is_empty() {
-                    continue;
+        if !is_slider_transform {
+            if multi_ui && !self.selection.chunks.is_empty() {
+                // Draw each individual chunk's own crisp padded frame (clean Ahmni look!).
+                let chunk_fill_alpha = if hovered == Some(TransformHandle::Interior) {
+                    26
+                } else {
+                    14
+                };
+                for chunk in &self.selection.chunks {
+                    if chunk.bounds.is_empty() {
+                        continue;
+                    }
+                    let (cmin, cmax) =
+                        padded_screen_rect(chunk.bounds, &self.camera, self.scale_factor);
+                    let crect = Rect::from_min_max(
+                        Pos2::new(cmin.x as f32 / sf, cmin.y as f32 / sf),
+                        Pos2::new(cmax.x as f32 / sf, cmax.y as f32 / sf),
+                    );
+                    painter.rect_filled(
+                        crect,
+                        3.0,
+                        Color32::from_rgba_unmultiplied(56, 189, 248, chunk_fill_alpha),
+                    );
+                    painter.rect_stroke(
+                        crect,
+                        3.0,
+                        Stroke::new(1.4, cyan),
+                        egui::StrokeKind::Middle,
+                    );
                 }
-                let (cmin, cmax) = padded_screen_rect(chunk.bounds, &self.camera, self.scale_factor);
-                let crect = Rect::from_min_max(
-                    Pos2::new(cmin.x as f32 / sf, cmin.y as f32 / sf),
-                    Pos2::new(cmax.x as f32 / sf, cmax.y as f32 / sf),
-                );
-                painter.rect_filled(
-                    crect,
-                    3.0,
-                    Color32::from_rgba_unmultiplied(56, 189, 248, chunk_fill_alpha),
-                );
-                painter.rect_stroke(
-                    crect,
-                    3.0,
-                    Stroke::new(1.4, cyan),
-                    egui::StrokeKind::Middle,
-                );
-            }
-            // Subtle dashed outer frame tying the shared handles together
-            let outer_col = Color32::from_rgba_unmultiplied(56, 189, 248, 105);
-            let outer_pts = [
-                rect.left_top(),
-                rect.right_top(),
-                rect.right_bottom(),
-                rect.left_bottom(),
-                rect.left_top(),
-            ];
-            painter.add(egui::Shape::dashed_line(
-                &outer_pts,
-                Stroke::new(1.1, outer_col),
-                6.0,
-                4.0,
-            ));
-        } else {
-            let interior_alpha = if hovered == Some(TransformHandle::Interior) {
-                24
+                if is_multi && handles_enabled {
+                    let outer_col = Color32::from_rgba_unmultiplied(56, 189, 248, 105);
+                    let outer_pts = [
+                        rect.left_top(),
+                        rect.right_top(),
+                        rect.right_bottom(),
+                        rect.left_bottom(),
+                        rect.left_top(),
+                    ];
+                    painter.add(egui::Shape::dashed_line(
+                        &outer_pts,
+                        Stroke::new(1.1, outer_col),
+                        6.0,
+                        4.0,
+                    ));
+                }
             } else {
-                11
-            };
-            painter.rect_filled(
-                rect,
-                2.0,
-                Color32::from_rgba_unmultiplied(56, 189, 248, interior_alpha),
-            );
-            painter.rect_stroke(rect, 2.0, Stroke::new(1.4, cyan), egui::StrokeKind::Middle);
+                let interior_alpha = if hovered == Some(TransformHandle::Interior) {
+                    24
+                } else {
+                    11
+                };
+                painter.rect_filled(
+                    rect,
+                    2.0,
+                    Color32::from_rgba_unmultiplied(56, 189, 248, interior_alpha),
+                );
+                painter.rect_stroke(rect, 2.0, Stroke::new(1.4, cyan), egui::StrokeKind::Middle);
+            }
+
+            // Show outer transform handles in Single Lasso, or in Multi-Lasso when Move/Ctrl is active
+            if handles_enabled {
+                let top_mid = Pos2::new(mid_x, rect.min.y);
+                let rot_pos = Pos2::new(mid_x, rect.min.y - ROTATE_STEM_PT as f32);
+                painter.line_segment([top_mid, rot_pos], Stroke::new(1.2, cyan));
+                let rot_hot = hovered == Some(TransformHandle::Rotate);
+                painter.circle_filled(
+                    rot_pos,
+                    if rot_hot { 6.0 } else { 5.0 },
+                    if rot_hot { cyan } else { handle_fill },
+                );
+                painter.circle_stroke(
+                    rot_pos,
+                    if rot_hot { 6.0 } else { 5.0 },
+                    Stroke::new(1.5, cyan),
+                );
+                if is_multi
+                    && matches!(
+                        self.multi_rotate_mode,
+                        MultiRotateMode::Local | MultiRotateMode::Orbit
+                    )
+                {
+                    painter.circle_stroke(
+                        rot_pos,
+                        if rot_hot { 9.5 } else { 8.5 },
+                        Stroke::new(1.1, Color32::from_rgba_unmultiplied(125, 211, 252, 185)),
+                    );
+                }
+
+                let corners = [
+                    (TransformHandle::CornerNW, rect.left_top()),
+                    (TransformHandle::CornerNE, rect.right_top()),
+                    (TransformHandle::CornerSE, rect.right_bottom()),
+                    (TransformHandle::CornerSW, rect.left_bottom()),
+                ];
+                for (h, pos) in corners {
+                    let hot = hovered == Some(h);
+                    let sz = if hot { 9.5 } else { 8.0 };
+                    let r = Rect::from_center_size(pos, Vec2::splat(sz));
+                    painter.rect_filled(r, 1.5, if hot { cyan } else { handle_fill });
+                    painter.rect_stroke(
+                        r,
+                        1.5,
+                        Stroke::new(1.5, cyan),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+
+                let edges = [
+                    (TransformHandle::EdgeN, Pos2::new(mid_x, rect.min.y), Vec2::new(14.0, 5.5)),
+                    (TransformHandle::EdgeS, Pos2::new(mid_x, rect.max.y), Vec2::new(14.0, 5.5)),
+                    (TransformHandle::EdgeE, Pos2::new(rect.max.x, mid_y), Vec2::new(5.5, 14.0)),
+                    (TransformHandle::EdgeW, Pos2::new(rect.min.x, mid_y), Vec2::new(5.5, 14.0)),
+                ];
+                for (h, pos, size) in edges {
+                    let hot = hovered == Some(h);
+                    let r = Rect::from_center_size(
+                        pos,
+                        if hot { size + Vec2::splat(1.5) } else { size },
+                    );
+                    painter.rect_filled(r, 2.5, if hot { cyan } else { handle_fill });
+                    painter.rect_stroke(
+                        r,
+                        2.5,
+                        Stroke::new(1.4, cyan),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+            }
         }
 
-        // Rotation stem + knob
-        let top_mid = Pos2::new(mid_x, rect.min.y);
-        let rot_pos = Pos2::new(mid_x, rect.min.y - ROTATE_STEM_PT as f32);
-        painter.line_segment([top_mid, rot_pos], Stroke::new(1.2, cyan));
-        let rot_hot = hovered == Some(TransformHandle::Rotate);
-        painter.circle_filled(
-            rot_pos,
-            if rot_hot { 6.0 } else { 5.0 },
-            if rot_hot { cyan } else { handle_fill },
-        );
-        painter.circle_stroke(rot_pos, if rot_hot { 6.0 } else { 5.0 }, Stroke::new(1.5, cyan));
-        if is_multi && self.multi_rotate_mode == MultiRotateMode::Orbit {
-            // Orbit-ring accent indicates chunks will stay upright while rotating!
-            painter.circle_stroke(
-                rot_pos,
-                if rot_hot { 9.5 } else { 8.5 },
-                Stroke::new(1.1, Color32::from_rgba_unmultiplied(125, 211, 252, 185)),
-            );
-        }
-
-        // 4 Corner handles (Uniform Resize; Alt+drag spreads in Multi-Lasso)
-        let corners = [
-            (TransformHandle::CornerNW, rect.left_top()),
-            (TransformHandle::CornerNE, rect.right_top()),
-            (TransformHandle::CornerSE, rect.right_bottom()),
-            (TransformHandle::CornerSW, rect.left_bottom()),
-        ];
-        for (h, pos) in corners {
-            let hot = hovered == Some(h);
-            let sz = if hot { 9.5 } else { 8.0 };
-            let r = Rect::from_center_size(pos, Vec2::splat(sz));
-            painter.rect_filled(r, 1.5, if hot { cyan } else { handle_fill });
-            painter.rect_stroke(r, 1.5, Stroke::new(1.5, cyan), egui::StrokeKind::Middle);
-        }
-
-        // 4 Side handles (Stretch X / Y)
-        let edges = [
-            (TransformHandle::EdgeN, Pos2::new(mid_x, rect.min.y), Vec2::new(14.0, 5.5)),
-            (TransformHandle::EdgeS, Pos2::new(mid_x, rect.max.y), Vec2::new(14.0, 5.5)),
-            (TransformHandle::EdgeE, Pos2::new(rect.max.x, mid_y), Vec2::new(5.5, 14.0)),
-            (TransformHandle::EdgeW, Pos2::new(rect.min.x, mid_y), Vec2::new(5.5, 14.0)),
-        ];
-        for (h, pos, size) in edges {
-            let hot = hovered == Some(h);
-            let r = Rect::from_center_size(pos, if hot { size + Vec2::splat(1.5) } else { size });
-            painter.rect_filled(r, 2.5, if hot { cyan } else { handle_fill });
-            painter.rect_stroke(r, 2.5, Stroke::new(1.4, cyan), egui::StrokeKind::Middle);
-        }
-
-        // 3. Floating Selection Action Bar (Orbit/Rigid · Recolor · Duplicate · PNG · Delete)
+        // 3. Floating Selection Action Bar (+ Ahmni-style Inline Rotate / Scale Slider)
         let vp_pt = Vec2::new(
             self.camera.viewport.x as f32 / sf,
             self.camera.viewport.y as f32 / sf,
         );
-        let bar_y = if rect.max.y + 54.0 < vp_pt.y - 34.0 {
-            rect.max.y + 12.0
-        } else {
-            (rect.min.y - ROTATE_STEM_PT as f32 - 48.0).max(60.0)
-        };
-
         let has_strokes = self
             .selection
             .ids
@@ -2715,39 +2869,272 @@ impl EtchApp {
                 .all(|s| s.kind == InkKind::Highlighter);
         let recolor_palette: &[[u8; 4]] = if all_highlighters {
             &HIGHLIGHTER_QUICK_COLORS
+        } else if multi_ui {
+            &COMPACT_PALETTE_COLORS[..5]
         } else {
             &COMPACT_PALETTE_COLORS[..7]
         };
 
-        let multi_extra_w = if is_multi { 88.0f32 } else { 0.0f32 };
-        let bar_w = (if has_strokes { 340.0f32 } else { 160.0f32 }) + multi_extra_w;
-        let bar_x = (mid_x - bar_w * 0.5).clamp(14.0, (vp_pt.x - bar_w - 14.0).max(14.0));
+        let mut instant_rotate_deg: Option<f64> = None;
+        let mut instant_scale_factor: Option<f64> = None;
+        let mut instant_flip_h = false;
+        let mut instant_flip_v = false;
+        let mut do_clear_sel = false;
+        let mut do_undo_loop = false;
+        let mut slider_changed_angle: Option<f32> = None;
+        let mut slider_changed_scale: Option<f32> = None;
+        let mut slider_commit = false;
 
-        egui::Area::new(egui::Id::unique("etch_selection_bar"))
-            .fixed_pos(Pos2::new(bar_x, bar_y))
-            .fade_in(false)
-            .show(ctx, |ui| {
+        let dock_bottom_center = multi_ui || self.active_bar_slider.is_some();
+        let area = if dock_bottom_center {
+            egui::Area::new(egui::Id::unique("etch_selection_bar"))
+                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0))
+                .fade_in(false)
+        } else {
+            let bar_y = if rect.max.y + 54.0 < vp_pt.y - 34.0 {
+                rect.max.y + 12.0
+            } else {
+                (rect.min.y - ROTATE_STEM_PT as f32 - 48.0).max(60.0)
+            };
+            let bar_w = if has_strokes { 440.0f32 } else { 260.0f32 };
+            let bar_x = (mid_x - bar_w * 0.5).clamp(14.0, (vp_pt.x - bar_w - 14.0).max(14.0));
+            egui::Area::new(egui::Id::unique("etch_selection_bar"))
+                .fixed_pos(Pos2::new(bar_x, bar_y))
+                .fade_in(false)
+        };
+
+        area.show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
+
+                // Inline Ahmni-style Slider Strip (directly above the action bar)
+                if let Some(slider_kind) = self.active_bar_slider {
+                    hud_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                            match slider_kind {
+                                BarSliderKind::Rotate => {
+                                    let m90 = ui
+                                        .add(pill_button("-90°", false))
+                                        .on_hover_text("Rotate -90°");
+                                    if m90.clicked() {
+                                        instant_rotate_deg = Some(-90.0);
+                                        m90.surrender_focus();
+                                    }
+                                    let m15 = ui
+                                        .add(pill_button("<", false))
+                                        .on_hover_text("Rotate -15°");
+                                    if m15.clicked() {
+                                        instant_rotate_deg = Some(-15.0);
+                                        m15.surrender_focus();
+                                    }
+                                    ui.spacing_mut().slider_width = 190.0;
+                                    let resp = ui.add(
+                                        egui::Slider::new(
+                                            &mut self.bar_slider_angle_deg,
+                                            -180.0..=180.0,
+                                        )
+                                        .show_value(false),
+                                    );
+                                    if resp.changed() || resp.dragged() {
+                                        slider_changed_angle = Some(self.bar_slider_angle_deg);
+                                    }
+                                    if resp.drag_stopped() {
+                                        slider_commit = true;
+                                    }
+                                    let p15 = ui
+                                        .add(pill_button(">", false))
+                                        .on_hover_text("Rotate +15°");
+                                    if p15.clicked() {
+                                        instant_rotate_deg = Some(15.0);
+                                        p15.surrender_focus();
+                                    }
+                                    let p90 = ui
+                                        .add(pill_button("+90°", false))
+                                        .on_hover_text("Rotate +90°");
+                                    if p90.clicked() {
+                                        instant_rotate_deg = Some(90.0);
+                                        p90.surrender_focus();
+                                    }
+                                    let r180 = ui
+                                        .add(pill_button("180°", false))
+                                        .on_hover_text("Flip 180° upright in place");
+                                    if r180.clicked() {
+                                        instant_rotate_deg = Some(180.0);
+                                        r180.surrender_focus();
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{:+.0}°",
+                                            self.bar_slider_angle_deg
+                                        ))
+                                        .font(FontId::monospace(11.0))
+                                        .color(Color32::from_rgb(125, 211, 252)),
+                                    );
+                                }
+                                BarSliderKind::Scale => {
+                                    let down = ui
+                                        .add(pill_button("-", false))
+                                        .on_hover_text("Shrink 0.85×");
+                                    if down.clicked() {
+                                        instant_scale_factor = Some(0.85);
+                                        down.surrender_focus();
+                                    }
+                                    ui.spacing_mut().slider_width = 180.0;
+                                    let resp = ui.add(
+                                        egui::Slider::new(&mut self.bar_slider_scale, 0.25..=3.0)
+                                            .logarithmic(true)
+                                            .show_value(false),
+                                    );
+                                    if resp.changed() || resp.dragged() {
+                                        slider_changed_scale = Some(self.bar_slider_scale);
+                                    }
+                                    if resp.drag_stopped() {
+                                        slider_commit = true;
+                                    }
+                                    let up = ui
+                                        .add(pill_button("+", false))
+                                        .on_hover_text("Grow 1.18×");
+                                    if up.clicked() {
+                                        instant_scale_factor = Some(1.18);
+                                        up.surrender_focus();
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{:.2}×",
+                                            self.bar_slider_scale
+                                        ))
+                                        .font(FontId::monospace(11.0))
+                                        .color(Color32::from_rgb(125, 211, 252)),
+                                    );
+                                }
+                            }
+                        });
+                    });
+                }
+
+                // Main Selection Action Bar
                 hud_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                        if is_multi {
-                            let orbit_on = self.multi_rotate_mode == MultiRotateMode::Orbit;
-                            let lbl = if orbit_on {
-                                format!("Orbit · {}", self.selection.chunk_count())
-                            } else {
-                                format!("Rigid · {}", self.selection.chunk_count())
-                            };
-                            let orb = ui
-                                .add(pill_button(&lbl, orbit_on))
-                                .on_hover_text(
-                                    "Orbit keeps chunks upright when rotating (Shift+Scroll / Rotate handle) · click for Rigid · Alt+Scroll spreads spacing",
-                                );
-                            if orb.clicked() {
-                                self.apply_ui_action(UiAction::ToggleMultiRotateMode);
-                                orb.surrender_focus();
+
+                        if multi_ui {
+                            let clr = ui
+                                .add(pill_button("×", false))
+                                .on_hover_text("Clear selection (Esc · Ctrl+Z recovers)");
+                            if clr.clicked() {
+                                do_clear_sel = true;
+                                clr.surrender_focus();
+                            }
+                            let undo_btn = ui
+                                .add_enabled(
+                                    self.selection.can_undo_step(),
+                                    pill_button("Undo", false),
+                                )
+                                .on_hover_text("Undo last lasso loop (Ctrl+Z)");
+                            if undo_btn.clicked() {
+                                do_undo_loop = true;
+                                undo_btn.surrender_focus();
+                            }
+                            let sub_btn = ui
+                                .add(pill_button_danger("Sub", self.multi_subtract_mode))
+                                .on_hover_text("Subtract mode: circle/tap to remove strokes (or hold Alt)");
+                            if sub_btn.clicked() {
+                                self.multi_subtract_mode = !self.multi_subtract_mode;
+                                if self.multi_subtract_mode {
+                                    self.multi_move_mode = false;
+                                }
+                                sub_btn.surrender_focus();
+                            }
+                            let mv_btn = ui
+                                .add(pill_button("Move", self.multi_move_mode))
+                                .on_hover_text("Show Move & Transform handles (or hold Ctrl+drag)");
+                            if mv_btn.clicked() {
+                                self.multi_move_mode = !self.multi_move_mode;
+                                if self.multi_move_mode {
+                                    self.multi_subtract_mode = false;
+                                }
+                                mv_btn.surrender_focus();
                             }
                             ui.separator();
+
+                            let mode_active = self.multi_rotate_mode != MultiRotateMode::Rigid;
+                            let lbl = format!(
+                                "{} · {}",
+                                self.multi_rotate_mode.label(),
+                                self.selection.chunk_count()
+                            );
+                            let mode_btn = ui
+                                .add(pill_button(&lbl, mode_active))
+                                .on_hover_text(
+                                    "Cycle mode (O): Local (in-place per node) · Orbit (keep text upright) · Rigid (locked group)",
+                                );
+                            if mode_btn.clicked() {
+                                self.apply_ui_action(UiAction::ToggleMultiRotateMode);
+                                mode_btn.surrender_focus();
+                            }
                         }
+
+                        let r180 = ui
+                            .add(pill_button("180°", false))
+                            .on_hover_text(if multi_ui && self.multi_rotate_mode == MultiRotateMode::Local {
+                                "Flip every circled node 180° upright in place"
+                            } else {
+                                "Rotate selection 180°"
+                            });
+                        if r180.clicked() {
+                            instant_rotate_deg = Some(180.0);
+                            r180.surrender_focus();
+                        }
+
+                        let rot_open = self.active_bar_slider == Some(BarSliderKind::Rotate);
+                        let rot_btn = ui
+                            .add(pill_button("Rot", rot_open))
+                            .on_hover_text("Open Rotate slider (-180°..+180° · or Shift+Scroll)");
+                        if rot_btn.clicked() {
+                            self.commit_wheel_transform_if_any();
+                            self.active_bar_slider = if rot_open {
+                                None
+                            } else {
+                                Some(BarSliderKind::Rotate)
+                            };
+                            self.bar_slider_angle_deg = 0.0;
+                            rot_btn.surrender_focus();
+                        }
+
+                        if multi_ui {
+                            let sz_open = self.active_bar_slider == Some(BarSliderKind::Scale);
+                            let sz_btn = ui
+                                .add(pill_button("Size", sz_open))
+                                .on_hover_text("Open Scale slider (in-place in Local · or Scroll)");
+                            if sz_btn.clicked() {
+                                self.commit_wheel_transform_if_any();
+                                self.active_bar_slider = if sz_open {
+                                    None
+                                } else {
+                                    Some(BarSliderKind::Scale)
+                                };
+                                self.bar_slider_scale = 1.0;
+                                sz_btn.surrender_focus();
+                            }
+                        }
+
+                        let fh = ui
+                            .add(pill_button("FlipH", false))
+                            .on_hover_text("Flip Horizontal (per node in Local mode)");
+                        if fh.clicked() {
+                            instant_flip_h = true;
+                            fh.surrender_focus();
+                        }
+                        let fv = ui
+                            .add(pill_button("FlipV", false))
+                            .on_hover_text("Flip Vertical (per node in Local mode)");
+                        if fv.clicked() {
+                            instant_flip_v = true;
+                            fv.surrender_focus();
+                        }
+
+                        ui.separator();
                         if has_strokes {
                             for &c in recolor_palette {
                                 let sw = color_swatch(ui, c, false)
@@ -2783,6 +3170,97 @@ impl EtchApp {
                     });
                 });
             });
+        });
+
+        // Apply slider & instant bar actions cleanly outside the egui closure
+        if let Some(deg) = slider_changed_angle {
+            if self.transform.is_none() {
+                self.transform = TransformSession::begin_slider(
+                    &self.selection,
+                    &self.doc,
+                    self.multi_rotate_mode,
+                );
+            }
+            if let Some(session) = &mut self.transform {
+                session.set_angle((deg as f64).to_radians());
+                self.request_redraw();
+            }
+        }
+        if let Some(sc) = slider_changed_scale {
+            if self.transform.is_none() {
+                self.transform = TransformSession::begin_slider(
+                    &self.selection,
+                    &self.doc,
+                    self.multi_rotate_mode,
+                );
+            }
+            if let Some(session) = &mut self.transform {
+                session.set_uniform_scale(sc as f64);
+                self.request_redraw();
+            }
+        }
+        if slider_commit {
+            self.commit_wheel_transform_if_any();
+        }
+        if let Some(deg) = instant_rotate_deg {
+            self.commit_wheel_transform_if_any();
+            if rotate_selection_instant(
+                &self.selection,
+                &mut self.doc,
+                self.multi_rotate_mode,
+                deg.to_radians(),
+            ) {
+                self.selection.clear_step_history();
+                self.selection.sync_with_doc(&self.doc);
+                self.request_redraw();
+            }
+        }
+        if let Some(factor) = instant_scale_factor {
+            self.commit_wheel_transform_if_any();
+            if let Some(mut session) = TransformSession::begin_slider(
+                &self.selection,
+                &self.doc,
+                self.multi_rotate_mode,
+            ) {
+                session.set_uniform_scale(factor);
+                if session.commit(&mut self.doc) {
+                    self.selection.clear_step_history();
+                    self.selection.sync_with_doc(&self.doc);
+                    self.request_redraw();
+                }
+            }
+        }
+        if instant_flip_h || instant_flip_v {
+            self.commit_wheel_transform_if_any();
+            if flip_selection_instant(
+                &self.selection,
+                &mut self.doc,
+                self.multi_rotate_mode,
+                instant_flip_h,
+            ) {
+                self.selection.clear_step_history();
+                self.selection.sync_with_doc(&self.doc);
+                self.request_redraw();
+            }
+        }
+        if do_undo_loop {
+            self.commit_wheel_transform_if_any();
+            if self.selection.undo_step(&self.doc) {
+                if self.selection.is_empty() {
+                    self.reset_multi_bar_state();
+                }
+                self.update_cursor_icon();
+                self.request_redraw();
+            }
+        }
+        if do_clear_sel {
+            self.commit_wheel_transform_if_any();
+            self.selection.clear_undoable();
+            self.reset_multi_bar_state();
+            self.last_lasso_tap = None;
+            self.update_cursor_icon();
+            self.request_redraw();
+        }
     }
 
     fn draw_status_toast(&mut self, ctx: &egui::Context) {
@@ -3786,7 +4264,12 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                                 self.request_redraw();
                             } else if !self.selection.is_empty() {
                                 self.commit_wheel_transform_if_any();
-                                self.selection.clear();
+                                if self.multi_lasso {
+                                    self.selection.clear_undoable();
+                                } else {
+                                    self.selection.clear();
+                                }
+                                self.reset_multi_bar_state();
                                 self.last_lasso_tap = None;
                                 self.update_cursor_icon();
                                 self.request_redraw();
@@ -3890,11 +4373,17 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                             self.ui.palette_collapsed = !self.ui.palette_collapsed;
                             self.request_redraw();
                         }
-                        // X: Context mode toggle (Eraser Stroke<->Slice, Lasso Free<->Box, Shape cycle)
+                        // X: Context mode toggle (Eraser Stroke<->Slice, Lasso Free<->Box; Shift+X: Partial<->Full)
                         KeyCode::KeyX if !ctrl && pressed && !event.repeat => {
                             match self.tool {
                                 ActiveTool::Eraser => self.apply_ui_action(UiAction::ToggleEraserMode),
-                                ActiveTool::Lasso => self.apply_ui_action(UiAction::ToggleLassoMode),
+                                ActiveTool::Lasso => {
+                                    if shift {
+                                        self.apply_ui_action(UiAction::ToggleLassoHitMode);
+                                    } else {
+                                        self.apply_ui_action(UiAction::ToggleLassoMode);
+                                    }
+                                }
                                 ActiveTool::Shape => {
                                     self.shape_kind = match self.shape_kind {
                                         ShapeKind::Line => ShapeKind::Arrow,
@@ -3906,6 +4395,14 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                                     self.request_redraw();
                                 }
                                 _ => {}
+                            }
+                        }
+                        // O: Cycle Multi-Lasso transform mode (Local -> Orbit -> Rigid)
+                        KeyCode::KeyO if !ctrl && pressed && !event.repeat => {
+                            if self.tool == ActiveTool::Lasso
+                                && (self.multi_lasso || self.selection.is_multi())
+                            {
+                                self.apply_ui_action(UiAction::ToggleMultiRotateMode);
                             }
                         }
                         KeyCode::KeyP if !ctrl && pressed && !event.repeat => {
@@ -3950,19 +4447,26 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                                 }
                             }
                         }
-                        // A (primary) / L (alias): Smart tap-vs-hold Lasso
+                        // A (primary) / L (alias): Smart tap-vs-hold Single Lasso; Shift+A / Shift+L -> Multi-Lasso
                         KeyCode::KeyA | KeyCode::KeyL if !ctrl => {
                             if pressed && !event.repeat {
-                                if self.tool != ActiveTool::Lasso {
+                                if shift {
+                                    self.temp_tool = None;
+                                    if self.tool == ActiveTool::Lasso && self.multi_lasso {
+                                        self.select_tool(ActiveTool::Pen);
+                                    } else {
+                                        self.apply_ui_action(UiAction::SelectMultiLasso);
+                                    }
+                                } else if self.tool != ActiveTool::Lasso || self.multi_lasso {
                                     self.temp_tool = Some(TempToolKey {
                                         key: code,
                                         prev_tool: self.tool,
                                         pressed_at: Instant::now(),
                                         used: false,
                                     });
-                                    self.select_tool(ActiveTool::Lasso);
+                                    self.activate_lasso_variant(false);
                                 } else {
-                                    // Tap A again while in Lasso: toggle back to Pen
+                                    // Tap A again while in Single Lasso: toggle back to Pen
                                     self.temp_tool = None;
                                     self.select_tool(ActiveTool::Pen);
                                 }
@@ -3986,9 +4490,14 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                                 }
                             }
                         }
+                        // S: Dedicated Multi-Lasso shortcut (right next to A; tap again -> back to Pen)
                         KeyCode::KeyS if !ctrl && pressed && !event.repeat => {
                             self.temp_tool = None;
-                            self.select_tool(ActiveTool::Lasso);
+                            if self.tool == ActiveTool::Lasso && self.multi_lasso {
+                                self.select_tool(ActiveTool::Pen);
+                            } else {
+                                self.apply_ui_action(UiAction::SelectMultiLasso);
+                            }
                         }
                         KeyCode::BracketLeft if pressed => self.scale_width(1.0 / 1.15),
                         KeyCode::BracketRight if pressed => self.scale_width(1.15),
@@ -4602,6 +5111,32 @@ fn pill_button(text: &str, active: bool) -> egui::Button<'static> {
     .corner_radius(CornerRadius::same(7))
 }
 
+fn pill_button_danger(text: &str, active: bool) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.to_owned())
+            .font(FontId::proportional(12.0))
+            .color(if active {
+                Color32::from_rgb(28, 10, 12)
+            } else {
+                Color32::from_rgb(210, 215, 224)
+            }),
+    )
+    .fill(if active {
+        Color32::from_rgb(248, 113, 113)
+    } else {
+        Color32::from_rgb(28, 28, 35)
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if active {
+            Color32::from_rgb(252, 165, 165)
+        } else {
+            Color32::from_rgb(52, 52, 64)
+        },
+    ))
+    .corner_radius(CornerRadius::same(7))
+}
+
 fn is_space_key(event: &KeyEvent) -> bool {
     matches!(event.physical_key, PhysicalKey::Code(KeyCode::Space))
         || matches!(event.logical_key, Key::Named(NamedKey::Space))
@@ -4640,6 +5175,7 @@ fn resolve_key_code(event: &KeyEvent) -> Option<KeyCode> {
             "w" => Some(KeyCode::KeyW),
             "c" => Some(KeyCode::KeyC),
             "n" => Some(KeyCode::KeyN),
+            "o" => Some(KeyCode::KeyO),
             "p" => Some(KeyCode::KeyP),
             "m" => Some(KeyCode::KeyM),
             "r" => Some(KeyCode::KeyR),

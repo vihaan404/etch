@@ -433,13 +433,28 @@ pub fn show_compact_palette(
                 },
                 SegSpec {
                     content: SegContent::Icon(ToolIcon::Lasso),
-                    active: !view.is_pan_active && view.tool == ActiveToolKind::Lasso,
+                    active: !view.is_pan_active
+                        && view.tool == ActiveToolKind::Lasso
+                        && !view.multi_lasso,
                     enabled: true,
-                    tooltip: "Lasso select (A · click again to toggle Free / Box)",
-                    action: if view.tool == ActiveToolKind::Lasso {
+                    tooltip: "Lasso select (A · click again for Free / Box)",
+                    action: if view.tool == ActiveToolKind::Lasso && !view.multi_lasso {
                         UiAction::ToggleLassoMode
                     } else {
-                        UiAction::SelectTool(ActiveToolKind::Lasso)
+                        UiAction::SelectSingleLasso
+                    },
+                },
+                SegSpec {
+                    content: SegContent::Icon(ToolIcon::MultiLasso),
+                    active: !view.is_pan_active
+                        && view.tool == ActiveToolKind::Lasso
+                        && view.multi_lasso,
+                    enabled: true,
+                    tooltip: "Multi-Lasso (S · circle multiple nodes · rotates in place)",
+                    action: if view.tool == ActiveToolKind::Lasso && view.multi_lasso {
+                        UiAction::ToggleLassoMode
+                    } else {
+                        UiAction::SelectMultiLasso
                     },
                 },
                 SegSpec {
@@ -527,7 +542,7 @@ pub fn show_compact_palette(
                 }
             }
 
-            // ── Contextual Lasso Mode Sub-Bar [Free | Box | Multi | Full] ──
+            // ── Contextual Lasso Mode Sub-Bar [Free | Box | Partial | Full] ──
             if !view.is_pan_active && view.tool == ActiveToolKind::Lasso {
                 let ctx_items = [
                     SegSpec {
@@ -545,18 +560,18 @@ pub fn show_compact_palette(
                         action: UiAction::SetLassoMode(LassoMode::Box),
                     },
                     SegSpec {
-                        content: SegContent::Text("Multi", 10.5),
-                        active: view.multi_lasso,
+                        content: SegContent::Text("Partial", 10.5),
+                        active: view.lasso_hit_mode == LassoHitMode::Partial,
                         enabled: true,
-                        tooltip: "Multi-Lasso: circle multiple chunks · Ctrl+Z undoes last loop · Alt subtracts · Shift+Scroll orbits upright",
-                        action: UiAction::ToggleMultiLasso,
+                        tooltip: "Partial touch: select any stroke touched by loop (Shift+X)",
+                        action: UiAction::SetLassoHitMode(LassoHitMode::Partial),
                     },
                     SegSpec {
                         content: SegContent::Text("Full", 10.5),
                         active: view.lasso_hit_mode == LassoHitMode::Full,
                         enabled: true,
-                        tooltip: "Full enclosure only (skips crossing arrows) · off = Partial touch",
-                        action: UiAction::ToggleLassoHitMode,
+                        tooltip: "Full enclosure: only fully circled strokes — skips arrows (Shift+X)",
+                        action: UiAction::SetLassoHitMode(LassoHitMode::Full),
                     },
                 ];
                 if let Some(a) = draw_segmented_bar(ui, "lasso_ctx", w, 24.0, 6.0, theme, &ctx_items) {

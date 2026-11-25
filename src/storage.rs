@@ -1646,6 +1646,67 @@ impl MaxFps {
 }
 
 const MAX_FPS_FILE: &str = ".etch_max_fps";
+const LASSO_PREFS_FILE: &str = ".etch_lasso_prefs";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LassoPrefs {
+    pub single_hit_mode: crate::selection::LassoHitMode,
+    pub multi_hit_mode: crate::selection::LassoHitMode,
+}
+
+impl Default for LassoPrefs {
+    fn default() -> Self {
+        Self {
+            single_hit_mode: crate::selection::LassoHitMode::Partial,
+            multi_hit_mode: crate::selection::LassoHitMode::Full,
+        }
+    }
+}
+
+pub fn load_lasso_prefs(root: &Path) -> LassoPrefs {
+    let mut prefs = LassoPrefs::default();
+    let Ok(text) = fs::read_to_string(root.join(LASSO_PREFS_FILE)) else {
+        return prefs;
+    };
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let mode = match v.trim() {
+            "full" => Some(crate::selection::LassoHitMode::Full),
+            "partial" => Some(crate::selection::LassoHitMode::Partial),
+            _ => None,
+        };
+        if let Some(m) = mode {
+            match k.trim() {
+                "single" => prefs.single_hit_mode = m,
+                "multi" => prefs.multi_hit_mode = m,
+                _ => {}
+            }
+        }
+    }
+    prefs
+}
+
+pub fn save_lasso_prefs(root: &Path, prefs: LassoPrefs) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    let tmp = root.join(format!("{LASSO_PREFS_FILE}.{}.tmp", std::process::id()));
+    let fmt_mode = |m| match m {
+        crate::selection::LassoHitMode::Partial => "partial",
+        crate::selection::LassoHitMode::Full => "full",
+    };
+    let value = format!(
+        "single={}\nmulti={}\n",
+        fmt_mode(prefs.single_hit_mode),
+        fmt_mode(prefs.multi_hit_mode),
+    );
+    fs::write(&tmp, value)?;
+    let result = fs::rename(&tmp, root.join(LASSO_PREFS_FILE));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
 
 pub fn load_max_fps(root: &Path) -> MaxFps {
     let Ok(text) = fs::read_to_string(root.join(MAX_FPS_FILE)) else {
@@ -1726,6 +1787,24 @@ mod tests {
         }
         fs::write(dir.join(MAX_FPS_FILE), "165").unwrap();
         assert_eq!(load_max_fps(&dir), MaxFps::MatchDisplay);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lasso_prefs_default_to_partial_single_and_full_multi_and_persist() {
+        use crate::selection::LassoHitMode;
+
+        let dir = temp_dir("lasso_prefs");
+        let def = load_lasso_prefs(&dir);
+        assert_eq!(def.single_hit_mode, LassoHitMode::Partial);
+        assert_eq!(def.multi_hit_mode, LassoHitMode::Full);
+
+        let custom = LassoPrefs {
+            single_hit_mode: LassoHitMode::Full,
+            multi_hit_mode: LassoHitMode::Partial,
+        };
+        save_lasso_prefs(&dir, custom).unwrap();
+        assert_eq!(load_lasso_prefs(&dir), custom);
         fs::remove_dir_all(dir).unwrap();
     }
 

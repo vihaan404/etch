@@ -7,6 +7,7 @@ pub enum ToolIcon {
     #[allow(dead_code)]
     Pan,
     Lasso,
+    MultiLasso,
     Eraser,
     SliceEraser,
     Pen,
@@ -72,6 +73,40 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Col
                 .collect();
             painter.add(Shape::line(pts, stroke));
             painter.circle_stroke(Pos2::new(c.x + s * 0.38, c.y + s * 0.68), s * 0.22, thin);
+        }
+        ToolIcon::MultiLasso => {
+            // Ahmni-style lasso loop with a crisp 4-point sparkle star on top-left
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    // Leave a clean gap in the top-left quadrant for the star
+                    let a = (i as f32 / 16.0) * std::f32::consts::TAU * 0.72 + 0.55;
+                    Pos2::new(
+                        c.x + s * 0.08 + a.cos() * s * 0.86,
+                        c.y - s * 0.04 + a.sin() * s * 0.62,
+                    )
+                })
+                .collect();
+            painter.add(Shape::line(pts, stroke));
+            painter.circle_stroke(Pos2::new(c.x + s * 0.44, c.y + s * 0.68), s * 0.20, thin);
+
+            // 4-point sparkle star in the upper-left corner (two overlapping convex diamonds)
+            let sc = Pos2::new(c.x - s * 0.56, c.y - s * 0.50);
+            let outer = s * 0.52;
+            let inner = s * 0.17;
+            let vert_diamond = vec![
+                Pos2::new(sc.x, sc.y - outer),
+                Pos2::new(sc.x + inner, sc.y),
+                Pos2::new(sc.x, sc.y + outer),
+                Pos2::new(sc.x - inner, sc.y),
+            ];
+            let horiz_diamond = vec![
+                Pos2::new(sc.x - outer, sc.y),
+                Pos2::new(sc.x, sc.y - inner),
+                Pos2::new(sc.x + outer, sc.y),
+                Pos2::new(sc.x, sc.y + inner),
+            ];
+            painter.add(Shape::convex_polygon(vert_diamond, color, Stroke::NONE));
+            painter.add(Shape::convex_polygon(horiz_diamond, color, Stroke::NONE));
         }
         ToolIcon::Eraser => {
             // Clean Ahmni-style tilted eraser + baseline
