@@ -54,8 +54,24 @@ impl DmTransform {
 /// Applying `zoom_at(ZERO, d_scale)` followed by `pan_by_screen_delta(T1 - actual_d_scale * T0)`
 /// reproduces this exact screen-space motion (simultaneous cursor-anchored pinch-zoom + free 2D
 /// pan), and remains jump-free even if `camera.zoom` hits `MIN_ZOOM` or `MAX_ZOOM`.
+#[allow(dead_code)]
 pub fn apply_dm_delta(camera: &mut Camera, prev: DmTransform, cur: DmTransform) -> bool {
-    let raw_d_scale = cur.scale / prev.scale.max(1e-6);
+    apply_dm_delta_with_zoom(camera, prev, cur, true)
+}
+
+/// Applies the incremental DirectManipulation delta to `camera`. When `allow_zoom` is `false`,
+/// zoom is suppressed before `camera.zoom_at` can mutate `camera.center`.
+pub fn apply_dm_delta_with_zoom(
+    camera: &mut Camera,
+    prev: DmTransform,
+    cur: DmTransform,
+    allow_zoom: bool,
+) -> bool {
+    let raw_d_scale = if allow_zoom {
+        cur.scale / prev.scale.max(1e-6)
+    } else {
+        1.0
+    };
     let raw_d_tx = cur.tx - prev.tx * raw_d_scale;
     let raw_d_ty = cur.ty - prev.ty * raw_d_scale;
 
@@ -64,7 +80,7 @@ pub fn apply_dm_delta(camera: &mut Camera, prev: DmTransform, cur: DmTransform) 
     }
 
     let old_zoom = camera.zoom;
-    if (raw_d_scale - 1.0).abs() >= 1e-6 {
+    if allow_zoom && (raw_d_scale - 1.0).abs() >= 1e-6 {
         camera.zoom_at(DVec2::ZERO, raw_d_scale);
     }
     let actual_d_scale = camera.zoom / old_zoom;
@@ -90,7 +106,7 @@ mod imp {
             None
         }
         pub fn resize(&mut self, _width: u32, _height: u32) {}
-        pub fn update(&mut self, _camera: &mut Camera) -> bool {
+        pub fn update(&mut self, _camera: &mut Camera, _allow_zoom: bool) -> bool {
             false
         }
         pub fn is_active(&self) -> bool {
@@ -128,7 +144,7 @@ mod imp {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
 
-    use super::{DmTransform, apply_dm_delta};
+    use super::{DmTransform, apply_dm_delta_with_zoom};
     use crate::camera::Camera;
 
     const IDENTITY_MATRIX: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -353,7 +369,7 @@ mod imp {
 
         /// Pumps DirectManipulation for the current frame and applies any 2D pan/zoom delta
         /// directly to `camera`. Returns `true` if the camera moved.
-        pub fn update(&mut self, camera: &mut Camera) -> bool {
+        pub fn update(&mut self, camera: &mut Camera, allow_zoom: bool) -> bool {
             let had_contact = CONTACT_PENDING.swap(false, Ordering::AcqRel);
             if !had_contact && !self.state.borrow().active && !self.state.borrow().needs_reset {
                 return false;
@@ -371,7 +387,7 @@ mod imp {
                     let prev = st.last_transform;
                     let cur = st.latest_transform;
                     st.last_transform = cur;
-                    moved = apply_dm_delta(camera, prev, cur);
+                    moved = apply_dm_delta_with_zoom(camera, prev, cur, allow_zoom);
                 }
                 let r = st.needs_reset;
                 st.needs_reset = false;
@@ -542,5 +558,22 @@ mod tests {
 
         cam.zoom = MIN_ZOOM;
         assert_eq!(cam.zoom, MIN_ZOOM);
+    }
+
+    #[test]
+    fn dm_zoom_locked_does_not_zoom_or_jump_center() {
+        let mut cam = Camera::new(1440, 900);
+        cam.center = DVec2::new(100.0, 200.0);
+        cam.zoom = 1.25;
+
+        let prev = DmTransform::IDENTITY;
+        let cur = DmTransform {
+            scale: 1.4,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        assert!(!apply_dm_delta_with_zoom(&mut cam, prev, cur, false));
+        assert_eq!(cam.zoom, 1.25);
+        assert_eq!(cam.center, DVec2::new(100.0, 200.0));
     }
 }

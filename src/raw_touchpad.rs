@@ -313,7 +313,22 @@ impl TwoFingerTracker {
 }
 
 /// Applies a `TouchpadDelta` to `camera`, anchoring pinch-zoom at `anchor_px`.
+#[allow(dead_code)]
 pub fn apply_touchpad_delta(camera: &mut Camera, delta: TouchpadDelta, anchor_px: DVec2) -> bool {
+    apply_touchpad_delta_with_zoom(camera, delta, anchor_px, true)
+}
+
+/// Applies a `TouchpadDelta` to `camera`, suppressing pinch-zoom before `zoom_at` mutates
+/// `camera.center` when `allow_zoom` is `false`.
+pub fn apply_touchpad_delta_with_zoom(
+    camera: &mut Camera,
+    mut delta: TouchpadDelta,
+    anchor_px: DVec2,
+    allow_zoom: bool,
+) -> bool {
+    if !allow_zoom {
+        delta.zoom_factor = 1.0;
+    }
     if !delta.is_nonzero() {
         return false;
     }
@@ -343,7 +358,13 @@ mod imp {
                 tracker: TwoFingerTracker::new(),
             }
         }
-        pub fn update(&mut self, _camera: &mut Camera, _anchor_px: DVec2, _scale: f64) -> bool {
+        pub fn update(
+            &mut self,
+            _camera: &mut Camera,
+            _anchor_px: DVec2,
+            _scale: f64,
+            _allow_zoom: bool,
+        ) -> bool {
             false
         }
         pub fn is_animating(&self) -> bool {
@@ -382,7 +403,7 @@ mod imp {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
 
-    use super::{TouchContact, TwoFingerTracker, apply_touchpad_delta};
+    use super::{TouchContact, TwoFingerTracker, apply_touchpad_delta_with_zoom};
     use crate::camera::Camera;
 
     const USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
@@ -688,7 +709,18 @@ mod imp {
             return false;
         }
 
-        let mut buf = vec![0u8; size as usize];
+        #[repr(C, align(16))]
+        struct StackRawBuf([u8; 256]);
+
+        let size_usize = size as usize;
+        let mut stack_buf = StackRawBuf([0u8; 256]);
+        let mut heap_buf: Vec<u8>;
+        let buf: &mut [u8] = if size_usize <= stack_buf.0.len() {
+            &mut stack_buf.0[..size_usize]
+        } else {
+            heap_buf = vec![0u8; size_usize];
+            &mut heap_buf[..]
+        };
         let read = unsafe {
             GetRawInputData(
                 hraw,
@@ -773,7 +805,13 @@ mod imp {
 
         /// Drains queued Raw HID finger snapshots, updates inertia, and applies 2D pan +
         /// continuous cursor-anchored pinch-zoom directly to `camera`.
-        pub fn update(&mut self, camera: &mut Camera, anchor_px: DVec2, scale_factor: f64) -> bool {
+        pub fn update(
+            &mut self,
+            camera: &mut Camera,
+            anchor_px: DVec2,
+            scale_factor: f64,
+            allow_zoom: bool,
+        ) -> bool {
             let snapshots: Vec<(Instant, Vec<TouchContact>)> = if let Ok(mut guard) = DECODER.lock()
             {
                 if let Some(decoder) = guard.as_mut() {
@@ -788,7 +826,7 @@ mod imp {
             let mut moved = false;
             for (ts, contacts) in snapshots {
                 let delta = self.tracker.push_snapshot(&contacts, scale_factor, ts);
-                if apply_touchpad_delta(camera, delta, anchor_px) {
+                if apply_touchpad_delta_with_zoom(camera, delta, anchor_px, allow_zoom) {
                     moved = true;
                 }
             }
@@ -1027,5 +1065,32 @@ mod tests {
         // After GESTURE_GAP_LIMIT passes with no packets, expire_stale_contacts clears prev_contacts.
         tracker.expire_stale_contacts(t0 + Duration::from_millis(200));
         assert!(tracker.prev_contacts.is_none());
+    }
+
+    #[test]
+    fn zoom_locked_suppresses_pinch_without_jumping_camera_center() {
+        let mut cam = Camera::new(1440, 900);
+        cam.center = DVec2::new(250.0, -120.0);
+        cam.zoom = 1.5;
+
+        let anchor = DVec2::new(1200.0, 150.0);
+        let delta = TouchpadDelta {
+            pan_px: DVec2::ZERO,
+            zoom_factor: 1.35,
+        };
+        let moved = apply_touchpad_delta_with_zoom(&mut cam, delta, anchor, false);
+        assert!(!moved);
+        assert_eq!(cam.zoom, 1.5);
+        assert_eq!(cam.center, DVec2::new(250.0, -120.0));
+
+        // Panning still works cleanly while zoom is locked.
+        let pan_and_pinch = TouchpadDelta {
+            pan_px: DVec2::new(30.0, -15.0),
+            zoom_factor: 1.35,
+        };
+        assert!(apply_touchpad_delta_with_zoom(&mut cam, pan_and_pinch, anchor, false));
+        assert_eq!(cam.zoom, 1.5);
+        let expected_center = DVec2::new(250.0, -120.0) - DVec2::new(30.0, -15.0) / 1.5;
+        assert!((cam.center - expected_center).length() < 1e-9);
     }
 }

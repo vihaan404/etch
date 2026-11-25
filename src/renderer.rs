@@ -191,6 +191,16 @@ struct DrawLists {
     images: Vec<(u64, Range<u32>)>,
 }
 
+impl DrawLists {
+    fn clear(&mut self) {
+        self.pen.clear();
+        self.highlight.clear();
+        self.live_pen = None;
+        self.live_highlight = None;
+        self.images.clear();
+    }
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -219,6 +229,7 @@ pub struct Renderer {
     visible_scratch: Vec<u64>,
     pen_ranges_scratch: Vec<Range<u32>>,
     hl_ranges_scratch: Vec<Range<u32>>,
+    draw_lists: DrawLists,
     cull_cache_key: Option<CullCacheKey>,
     cached_pen_ranges: Vec<Range<u32>>,
     cached_hl_ranges: Vec<Range<u32>>,
@@ -600,6 +611,7 @@ impl Renderer {
             visible_scratch: Vec::new(),
             pen_ranges_scratch: Vec::new(),
             hl_ranges_scratch: Vec::new(),
+            draw_lists: DrawLists::default(),
             cull_cache_key: None,
             cached_pen_ranges: Vec::new(),
             cached_hl_ranges: Vec::new(),
@@ -759,8 +771,14 @@ impl Renderer {
             .flush(&self.device, &self.queue, &self.points_layout);
     }
 
-    /// Uploads per-frame uniforms + live stroke and computes culled draw ranges.
-    fn prepare(&mut self, scene: &Scene) -> DrawLists {
+    /// Uploads per-frame uniforms + live stroke and computes culled draw ranges into `self.draw_lists`.
+    fn prepare(&mut self, scene: &Scene) {
+        self.prepare_with_filter(scene, None);
+    }
+
+    /// Uploads uniforms + live stroke and populates persistent `self.draw_lists`.
+    /// When `only_ids` is `Some`, draws only those stroke/image IDs directly (used for selection PNG export).
+    fn prepare_with_filter(&mut self, scene: &Scene, only_ids: Option<&HashSet<u64>>) {
         let cam = scene.camera;
         self.image_cache.begin_frame();
 
@@ -797,15 +815,37 @@ impl Renderer {
             bytemuck::bytes_of(&image_uniforms),
         );
 
-        // Viewport culling via the document R-tree (cached when camera & doc are unchanged,
-        // making 165-240Hz live pen drawing and hover frames near-0ms even on 50k+ stroke maps).
-        let mut lists = DrawLists::default();
+        // Reuse persistent DrawLists scratch buffers across frames (zero per-frame Vec allocs).
+        let mut lists = std::mem::take(&mut self.draw_lists);
+        lists.clear();
+
         let view = Aabb::from_corners(cam.screen_to_world(DVec2::ZERO), cam.screen_to_world(cam.viewport))
             .expand(2.0 / cam.zoom);
         let doc_bounds = scene.doc.bounds();
         let cull_key = CullCacheKey::from_scene(cam, scene.doc.revision(), self.render_origin);
         let visible_strokes;
-        if doc_bounds.is_empty() {
+        if let Some(keep) = only_ids {
+            // Direct selection export path: draw only the selected IDs without building a
+            // document-sized `hidden_ids` set or touching the viewport cull cache.
+            self.pen_ranges_scratch.clear();
+            self.hl_ranges_scratch.clear();
+            let mut count = 0usize;
+            for &id in keep {
+                if scene.hidden_ids.contains(&id) {
+                    continue;
+                }
+                if let Some(r) = self.ink_pen.segment_range(id) {
+                    self.pen_ranges_scratch.push(r);
+                    count += 1;
+                } else if let Some(r) = self.ink_highlight.segment_range(id) {
+                    self.hl_ranges_scratch.push(r);
+                    count += 1;
+                }
+            }
+            visible_strokes = count + scene.preview_strokes.len();
+            merge_ranges_with_gap(&mut self.pen_ranges_scratch, 1, &mut lists.pen);
+            merge_ranges_with_gap(&mut self.hl_ranges_scratch, 1, &mut lists.highlight);
+        } else if doc_bounds.is_empty() {
             visible_strokes = 0;
             self.cull_cache_key = None;
         } else if scene.hidden_ids.is_empty() && self.cull_cache_key == Some(cull_key) {
@@ -884,7 +924,17 @@ impl Renderer {
 
         // Visible pasted images + live transform preview images.
         let mut img_ids = std::mem::take(&mut self.visible_images_scratch);
-        scene.doc.query_visible_images(view, &mut img_ids);
+        if let Some(keep) = only_ids {
+            img_ids.clear();
+            for &id in keep {
+                if !scene.hidden_ids.contains(&id) && scene.doc.image(id).is_some() {
+                    img_ids.push(id);
+                }
+            }
+            img_ids.sort_unstable();
+        } else {
+            scene.doc.query_visible_images(view, &mut img_ids);
+        }
         self.img_verts_scratch.clear();
         let push_image = |img: &CanvasImage,
                           verts: &mut Vec<ImageVertex>,
@@ -964,17 +1014,17 @@ impl Renderer {
             image_vram_bytes,
             cached_textures,
         };
-        lists
+        self.draw_lists = lists;
     }
 
     fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        lists: &DrawLists,
         paint_jobs: &[egui::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
+        let lists = &self.draw_lists;
         let live_hl = lists.live_highlight.clone();
         let live_pen = lists.live_pen.clone();
         let highlight_active = !lists.highlight.is_empty() || live_hl.is_some();
@@ -1094,7 +1144,7 @@ impl Renderer {
         full_output: egui::FullOutput,
         extra: impl FnOnce(&mut wgpu::CommandEncoder),
     ) {
-        let lists = self.prepare(scene);
+        self.prepare(scene);
 
         let screen_descriptor = ScreenDescriptor {
             size_in_pixels: [width, height],
@@ -1115,7 +1165,7 @@ impl Renderer {
             &screen_descriptor,
         );
 
-        self.encode(&mut encoder, target, &lists, &paint_jobs, &screen_descriptor);
+        self.encode(&mut encoder, target, &paint_jobs, &screen_descriptor);
         extra(&mut encoder);
 
         self.queue.submit(
@@ -1196,7 +1246,7 @@ impl Renderer {
             .clone();
 
         let start = std::time::Instant::now();
-        let lists = self.prepare(scene);
+        self.prepare(scene);
         let screen_descriptor = ScreenDescriptor {
             size_in_pixels: [width, height],
             pixels_per_point: scene.scale_factor.max(1.0) as f32,
@@ -1206,7 +1256,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("etch_bench_encoder"),
             });
-        self.encode(&mut encoder, &view, &lists, &[], &screen_descriptor);
+        self.encode(&mut encoder, &view, &[], &screen_descriptor);
         self.queue.submit(std::iter::once(encoder.finish()));
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         start.elapsed()
@@ -1370,21 +1420,7 @@ impl Renderer {
 
         self.sync_document(doc, &export_cam);
 
-        // Build hidden set if exporting only a selection.
-        let mut hidden_ids = HashSet::new();
-        if let Some(keep) = only_ids {
-            for s in doc.strokes() {
-                if !keep.contains(&s.id) {
-                    hidden_ids.insert(s.id);
-                }
-            }
-            for img in doc.images() {
-                if !keep.contains(&img.id) {
-                    hidden_ids.insert(img.id);
-                }
-            }
-        }
-
+        let empty_hidden = HashSet::new();
         let scene = Scene {
             camera: &export_cam,
             scale_factor: scale.max(1.0),
@@ -1392,7 +1428,7 @@ impl Renderer {
             bg_rgb,
             doc,
             live: None,
-            hidden_ids: &hidden_ids,
+            hidden_ids: &empty_hidden,
             preview_strokes: &[],
             preview_images: &[],
         };
@@ -1430,7 +1466,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let lists = self.prepare(&scene);
+        self.prepare_with_filter(&scene, only_ids);
         let screen_descriptor = ScreenDescriptor {
             size_in_pixels: [width, height],
             pixels_per_point: 1.0,
@@ -1440,7 +1476,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("etch_export_encoder"),
             });
-        self.encode(&mut encoder, &view, &lists, &[], &screen_descriptor);
+        self.encode(&mut encoder, &view, &[], &screen_descriptor);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &offscreen,

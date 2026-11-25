@@ -99,21 +99,16 @@ impl GalleryState {
     }
 
     /// Re-scans folders and canvases on disk without blocking on unchanged thumbnails.
+    /// Scans each folder only once (reusing the selected folder's summaries).
     pub fn refresh(&mut self) {
-        self.folders = crate::storage::list_folders(&self.library_root);
-        // Ensure selected_folder still exists, or fall back to first folder.
-        let valid = self
-            .selected_folder
-            .as_ref()
-            .is_some_and(|p| self.folders.iter().any(|f| &f.path == p));
-        if !valid {
-            self.selected_folder = self.folders.first().map(|f| f.path.clone());
-        }
-        if let Some(folder) = &self.selected_folder {
-            self.canvases = crate::storage::list_canvases(folder, self.sort_mode);
-        } else {
-            self.canvases.clear();
-        }
+        let (folders, selected, canvases) = crate::storage::list_folders_with_selected(
+            &self.library_root,
+            self.selected_folder.as_deref(),
+            self.sort_mode,
+        );
+        self.folders = folders;
+        self.selected_folder = selected;
+        self.canvases = canvases;
         // Clear folder preview texture cache on refresh so updated thumbs appear.
         self.folder_thumbs.clear();
     }
@@ -121,62 +116,61 @@ impl GalleryState {
     pub fn invalidate_thumb(&mut self, path: &Path) {
         self.thumbs.remove(path);
     }
+}
 
-    fn get_or_upload_thumb(
-        &mut self,
-        ctx: &egui::Context,
-        summary: &EtchSummary,
-    ) -> Option<TextureHandle> {
-        if let Some(cached) = self.thumbs.get(&summary.path)
-            && cached.modified_secs == summary.meta.modified_secs
-        {
-            return Some(cached.handle.clone());
-        }
-        if summary.thumb_png.is_empty() {
-            return None;
-        }
-        let img = image::load_from_memory_with_format(&summary.thumb_png, image::ImageFormat::Png)
-            .ok()?;
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let color_image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-        let handle = ctx.load_texture(
-            format!("etch_thumb_{}", summary.path.display()),
-            color_image,
-            TextureOptions::LINEAR,
-        );
-        self.thumbs.insert(
-            summary.path.clone(),
-            CachedThumb {
-                modified_secs: summary.meta.modified_secs,
-                handle: handle.clone(),
-            },
-        );
-        Some(handle)
+fn get_or_upload_thumb(
+    thumbs: &mut HashMap<PathBuf, CachedThumb>,
+    ctx: &egui::Context,
+    summary: &EtchSummary,
+) -> Option<TextureHandle> {
+    if let Some(cached) = thumbs.get(&summary.path)
+        && cached.modified_secs == summary.meta.modified_secs
+    {
+        return Some(cached.handle.clone());
     }
+    if summary.thumb_png.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory_with_format(&summary.thumb_png, image::ImageFormat::Png)
+        .ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let color_image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    let handle = ctx.load_texture(
+        format!("etch_thumb_{}", summary.path.display()),
+        color_image,
+        TextureOptions::LINEAR,
+    );
+    thumbs.insert(
+        summary.path.clone(),
+        CachedThumb {
+            modified_secs: summary.meta.modified_secs,
+            handle: handle.clone(),
+        },
+    );
+    Some(handle)
+}
 
-    fn get_or_upload_folder_thumb(
-        &mut self,
-        ctx: &egui::Context,
-        folder: &FolderEntry,
-    ) -> Option<TextureHandle> {
-        if let Some(h) = self.folder_thumbs.get(&folder.path) {
-            return Some(h.clone());
-        }
-        let bytes = folder.preview_thumb_png.as_deref()?;
-        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let color_image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-        let handle = ctx.load_texture(
-            format!("etch_fthumb_{}", folder.path.display()),
-            color_image,
-            TextureOptions::LINEAR,
-        );
-        self.folder_thumbs
-            .insert(folder.path.clone(), handle.clone());
-        Some(handle)
+fn get_or_upload_folder_thumb(
+    folder_thumbs: &mut HashMap<PathBuf, TextureHandle>,
+    ctx: &egui::Context,
+    folder: &FolderEntry,
+) -> Option<TextureHandle> {
+    if let Some(h) = folder_thumbs.get(&folder.path) {
+        return Some(h.clone());
     }
+    let bytes = folder.preview_thumb_png.as_deref()?;
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let color_image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    let handle = ctx.load_texture(
+        format!("etch_fthumb_{}", folder.path.display()),
+        color_image,
+        TextureOptions::LINEAR,
+    );
+    folder_thumbs.insert(folder.path.clone(), handle.clone());
+    Some(handle)
 }
 
 pub fn show_gallery(
@@ -187,17 +181,17 @@ pub fn show_gallery(
     let ctx = ui.ctx().clone();
     let mut action: Option<GalleryAction> = None;
 
-    // Pre-upload thumbnails outside borrow-heavy closures.
-    let mut card_textures: Vec<Option<TextureHandle>> = Vec::with_capacity(state.canvases.len());
-    for i in 0..state.canvases.len() {
-        let summary = state.canvases[i].clone();
-        card_textures.push(state.get_or_upload_thumb(&ctx, &summary));
-    }
-    let mut folder_textures: Vec<Option<TextureHandle>> = Vec::with_capacity(state.folders.len());
-    for i in 0..state.folders.len() {
-        let folder = state.folders[i].clone();
-        folder_textures.push(state.get_or_upload_folder_thumb(&ctx, &folder));
-    }
+    // Pre-upload thumbnails by borrowing summaries & folders directly (zero per-frame cloning).
+    let card_textures: Vec<Option<TextureHandle>> = state
+        .canvases
+        .iter()
+        .map(|summary| get_or_upload_thumb(&mut state.thumbs, &ctx, summary))
+        .collect();
+    let folder_textures: Vec<Option<TextureHandle>> = state
+        .folders
+        .iter()
+        .map(|folder| get_or_upload_folder_thumb(&mut state.folder_thumbs, &ctx, folder))
+        .collect();
 
     // ── Left Sidebar: Real Local Folders ─────────────────────────────────────
     egui::Panel::left("etch_gallery_sidebar")
@@ -575,7 +569,7 @@ pub fn show_gallery(
         });
 
     // ── Bottom Floating "+ New Drawing" Primary CTA Pill ─────────────────────
-    if let Some(folder) = state.selected_folder.clone() {
+    if let Some(folder) = &state.selected_folder {
         egui::Area::new(egui::Id::unique("etch_gallery_new_drawing_pill"))
             .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(118.0, -22.0))
             .fade_in(false)
@@ -592,7 +586,7 @@ pub fn show_gallery(
                 .min_size(Vec2::new(172.0, 40.0));
                 let resp = ui.add(btn);
                 if resp.clicked() {
-                    action = Some(GalleryAction::CreateCanvas(folder));
+                    action = Some(GalleryAction::CreateCanvas(folder.clone()));
                     resp.surrender_focus();
                 }
             });

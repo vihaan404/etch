@@ -92,16 +92,67 @@ impl Document {
     }
 
     /// Reconstructs a document directly from deserialized strokes and images (empty undo history).
-    pub fn from_parts(mut strokes: Vec<Stroke>, mut images: Vec<CanvasImage>) -> Self {
-        let mut doc = Self::new();
-        strokes.sort_unstable_by_key(|s| s.id);
-        images.sort_unstable_by_key(|i| i.id);
+    /// Rejects non-finite geometry, empty strokes, and duplicate stroke/image IDs before building
+    /// the R-trees and ID maps.
+    pub fn from_parts(mut strokes: Vec<Stroke>, mut images: Vec<CanvasImage>) -> Result<Self, String> {
+        for s in &strokes {
+            if !s.width.is_finite() || s.width < 0.0 {
+                return Err(format!("Invalid stroke {} width: {}", s.id, s.width));
+            }
+            if s.points.is_empty() {
+                return Err(format!("Stroke {} has no points", s.id));
+            }
+            for pt in s.points.iter() {
+                if !pt.pos.is_finite() || !pt.pressure.is_finite() {
+                    return Err(format!("Stroke {} contains non-finite point data", s.id));
+                }
+            }
+            if !s.bounds.min.is_finite() || !s.bounds.max.is_finite() || s.bounds.is_empty() {
+                return Err(format!("Stroke {} has invalid bounds", s.id));
+            }
+        }
+        for img in &images {
+            if !img.center.is_finite() || !img.half_u.is_finite() || !img.half_v.is_finite() {
+                return Err(format!("Image {} contains non-finite transform", img.id));
+            }
+            if !img.bounds.min.is_finite() || !img.bounds.max.is_finite() || img.bounds.is_empty() {
+                return Err(format!("Image {} has invalid bounds", img.id));
+            }
+        }
 
+        strokes.sort_unstable_by_key(|s| s.id);
+        for w in strokes.windows(2) {
+            if w[0].id == w[1].id {
+                return Err(format!("Duplicate stroke ID {}", w[0].id));
+            }
+        }
+        images.sort_unstable_by_key(|i| i.id);
+        for w in images.windows(2) {
+            if w[0].id == w[1].id {
+                return Err(format!("Duplicate image ID {}", w[0].id));
+            }
+        }
+        // Reject ID collisions across strokes and images (they share a single ID space).
+        let (mut si, mut ii) = (0usize, 0usize);
+        while si < strokes.len() && ii < images.len() {
+            match strokes[si].id.cmp(&images[ii].id) {
+                std::cmp::Ordering::Equal => {
+                    return Err(format!(
+                        "Duplicate element ID {} shared by stroke and image",
+                        strokes[si].id
+                    ));
+                }
+                std::cmp::Ordering::Less => si += 1,
+                std::cmp::Ordering::Greater => ii += 1,
+            }
+        }
+
+        let mut doc = Self::new();
         if !strokes.is_empty() {
             doc.rtree = RTree::bulk_load(strokes.iter().map(SpatialEntry::of_stroke).collect());
         }
         for s in strokes {
-            doc.next_id = doc.next_id.max(s.id + 1);
+            doc.next_id = doc.next_id.max(s.id.saturating_add(1));
             doc.changes.push(DocChange::Added(s.id));
             doc.strokes.insert(s.id, s);
         }
@@ -111,11 +162,11 @@ impl Document {
                 RTree::bulk_load(images.iter().map(SpatialEntry::of_image).collect());
         }
         for img in images {
-            doc.next_id = doc.next_id.max(img.id + 1);
+            doc.next_id = doc.next_id.max(img.id.saturating_add(1));
             doc.changes.push(DocChange::ImageAdded(img.id));
             doc.images.insert(img.id, img);
         }
-        doc
+        Ok(doc)
     }
 
     /// Monotonically increasing counter bumped on every document edit (including undo/redo).
@@ -669,5 +720,52 @@ mod tests {
             "[bench] 50k strokes: build {build:?}, viewport query {per_query:?} ({} visible)",
             vis.len()
         );
+    }
+
+    #[test]
+    fn from_parts_rejects_non_finite_geometry_and_duplicate_ids() {
+        // Non-finite stroke point
+        let bad_pt = Stroke::from_positions(
+            1,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &[DVec2::new(f64::NAN, 0.0), DVec2::new(10.0, 0.0)],
+        );
+        assert!(Document::from_parts(vec![bad_pt], vec![]).is_err());
+
+        // Non-finite stroke width
+        let bad_w = Stroke::from_positions(
+            1,
+            InkKind::Pen,
+            [255; 4],
+            f64::INFINITY,
+            &[DVec2::ZERO, DVec2::ONE],
+        );
+        assert!(Document::from_parts(vec![bad_w], vec![]).is_err());
+
+        // Duplicate stroke IDs
+        let s1 = Stroke::from_positions(7, InkKind::Pen, [255; 4], 2.0, &[DVec2::ZERO, DVec2::ONE]);
+        let s2 = Stroke::from_positions(7, InkKind::Pen, [255; 4], 2.0, &[DVec2::ONE, DVec2::splat(2.0)]);
+        assert!(Document::from_parts(vec![s1.clone(), s2], vec![]).is_err());
+
+        // Duplicate image IDs & cross stroke/image ID collision
+        let data = std::sync::Arc::new(
+            crate::images::ImageData::new(1, 1, vec![255, 255, 255, 255]).unwrap(),
+        );
+        let img_a = CanvasImage::from_size(7, data.clone(), DVec2::ZERO, DVec2::splat(10.0));
+        let img_b = CanvasImage::from_size(7, data.clone(), DVec2::splat(20.0), DVec2::splat(10.0));
+        assert!(Document::from_parts(vec![], vec![img_a.clone(), img_b]).is_err());
+        assert!(Document::from_parts(vec![s1], vec![img_a]).is_err());
+
+        // Non-finite image transform
+        let bad_img = CanvasImage::new(
+            9,
+            data,
+            DVec2::new(f64::INFINITY, 0.0),
+            DVec2::new(5.0, 0.0),
+            DVec2::new(0.0, 5.0),
+        );
+        assert!(Document::from_parts(vec![], vec![bad_img]).is_err());
     }
 }

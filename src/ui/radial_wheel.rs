@@ -16,6 +16,7 @@ pub const WHEEL_DIAMETER: f32 = WHEEL_OUTER_R * 2.0 + 12.0;
 const SLOTS: usize = 8;
 
 /// Clamps a radial wheel center so the full wheel stays inside `viewport_pt`.
+#[allow(dead_code)]
 pub fn clamp_wheel_center(pos: Pos2, viewport_pt: Vec2) -> Pos2 {
     let margin = WHEEL_OUTER_R + 14.0;
     let max_x = (viewport_pt.x - margin).max(margin);

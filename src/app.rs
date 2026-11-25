@@ -50,10 +50,10 @@ use crate::ui::presets::{
     HIGHLIGHTER_WIDTH_RANGE, PEN_WIDTH_RANGE, ToolPreset,
 };
 use crate::ui::radial_wheel::{
-    RadialWheelView, WHEEL_DIAMETER, WHEEL_INNER_R, WHEEL_OUTER_R, clamp_wheel_center,
-    show_radial_wheel, wedge_index_at,
+    RadialWheelView, WHEEL_DIAMETER, WHEEL_INNER_R, WHEEL_OUTER_R, show_radial_wheel,
+    wedge_index_at,
 };
-use crate::ui::{ActiveToolKind, CanvasBg, ColorPickerAnchor, UiAction, UiState, WheelPopupState};
+use crate::ui::{ActiveToolKind, CanvasBg, ColorPickerAnchor, UiAction, UiState};
 use crate::win_pen::{self, PenEvent, PenPhase};
 use crate::win_touchpad::TouchpadController;
 
@@ -159,6 +159,250 @@ enum BarSliderKind {
     Scale,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SaveMarker {
+    doc_rev: u64,
+    camera_center: DVec2,
+    camera_zoom: f64,
+    canvas_bg: CanvasBg,
+    grid_enabled: bool,
+}
+
+impl SaveMarker {
+    fn view_differs_from(&self, other: &Self) -> bool {
+        (self.camera_center - other.camera_center).length_squared() > 1e-6
+            || (self.camera_zoom - other.camera_zoom).abs() > 1e-9
+            || self.canvas_bg != other.canvas_bg
+            || self.grid_enabled != other.grid_enabled
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.doc_rev == other.doc_rev && !self.view_differs_from(other)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingSave {
+    path: PathBuf,
+    generation: u64,
+    marker: SaveMarker,
+    manual: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutosavePlan {
+    Idle,
+    WaitUntil(Instant),
+    SaveNow,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SaveOutcomeEffect {
+    invalidate_thumb: bool,
+    toast: Option<String>,
+}
+
+struct SaveTracker {
+    confirmed: SaveMarker,
+    next_generation: u64,
+    pending: Vec<PendingSave>,
+    dirty_since: Option<Instant>,
+    last_change_at: Option<Instant>,
+    last_observed_doc_rev: u64,
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
+}
+
+impl SaveTracker {
+    fn new() -> Self {
+        Self {
+            confirmed: SaveMarker {
+                doc_rev: 0,
+                camera_center: DVec2::ZERO,
+                camera_zoom: 1.0,
+                canvas_bg: CanvasBg::PitchBlack,
+                grid_enabled: true,
+            },
+            next_generation: 0,
+            pending: Vec::new(),
+            dirty_since: None,
+            last_change_at: None,
+            last_observed_doc_rev: 0,
+            consecutive_failures: 0,
+            next_retry_at: None,
+        }
+    }
+
+    fn reset_confirmed(&mut self, marker: SaveMarker) {
+        self.confirmed = marker;
+        self.dirty_since = None;
+        self.last_change_at = None;
+        self.last_observed_doc_rev = marker.doc_rev;
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+    }
+
+    fn is_doc_dirty(&self, current: SaveMarker) -> bool {
+        current.doc_rev != self.confirmed.doc_rev
+    }
+
+    fn is_view_dirty(&self, current: SaveMarker) -> bool {
+        current.view_differs_from(&self.confirmed)
+    }
+
+    fn is_any_dirty(&self, has_active_path: bool, current: SaveMarker) -> bool {
+        has_active_path && (self.is_doc_dirty(current) || self.is_view_dirty(current))
+    }
+
+    fn has_in_flight(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn latest_pending_for(&self, path: &Path) -> Option<&PendingSave> {
+        self.pending.iter().rev().find(|p| p.path == path)
+    }
+
+    fn record_enqueue(&mut self, path: PathBuf, marker: SaveMarker, manual: bool) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let generation = self.next_generation;
+        self.pending.push(PendingSave {
+            path,
+            generation,
+            marker,
+            manual,
+        });
+        self.dirty_since = None;
+        self.last_change_at = None;
+        self.next_retry_at = None;
+        generation
+    }
+
+    fn on_outcome(
+        &mut self,
+        outcome: &crate::storage::SaveOutcome,
+        active_path: Option<&Path>,
+        now: Instant,
+    ) -> SaveOutcomeEffect {
+        let mut matched_last: Option<PendingSave> = None;
+        let mut any_manual = false;
+        let mut remaining = Vec::with_capacity(self.pending.len());
+        for entry in self.pending.drain(..) {
+            if entry.path == outcome.path && entry.generation <= outcome.revision {
+                any_manual |= entry.manual;
+                if matched_last
+                    .as_ref()
+                    .is_none_or(|prev| entry.generation >= prev.generation)
+                {
+                    matched_last = Some(entry);
+                }
+            } else {
+                remaining.push(entry);
+            }
+        }
+        self.pending = remaining;
+
+        match &outcome.result {
+            Ok(()) => {
+                if active_path == Some(outcome.path.as_path())
+                    && let Some(last) = matched_last
+                {
+                    self.confirmed = last.marker;
+                    self.consecutive_failures = 0;
+                    self.next_retry_at = None;
+                }
+                SaveOutcomeEffect {
+                    invalidate_thumb: true,
+                    toast: any_manual.then(|| "Saved".to_owned()),
+                }
+            }
+            Err(err) => {
+                if active_path == Some(outcome.path.as_path()) {
+                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                    let shift = self.consecutive_failures.saturating_sub(1).min(4);
+                    let backoff_secs = (2u64 << shift).min(30);
+                    self.next_retry_at = Some(now + Duration::from_secs(backoff_secs));
+                }
+                SaveOutcomeEffect {
+                    invalidate_thumb: false,
+                    toast: Some(format!("Auto-save failed: {err}")),
+                }
+            }
+        }
+    }
+
+    /// Decides whether a debounced background auto-save should run now.
+    /// Intentionally ignores camera-only pans (`is_view_dirty()` without `is_doc_dirty()`)
+    /// so panning/zooming never triggers full `.etch` snapshot + thumbnail rewrites.
+    fn plan_autosave(
+        &mut self,
+        active_path: Option<&Path>,
+        current: SaveMarker,
+        busy_editing: bool,
+        now: Instant,
+    ) -> AutosavePlan {
+        let Some(path) = active_path else {
+            self.dirty_since = None;
+            self.last_change_at = None;
+            return AutosavePlan::Idle;
+        };
+        if !self.is_doc_dirty(current) {
+            self.dirty_since = None;
+            self.last_change_at = None;
+            return AutosavePlan::Idle;
+        }
+        // If an in-flight save for this path already covers the current document revision,
+        // wait for its SaveCompleted confirmation instead of re-enqueueing duplicates.
+        if self
+            .latest_pending_for(path)
+            .is_some_and(|p| p.marker.doc_rev == current.doc_rev)
+        {
+            self.dirty_since = None;
+            self.last_change_at = None;
+            return AutosavePlan::Idle;
+        }
+
+        if current.doc_rev != self.last_observed_doc_rev {
+            self.last_observed_doc_rev = current.doc_rev;
+            self.last_change_at = Some(now);
+            // A fresh edit resets failure backoff so normal debounce applies.
+            self.next_retry_at = None;
+        }
+
+        let mut retry_due = false;
+        if let Some(retry_at) = self.next_retry_at {
+            if now < retry_at {
+                return AutosavePlan::WaitUntil(retry_at);
+            }
+            self.next_retry_at = None;
+            retry_due = true;
+        }
+
+        if busy_editing {
+            self.last_change_at = Some(now);
+            return AutosavePlan::WaitUntil(now + Duration::from_millis(500));
+        }
+
+        if retry_due {
+            return AutosavePlan::SaveNow;
+        }
+
+        let dirty_since = *self.dirty_since.get_or_insert(now);
+        let last_change = *self.last_change_at.get_or_insert(now);
+        let debounce = Duration::from_millis(1500);
+        let max_wait = Duration::from_secs(8);
+
+        if now.duration_since(last_change) >= debounce
+            || now.duration_since(dirty_since) >= max_wait
+        {
+            AutosavePlan::SaveNow
+        } else {
+            let next_debounce = last_change + debounce;
+            let next_max = dirty_since + max_wait;
+            AutosavePlan::WaitUntil(next_debounce.min(next_max))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TempToolKey {
     key: KeyCode,
@@ -258,12 +502,7 @@ pub struct EtchApp {
     active_canvas_path: Option<PathBuf>,
     active_created_secs: u64,
     autosave: AutoSaveWorker,
-    last_saved_doc_rev: u64,
-    last_saved_camera: (DVec2, f64),
-    last_saved_bg: CanvasBg,
-    last_saved_grid: bool,
-    dirty_since: Option<Instant>,
-    last_change_at: Option<Instant>,
+    save_tracker: SaveTracker,
     export_modal: Option<ExportModalState>,
     pending_export_request: Option<(PathBuf, ExportScope, f64, bool)>,
 
@@ -366,12 +605,7 @@ impl EtchApp {
             active_canvas_path: None,
             active_created_secs: unix_now_secs(),
             autosave,
-            last_saved_doc_rev: 0,
-            last_saved_camera: (DVec2::ZERO, 1.0),
-            last_saved_bg: CanvasBg::PitchBlack,
-            last_saved_grid: true,
-            dirty_since: None,
-            last_change_at: None,
+            save_tracker: SaveTracker::new(),
             export_modal: None,
             pending_export_request: None,
             startup,
@@ -1266,7 +1500,7 @@ impl EtchApp {
                 }
             }
             UiAction::WindowClose => {
-                self.flush_save_now(true);
+                self.flush_if_dirty_or_in_flight();
                 self.should_close = true;
                 self.request_redraw();
             }
@@ -1291,7 +1525,7 @@ impl EtchApp {
                     if !clean.is_empty()
                         && let Some(old_path) = self.active_canvas_path.clone()
                     {
-                        self.flush_save_now(true);
+                        self.flush_if_dirty_or_in_flight();
                         match rename_canvas(&old_path, &clean) {
                             Ok(new_path) => {
                                 self.active_canvas_path = Some(new_path);
@@ -1567,86 +1801,78 @@ impl EtchApp {
         window.set_title(&title);
     }
 
+    fn current_save_marker(&self) -> SaveMarker {
+        SaveMarker {
+            doc_rev: self.doc.revision(),
+            camera_center: self.camera.center,
+            camera_zoom: self.camera.zoom,
+            canvas_bg: self.canvas_bg,
+            grid_enabled: self.grid_enabled,
+        }
+    }
+
     fn sync_saved_markers(&mut self) {
-        self.last_saved_doc_rev = self.doc.revision();
-        self.last_saved_camera = (self.camera.center, self.camera.zoom);
-        self.last_saved_bg = self.canvas_bg;
-        self.last_saved_grid = self.grid_enabled;
-        self.dirty_since = None;
-        self.last_change_at = None;
-    }
-
-    fn is_doc_dirty(&self) -> bool {
-        self.doc.revision() != self.last_saved_doc_rev
-    }
-
-    fn is_view_dirty(&self) -> bool {
-        (self.camera.center - self.last_saved_camera.0).length_squared() > 1e-6
-            || (self.camera.zoom - self.last_saved_camera.1).abs() > 1e-9
-            || self.canvas_bg != self.last_saved_bg
-            || self.grid_enabled != self.last_saved_grid
+        let marker = self.current_save_marker();
+        self.save_tracker.reset_confirmed(marker);
     }
 
     fn is_any_dirty(&self) -> bool {
-        self.active_canvas_path.is_some() && (self.is_doc_dirty() || self.is_view_dirty())
+        self.save_tracker
+            .is_any_dirty(self.active_canvas_path.is_some(), self.current_save_marker())
     }
 
-    /// Checks for edits/camera drift and dispatches debounced non-blocking background auto-saves.
-    fn tick_autosave(&mut self) -> Option<Instant> {
+    fn process_save_outcomes(&mut self) {
+        let now = Instant::now();
+        let active_path = self.active_canvas_path.clone();
         for outcome in self.autosave.poll_results() {
-            match outcome.result {
-                Ok(()) => {
-                    self.gallery.invalidate_thumb(&outcome.path);
-                }
-                Err(err) => {
-                    self.set_toast(format!("Auto-save failed: {err}"));
-                }
+            let effect = self
+                .save_tracker
+                .on_outcome(&outcome, active_path.as_deref(), now);
+            if effect.invalidate_thumb {
+                self.gallery.invalidate_thumb(&outcome.path);
+            }
+            if let Some(msg) = effect.toast {
+                self.set_toast(msg);
             }
         }
+    }
 
-        if self.active_canvas_path.is_none() {
-            return None;
-        }
-        if !self.is_any_dirty() {
-            self.dirty_since = None;
-            self.last_change_at = None;
-            return None;
-        }
+    /// Checks for document edits and dispatches debounced non-blocking background auto-saves.
+    /// Camera-only pans do not trigger full `.etch` rewrites; view state is flushed on explicit
+    /// `Ctrl+S`, canvas switch, Gallery entry, or app close.
+    fn tick_autosave(&mut self) -> Option<Instant> {
+        self.process_save_outcomes();
+
         let now = Instant::now();
-        let dirty_since = *self.dirty_since.get_or_insert(now);
-        let last_change = *self.last_change_at.get_or_insert(now);
-
-        if self.is_busy_editing() {
-            self.last_change_at = Some(now);
-            return Some(now + Duration::from_millis(500));
-        }
-
-        let debounce = if self.is_doc_dirty() {
-            Duration::from_millis(1500)
-        } else {
-            Duration::from_millis(2500)
-        };
-        let max_wait = Duration::from_secs(8);
-
-        if now.duration_since(last_change) >= debounce
-            || now.duration_since(dirty_since) >= max_wait
+        let marker = self.current_save_marker();
+        let busy = self.is_busy_editing();
+        match self
+            .save_tracker
+            .plan_autosave(self.active_canvas_path.as_deref(), marker, busy, now)
         {
-            self.flush_save_now(false);
-            None
-        } else {
-            let next_debounce = last_change + debounce;
-            let next_max = dirty_since + max_wait;
-            Some(next_debounce.min(next_max))
+            AutosavePlan::Idle => None,
+            AutosavePlan::WaitUntil(deadline) => Some(deadline),
+            AutosavePlan::SaveNow => {
+                self.flush_save_now(false, false);
+                None
+            }
         }
     }
 
     /// Immediately snapshots and enqueues a save to the background worker.
-    /// If `blocking` is true, waits until the atomic rename + `sync_all` finishes on disk.
-    fn flush_save_now(&mut self, blocking: bool) {
+    /// Does NOT advance confirmed saved markers until `SaveCompleted` confirms `Ok(())`.
+    /// If `blocking` is true, waits until the atomic rename + `sync_all` finishes on disk
+    /// and processes the resulting `SaveOutcome` immediately.
+    fn flush_save_now(&mut self, blocking: bool, manual: bool) {
         self.commit_wheel_transform_if_any();
         let Some(path) = self.active_canvas_path.clone() else {
+            if blocking && self.save_tracker.has_in_flight() {
+                self.autosave.flush_blocking();
+                self.process_save_outcomes();
+            }
             return;
         };
+        let marker = self.current_save_marker();
         let snapshot = EtchSnapshot::capture(
             &self.doc,
             &self.camera,
@@ -1654,12 +1880,36 @@ impl EtchApp {
             self.grid_enabled,
             self.active_created_secs,
         );
-        let rev = self.doc.revision();
-        self.autosave.enqueue(path.clone(), snapshot, rev);
-        self.sync_saved_markers();
+        let generation = self
+            .save_tracker
+            .record_enqueue(path.clone(), marker, manual);
+        self.autosave.enqueue(path, snapshot, generation);
         if blocking {
             self.autosave.flush_blocking();
-            self.gallery.invalidate_thumb(&path);
+            self.process_save_outcomes();
+        }
+    }
+
+    /// Flushes any dirty document/view state and waits for all in-flight background saves
+    /// to complete before switching canvases, entering Gallery, renaming, or closing.
+    fn flush_if_dirty_or_in_flight(&mut self) {
+        self.commit_wheel_transform_if_any();
+        if self.is_any_dirty() {
+            let current = self.current_save_marker();
+            let already_queued = self
+                .active_canvas_path
+                .as_deref()
+                .and_then(|p| self.save_tracker.latest_pending_for(p))
+                .is_some_and(|pending| pending.marker.matches(&current));
+            if already_queued {
+                self.autosave.flush_blocking();
+                self.process_save_outcomes();
+            } else {
+                self.flush_save_now(true, false);
+            }
+        } else if self.save_tracker.has_in_flight() {
+            self.autosave.flush_blocking();
+            self.process_save_outcomes();
         }
     }
 
@@ -1680,9 +1930,7 @@ impl EtchApp {
             return Ok(());
         }
 
-        if self.is_any_dirty() {
-            self.flush_save_now(true);
-        }
+        self.flush_if_dirty_or_in_flight();
 
         let loaded = load_etch(path)?;
         self.end_primary_action(None, true);
@@ -1709,6 +1957,9 @@ impl EtchApp {
             renderer.reset_document();
         }
         self.sync_saved_markers();
+        if loaded.recovered_from_backup {
+            self.set_toast("Recovered canvas from backup");
+        }
         self.view = AppView::Canvas;
         self.persist_library_state();
         self.update_window_title();
@@ -1723,9 +1974,7 @@ impl EtchApp {
         self.ui.wheel_popup = None;
         self.ui.color_picker_open = false;
         self.export_modal = None;
-        if self.is_any_dirty() {
-            self.flush_save_now(true);
-        }
+        self.flush_if_dirty_or_in_flight();
         self.gallery.refresh();
         self.view = AppView::Gallery;
         self.update_window_title();
@@ -1833,6 +2082,18 @@ impl EtchApp {
     }
 
     fn handle_gallery_action(&mut self, action: GalleryAction) {
+        if matches!(
+            action,
+            GalleryAction::RenameFolder(..)
+                | GalleryAction::DeleteFolder(..)
+                | GalleryAction::RenameCanvas(..)
+                | GalleryAction::MoveCanvas(..)
+                | GalleryAction::DeleteCanvas(..)
+        ) && self.save_tracker.has_in_flight()
+        {
+            self.autosave.flush_blocking();
+            self.process_save_outcomes();
+        }
         match action {
             GalleryAction::SelectFolder(folder) => {
                 self.gallery.selected_folder = Some(folder);
@@ -1980,7 +2241,7 @@ impl EtchApp {
             }
             GalleryAction::SetSort(mode) => {
                 self.gallery.sort_mode = mode;
-                self.gallery.refresh();
+                crate::storage::sort_canvases(&mut self.gallery.canvases, mode);
             }
         }
         self.request_redraw();
@@ -4068,9 +4329,7 @@ impl ApplicationHandler<AppEvent> for EtchApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                if self.is_any_dirty() {
-                    self.flush_save_now(true);
-                }
+                self.flush_if_dirty_or_in_flight();
                 self.persist_library_state();
                 event_loop.exit();
             }
@@ -4245,8 +4504,7 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                         }
                         KeyCode::KeyS if ctrl && pressed && !event.repeat => {
                             if self.active_canvas_path.is_some() {
-                                self.flush_save_now(false);
-                                self.set_toast("Saved");
+                                self.flush_save_now(false, true);
                             }
                         }
                         KeyCode::KeyE if ctrl && shift && pressed && !event.repeat => {
@@ -4309,59 +4567,6 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                             };
                             self.ui.wheel_popup = None;
                             self.select_preset(idx);
-                        }
-                        // Q: Cursor-popped Concepts radial wheel (tap to pin, or hold-drag-release)
-                        KeyCode::KeyQ if !ctrl => {
-                            if pressed && !event.repeat && self.drag_action == DragAction::None {
-                                if let Some(popup) = self.ui.wheel_popup {
-                                    if !popup.key_held {
-                                        self.ui.wheel_popup = None;
-                                        self.update_cursor_icon();
-                                        self.request_redraw();
-                                    }
-                                } else {
-                                    let sf = self.scale_factor.max(1.0) as f32;
-                                    let vp_pt = Vec2::new(
-                                        self.camera.viewport.x as f32 / sf,
-                                        self.camera.viewport.y as f32 / sf,
-                                    );
-                                    let cursor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
-                                    let center_pt = clamp_wheel_center(
-                                        Pos2::new(cursor.x as f32 / sf, cursor.y as f32 / sf),
-                                        vp_pt,
-                                    );
-                                    self.ui.wheel_popup = Some(WheelPopupState {
-                                        center_pt,
-                                        opened_at: Instant::now(),
-                                        key_held: true,
-                                        hovered_slot: None,
-                                        dragged_to_slot: false,
-                                    });
-                                    self.update_cursor_icon();
-                                    self.request_redraw();
-                                }
-                            } else if !pressed
-                                && let Some(mut popup) = self.ui.wheel_popup
-                                && popup.key_held
-                            {
-                                let hold_ms = popup.opened_at.elapsed().as_millis();
-                                if popup.dragged_to_slot || hold_ms >= 240 {
-                                    if let Some(slot) = popup.hovered_slot {
-                                        self.select_preset(slot);
-                                    }
-                                    self.ui.wheel_popup = None;
-                                } else {
-                                    popup.key_held = false;
-                                    self.ui.wheel_popup = Some(popup);
-                                }
-                                self.update_cursor_icon();
-                                self.request_redraw();
-                            }
-                        }
-                        // W: Toggle pinned corner radial wheel
-                        KeyCode::KeyW if !ctrl && pressed && !event.repeat => {
-                            self.ui.wheel_pinned = !self.ui.wheel_pinned;
-                            self.request_redraw();
                         }
                         // C: Toggle Copic perceptual color wheel
                         KeyCode::KeyC if !ctrl && pressed && !event.repeat => {
@@ -4524,14 +4729,18 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                             self.request_redraw();
                         }
                         KeyCode::Equal | KeyCode::NumpadAdd if pressed => {
-                            let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
-                            self.camera.zoom_at(anchor, 1.2);
-                            self.request_redraw();
+                            if !self.zoom_locked {
+                                let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
+                                self.camera.zoom_at(anchor, 1.2);
+                                self.request_redraw();
+                            }
                         }
                         KeyCode::Minus | KeyCode::NumpadSubtract if pressed => {
-                            let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
-                            self.camera.zoom_at(anchor, 1.0 / 1.2);
-                            self.request_redraw();
+                            if !self.zoom_locked {
+                                let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
+                                self.camera.zoom_at(anchor, 1.0 / 1.2);
+                                self.request_redraw();
+                            }
                         }
                         KeyCode::KeyN if pressed && !event.repeat && !ctrl => {
                             self.natural_ink = !self.natural_ink;
@@ -4891,18 +5100,15 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                     self.commit_wheel_transform_if_any();
                 }
                 if self.canvas_accepts_touchpad_gestures() {
-                    let locked_zoom = self.zoom_locked.then_some(self.camera.zoom);
+                    let allow_zoom = !self.zoom_locked;
                     // Pump Raw HID Precision Touchpad (works even while Huion pen hovers or draws!).
                     if let Some(raw_tp) = &mut self.raw_touchpad {
                         let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
-                        raw_tp.update(&mut self.camera, anchor, self.scale_factor);
+                        raw_tp.update(&mut self.camera, anchor, self.scale_factor, allow_zoom);
                     }
                     // Pump Windows DirectManipulation fallback (touchscreen / non-HID touchpad).
                     if let Some(touchpad) = &mut self.touchpad {
-                        touchpad.update(&mut self.camera);
-                    }
-                    if let Some(z) = locked_zoom {
-                        self.camera.zoom = z;
+                        touchpad.update(&mut self.camera, allow_zoom);
                     }
                 }
 
@@ -4992,6 +5198,146 @@ fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
         None
     } else {
         now.checked_add(delay)
+    }
+}
+
+#[cfg(test)]
+mod save_tracker_tests {
+    use super::*;
+    use crate::storage::SaveOutcome;
+
+    fn marker(doc_rev: u64, cam_x: f64) -> SaveMarker {
+        SaveMarker {
+            doc_rev,
+            camera_center: DVec2::new(cam_x, 0.0),
+            camera_zoom: 1.0,
+            canvas_bg: CanvasBg::PitchBlack,
+            grid_enabled: true,
+        }
+    }
+
+    #[test]
+    fn enqueue_does_not_mark_clean_until_confirmed_and_failure_retries_with_backoff() {
+        let mut tracker = SaveTracker::new();
+        let path = PathBuf::from("test.etch");
+        let t0 = Instant::now();
+        tracker.reset_confirmed(marker(0, 0.0));
+
+        // Document edit makes doc dirty; debounce schedules save.
+        let m1 = marker(1, 0.0);
+        assert!(tracker.is_doc_dirty(m1));
+        assert!(matches!(
+            tracker.plan_autosave(Some(&path), m1, false, t0),
+            AutosavePlan::WaitUntil(_)
+        ));
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), m1, false, t0 + Duration::from_secs(2)),
+            AutosavePlan::SaveNow
+        );
+
+        // Enqueueing must NOT advance confirmed markers!
+        let gen1 = tracker.record_enqueue(path.clone(), m1, false);
+        assert!(tracker.is_doc_dirty(m1));
+        assert!(tracker.has_in_flight());
+        // While gen1 is in flight for doc_rev=1, don't enqueue duplicate saves.
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), m1, false, t0 + Duration::from_secs(3)),
+            AutosavePlan::Idle
+        );
+
+        // Failure keeps doc dirty, clears in-flight, returns toast, and sets retry backoff.
+        let t_fail = t0 + Duration::from_secs(3);
+        let eff = tracker.on_outcome(
+            &SaveOutcome {
+                path: path.clone(),
+                revision: gen1,
+                result: Err("disk full".to_owned()),
+            },
+            Some(&path),
+            t_fail,
+        );
+        assert!(!eff.invalidate_thumb);
+        assert!(eff.toast.as_deref().is_some_and(|s| s.contains("disk full")));
+        assert!(tracker.is_doc_dirty(m1));
+        assert!(!tracker.has_in_flight());
+
+        // Backoff waits ~2s before retrying, then immediately triggers SaveNow.
+        assert!(matches!(
+            tracker.plan_autosave(Some(&path), m1, false, t_fail + Duration::from_millis(500)),
+            AutosavePlan::WaitUntil(_)
+        ));
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), m1, false, t_fail + Duration::from_secs(2)),
+            AutosavePlan::SaveNow
+        );
+
+        // Second attempt succeeds -> confirmed advances and doc is now clean.
+        let gen2 = tracker.record_enqueue(path.clone(), m1, true);
+        let eff_ok = tracker.on_outcome(
+            &SaveOutcome {
+                path: path.clone(),
+                revision: gen2,
+                result: Ok(()),
+            },
+            Some(&path),
+            t_fail + Duration::from_secs(3),
+        );
+        assert!(eff_ok.invalidate_thumb);
+        assert_eq!(eff_ok.toast.as_deref(), Some("Saved"));
+        assert!(!tracker.is_doc_dirty(m1));
+        assert!(!tracker.is_any_dirty(true, m1));
+        assert!(!tracker.has_in_flight());
+    }
+
+    #[test]
+    fn camera_only_pan_does_not_trigger_background_autosave_but_remains_view_dirty() {
+        let mut tracker = SaveTracker::new();
+        let path = PathBuf::from("pan.etch");
+        let t0 = Instant::now();
+        tracker.reset_confirmed(marker(5, 0.0));
+
+        // Panning camera changes view, NOT doc revision.
+        let panned = marker(5, 420.0);
+        assert!(!tracker.is_doc_dirty(panned));
+        assert!(tracker.is_view_dirty(panned));
+        assert!(tracker.is_any_dirty(true, panned));
+
+        // Background autosave stays Idle even after long wait (no full `.etch` rewrite on pan).
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), panned, false, t0),
+            AutosavePlan::Idle
+        );
+        assert_eq!(
+            tracker.plan_autosave(Some(&path), panned, false, t0 + Duration::from_secs(30)),
+            AutosavePlan::Idle
+        );
+    }
+
+    #[test]
+    fn coalesced_save_outcome_retires_earlier_generations() {
+        let mut tracker = SaveTracker::new();
+        let path = PathBuf::from("coalesce.etch");
+        let t0 = Instant::now();
+        tracker.reset_confirmed(marker(0, 0.0));
+
+        let m1 = marker(1, 0.0);
+        let m2 = marker(2, 50.0);
+        let _gen1 = tracker.record_enqueue(path.clone(), m1, false);
+        let gen2 = tracker.record_enqueue(path.clone(), m2, false);
+
+        // Worker coalesced gen1 + gen2 and only emits outcome for gen2.
+        let eff = tracker.on_outcome(
+            &SaveOutcome {
+                path: path.clone(),
+                revision: gen2,
+                result: Ok(()),
+            },
+            Some(&path),
+            t0,
+        );
+        assert!(eff.invalidate_thumb);
+        assert!(!tracker.has_in_flight());
+        assert!(!tracker.is_any_dirty(true, m2));
     }
 }
 

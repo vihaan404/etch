@@ -17,12 +17,12 @@
 //! [...]    payload_bytes    = zlib-compressed assets + image placements + strokes
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,6 +45,22 @@ const CODEC_ZLIB: u8 = 1;
 
 pub const THUMB_WIDTH: u32 = 448;
 pub const THUMB_HEIGHT: u32 = 280;
+
+// Sane upper caps for untrusted/corrupt `.etch` file validation (prevent OOM-abort on bad headers).
+const MAX_META_LEN: usize = 64 * 1024;
+const MAX_THUMB_LEN: usize = 16 * 1024 * 1024;
+const MAX_ASSET_COUNT: usize = 100_000;
+const MAX_ASSET_PNG_LEN: usize = 128 * 1024 * 1024;
+const MAX_IMAGE_COUNT: usize = 200_000;
+const MAX_STROKE_COUNT: usize = 5_000_000;
+const MAX_POINTS_PER_STROKE: usize = 2_000_000;
+const MAX_TOTAL_POINTS: usize = 25_000_000;
+const MAX_DECOMPRESSED_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+const MIN_ASSET_HEADER_BYTES: u64 = 12; // w(4) + h(4) + png_len(4)
+const IMAGE_PLACEMENT_BYTES: u64 = 60; // id(8) + asset_idx(4) + 6 * f64(48)
+const MIN_STROKE_HEADER_BYTES: u64 = 25; // id(8) + kind(1) + color(4) + width(8) + pt_count(4)
+const STROKE_POINT_BYTES: u64 = 20; // x(8) + y(8) + pressure(4)
 
 /// Metadata stored in the uncompressed header of an `.etch` file so the Folder Gallery
 /// can scan dozens of canvases in milliseconds without decompressing stroke payloads.
@@ -89,6 +105,7 @@ pub struct EtchSummary {
 pub struct LoadedEtch {
     pub doc: Document,
     pub meta: EtchMetadata,
+    pub recovered_from_backup: bool,
 }
 
 /// Self-contained snapshot handed off to the background auto-save thread.
@@ -241,23 +258,68 @@ fn decode_meta(mut bytes: &[u8]) -> Result<EtchMetadata, String> {
     let cam_zoom = read_f64(&mut bytes).map_err(err)?;
     let stroke_count = read_u64(&mut bytes).map_err(err)?;
     let image_count = read_u32(&mut bytes).map_err(err)?;
+    if !cam_x.is_finite() || !cam_y.is_finite() || !cam_zoom.is_finite() || cam_zoom <= 0.0 {
+        return Err("Corrupt .etch metadata: non-finite or invalid camera".to_owned());
+    }
     Ok(EtchMetadata {
         created_secs,
         modified_secs,
         canvas_bg,
         grid_enabled,
-        camera_center: DVec2::new(
-            if cam_x.is_finite() { cam_x } else { 0.0 },
-            if cam_y.is_finite() { cam_y } else { 0.0 },
-        ),
-        camera_zoom: if cam_zoom.is_finite() && cam_zoom > 0.0 {
-            cam_zoom
-        } else {
-            1.0
-        },
+        camera_center: DVec2::new(cam_x, cam_y),
+        camera_zoom: cam_zoom,
         stroke_count,
         image_count,
     })
+}
+
+fn try_alloc_bytes(
+    len: usize,
+    cap: usize,
+    remaining: Option<u64>,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if len > cap {
+        return Err(format!(
+            "Corrupt .etch file: {label} length {len} exceeds cap {cap}"
+        ));
+    }
+    if let Some(rem) = remaining
+        && (len as u64) > rem
+    {
+        return Err(format!(
+            "Truncated .etch file: {label} length {len} exceeds remaining {rem} bytes"
+        ));
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| format!("Allocation failed for .etch {label} ({len} bytes)"))?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
+fn try_alloc_vec<T>(
+    count: usize,
+    cap: usize,
+    max_by_bytes: Option<u64>,
+    label: &str,
+) -> Result<Vec<T>, String> {
+    if count > cap {
+        return Err(format!(
+            "Corrupt .etch file: {label} count {count} exceeds cap {cap}"
+        ));
+    }
+    if let Some(max_count) = max_by_bytes
+        && (count as u64) > max_count
+    {
+        return Err(format!(
+            "Truncated .etch file: {label} count {count} exceeds remaining capacity {max_count}"
+        ));
+    }
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(count)
+        .map_err(|_| format!("Allocation failed for .etch {label} ({count} items)"))?;
+    Ok(vec)
 }
 
 fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
@@ -397,11 +459,27 @@ fn encode_v2_doc_payload(
 fn decode_doc_placements_and_strokes(
     r: &mut impl Read,
     assets: &[Arc<ImageData>],
+    max_bytes: u64,
 ) -> Result<(Vec<Stroke>, Vec<CanvasImage>), String> {
     let err = |e: std::io::Error| format!("Corrupt .etch payload: {e}");
+    let mut remaining = max_bytes;
+    let consume = |rem: &mut u64, n: u64| -> Result<(), String> {
+        *rem = rem
+            .checked_sub(n)
+            .ok_or_else(|| "Corrupt .etch payload: exceeds size budget".to_owned())?;
+        Ok(())
+    };
+
+    consume(&mut remaining, 4)?;
     let image_count = read_u32(r).map_err(err)? as usize;
-    let mut images = Vec::with_capacity(image_count);
+    let mut images: Vec<CanvasImage> = try_alloc_vec(
+        image_count,
+        MAX_IMAGE_COUNT,
+        Some(remaining / IMAGE_PLACEMENT_BYTES),
+        "image placement",
+    )?;
     for _ in 0..image_count {
+        consume(&mut remaining, IMAGE_PLACEMENT_BYTES)?;
         let id = read_u64(r).map_err(err)?;
         let asset_idx = read_u32(r).map_err(err)? as usize;
         let cx = read_f64(r).map_err(err)?;
@@ -410,6 +488,15 @@ fn decode_doc_placements_and_strokes(
         let uy = read_f64(r).map_err(err)?;
         let vx = read_f64(r).map_err(err)?;
         let vy = read_f64(r).map_err(err)?;
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !ux.is_finite()
+            || !uy.is_finite()
+            || !vx.is_finite()
+            || !vy.is_finite()
+        {
+            return Err(format!("Corrupt .etch payload: non-finite image {id} geometry"));
+        }
         let data = assets
             .get(asset_idx)
             .ok_or_else(|| format!("Invalid image asset index {asset_idx}"))?
@@ -423,28 +510,58 @@ fn decode_doc_placements_and_strokes(
         ));
     }
 
+    consume(&mut remaining, 4)?;
     let stroke_count = read_u32(r).map_err(err)? as usize;
-    let mut strokes = Vec::with_capacity(stroke_count);
+    let mut strokes: Vec<Stroke> = try_alloc_vec(
+        stroke_count,
+        MAX_STROKE_COUNT,
+        Some(remaining / MIN_STROKE_HEADER_BYTES),
+        "stroke",
+    )?;
+    let mut total_points: usize = 0;
     for _ in 0..stroke_count {
+        consume(&mut remaining, MIN_STROKE_HEADER_BYTES)?;
         let id = read_u64(r).map_err(err)?;
         let kind = match read_u8(r).map_err(err)? {
+            0 => InkKind::Pen,
             1 => InkKind::Highlighter,
-            _ => InkKind::Pen,
+            other => return Err(format!("Corrupt .etch payload: invalid stroke kind {other}")),
         };
         let mut color = [0u8; 4];
         r.read_exact(&mut color).map_err(err)?;
         let width = read_f64(r).map_err(err)?;
+        if !width.is_finite() || width < 0.0 {
+            return Err(format!("Corrupt .etch payload: invalid stroke {id} width"));
+        }
         let pt_count = read_u32(r).map_err(err)? as usize;
-        let mut pts = Vec::with_capacity(pt_count);
+        let points_left = MAX_TOTAL_POINTS.saturating_sub(total_points);
+        if pt_count > points_left {
+            return Err(format!(
+                "Corrupt .etch payload: total point count exceeds cap {MAX_TOTAL_POINTS}"
+            ));
+        }
+        let mut pts: Vec<StrokePoint> = try_alloc_vec(
+            pt_count,
+            MAX_POINTS_PER_STROKE,
+            Some(remaining / STROKE_POINT_BYTES),
+            "stroke point",
+        )?;
         for _ in 0..pt_count {
+            consume(&mut remaining, STROKE_POINT_BYTES)?;
             let x = read_f64(r).map_err(err)?;
             let y = read_f64(r).map_err(err)?;
             let pressure = read_f32(r).map_err(err)?;
+            if !x.is_finite() || !y.is_finite() || !pressure.is_finite() {
+                return Err(format!(
+                    "Corrupt .etch payload: non-finite point in stroke {id}"
+                ));
+            }
             pts.push(StrokePoint {
                 pos: DVec2::new(x, y),
                 pressure,
             });
         }
+        total_points += pt_count;
         strokes.push(Stroke::new(id, kind, color, width, pts));
     }
 
@@ -519,11 +636,21 @@ fn encode_payload_v1(snapshot: &EtchSnapshot) -> Result<Vec<u8>, String> {
 fn decode_payload(mut bytes: &[u8]) -> Result<(Vec<Stroke>, Vec<CanvasImage>), String> {
     let err = |e: std::io::Error| format!("Corrupt .etch payload: {e}");
     let asset_count = read_u32(&mut bytes).map_err(err)? as usize;
-    let mut assets: Vec<Arc<ImageData>> = Vec::with_capacity(asset_count);
+    let mut assets: Vec<Arc<ImageData>> = try_alloc_vec(
+        asset_count,
+        MAX_ASSET_COUNT,
+        Some(bytes.len() as u64 / MIN_ASSET_HEADER_BYTES),
+        "v1 image asset",
+    )?;
     for _ in 0..asset_count {
         let _w = read_u32(&mut bytes).map_err(err)?;
         let _h = read_u32(&mut bytes).map_err(err)?;
         let png_len = read_u32(&mut bytes).map_err(err)? as usize;
+        if png_len > MAX_ASSET_PNG_LEN {
+            return Err(format!(
+                "Corrupt .etch file: v1 asset PNG length {png_len} exceeds cap {MAX_ASSET_PNG_LEN}"
+            ));
+        }
         if bytes.len() < png_len {
             return Err("Truncated image asset in .etch file".to_owned());
         }
@@ -535,56 +662,8 @@ fn decode_payload(mut bytes: &[u8]) -> Result<(Vec<Stroke>, Vec<CanvasImage>), S
         assets.push(Arc::new(data));
     }
 
-    let image_count = read_u32(&mut bytes).map_err(err)? as usize;
-    let mut images = Vec::with_capacity(image_count);
-    for _ in 0..image_count {
-        let id = read_u64(&mut bytes).map_err(err)?;
-        let asset_idx = read_u32(&mut bytes).map_err(err)? as usize;
-        let cx = read_f64(&mut bytes).map_err(err)?;
-        let cy = read_f64(&mut bytes).map_err(err)?;
-        let ux = read_f64(&mut bytes).map_err(err)?;
-        let uy = read_f64(&mut bytes).map_err(err)?;
-        let vx = read_f64(&mut bytes).map_err(err)?;
-        let vy = read_f64(&mut bytes).map_err(err)?;
-        let data = assets
-            .get(asset_idx)
-            .ok_or_else(|| format!("Invalid image asset index {asset_idx}"))?
-            .clone();
-        images.push(CanvasImage::new(
-            id,
-            data,
-            DVec2::new(cx, cy),
-            DVec2::new(ux, uy),
-            DVec2::new(vx, vy),
-        ));
-    }
-
-    let stroke_count = read_u32(&mut bytes).map_err(err)? as usize;
-    let mut strokes = Vec::with_capacity(stroke_count);
-    for _ in 0..stroke_count {
-        let id = read_u64(&mut bytes).map_err(err)?;
-        let kind = match read_u8(&mut bytes).map_err(err)? {
-            1 => InkKind::Highlighter,
-            _ => InkKind::Pen,
-        };
-        let mut color = [0u8; 4];
-        bytes.read_exact(&mut color).map_err(err)?;
-        let width = read_f64(&mut bytes).map_err(err)?;
-        let pt_count = read_u32(&mut bytes).map_err(err)? as usize;
-        let mut pts = Vec::with_capacity(pt_count);
-        for _ in 0..pt_count {
-            let x = read_f64(&mut bytes).map_err(err)?;
-            let y = read_f64(&mut bytes).map_err(err)?;
-            let pressure = read_f32(&mut bytes).map_err(err)?;
-            pts.push(StrokePoint {
-                pos: DVec2::new(x, y),
-                pressure,
-            });
-        }
-        strokes.push(Stroke::new(id, kind, color, width, pts));
-    }
-
-    Ok((strokes, images))
+    let remaining = bytes.len() as u64;
+    decode_doc_placements_and_strokes(&mut bytes, &assets, remaining)
 }
 
 /// Returns the hidden sibling rolling-backup path for a canvas (e.g. `.DBMS.etch.bak`).
@@ -594,6 +673,104 @@ pub fn backup_path_for(path: &Path) -> PathBuf {
         .and_then(|n| n.to_str())
         .unwrap_or("canvas.etch");
     path.with_file_name(format!(".{fname}.bak"))
+}
+
+/// Tracks primary canvas paths that were recently recovered from `.bak` so the next
+/// `save_etch_atomic` does not copy a corrupt primary file over a known-good `.bak`
+/// before the new primary is safely installed.
+fn recovered_paths() -> &'static Mutex<HashSet<PathBuf>> {
+    static RECOVERED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    RECOVERED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn mark_recovered_from_backup(path: &Path) {
+    if let Ok(mut guard) = recovered_paths().lock() {
+        guard.insert(path.to_path_buf());
+    }
+}
+
+fn is_recovered_from_backup(path: &Path) -> bool {
+    recovered_paths()
+        .lock()
+        .is_ok_and(|guard| guard.contains(path))
+}
+
+fn clear_recovered_marker(path: &Path) {
+    if let Ok(mut guard) = recovered_paths().lock() {
+        guard.remove(path);
+    }
+}
+
+/// Fast structural check (header + section sizes vs file length, no decompression)
+/// used before copying an existing primary `.etch` file over `.bak`.
+fn is_etch_file_structurally_valid(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let Ok((_meta, _thumb, codec, version, consumed)) = read_etch_header(&mut file, Some(file_len))
+    else {
+        return false;
+    };
+    if codec != CODEC_RAW && codec != CODEC_ZLIB {
+        return false;
+    }
+    let Some(mut remaining) = file_len.checked_sub(consumed) else {
+        return false;
+    };
+    if version == ETCH_VERSION_V1 {
+        if remaining < 8 {
+            return false;
+        }
+        let Ok(payload_len) = read_u64(&mut file) else {
+            return false;
+        };
+        remaining -= 8;
+        return payload_len == remaining;
+    }
+    // v2: assets table + payload_len + payload
+    if remaining < 4 {
+        return false;
+    }
+    let Ok(asset_count) = read_u32(&mut file) else {
+        return false;
+    };
+    remaining -= 4;
+    if (asset_count as usize) > MAX_ASSET_COUNT
+        || (asset_count as u64) > remaining / MIN_ASSET_HEADER_BYTES
+    {
+        return false;
+    }
+    for _ in 0..asset_count {
+        if remaining < MIN_ASSET_HEADER_BYTES {
+            return false;
+        }
+        if read_u32(&mut file).is_err() || read_u32(&mut file).is_err() {
+            return false;
+        }
+        let Ok(png_len) = read_u32(&mut file) else {
+            return false;
+        };
+        remaining -= MIN_ASSET_HEADER_BYTES;
+        let png_len_u64 = png_len as u64;
+        if (png_len as usize) > MAX_ASSET_PNG_LEN || png_len_u64 > remaining {
+            return false;
+        }
+        if file.seek(SeekFrom::Current(png_len_u64 as i64)).is_err() {
+            return false;
+        }
+        remaining -= png_len_u64;
+    }
+    if remaining < 8 {
+        return false;
+    }
+    let Ok(payload_len) = read_u64(&mut file) else {
+        return false;
+    };
+    remaining -= 8;
+    payload_len == remaining
 }
 
 /// Retries `fs::rename` with short exponential backoff so transient Windows Defender /
@@ -677,7 +854,8 @@ pub fn save_etch_atomic(path: &Path, snapshot: &EtchSnapshot) -> Result<(), Stri
 
     // Preserve the previous verified `.etch` file as a rolling `.bak` before replacing it,
     // so two complete synced copies exist on disk at all times.
-    if path.exists() {
+    // Never overwrite a known-good `.bak` with a corrupt primary (e.g., after `.bak` recovery).
+    if path.exists() && !is_recovered_from_backup(path) && is_etch_file_structurally_valid(path) {
         let bak_path = backup_path_for(path);
         let bak_tmp = path.with_file_name(format!(
             ".{}.{}.bak.tmp",
@@ -701,6 +879,8 @@ pub fn save_etch_atomic(path: &Path, snapshot: &EtchSnapshot) -> Result<(), Stri
         return Err(format!("Atomic replace failed: {err}"));
     }
 
+    // Only clear the recovery marker once the new verified primary is safely installed.
+    clear_recovered_marker(path);
     Ok(())
 }
 
@@ -723,8 +903,9 @@ pub fn read_etch_summary(path: &Path) -> Result<EtchSummary, String> {
 fn read_etch_summary_raw(read_from: &Path, logical_path: &Path) -> Result<EtchSummary, String> {
     let file =
         fs::File::open(read_from).map_err(|e| format!("Open {}: {e}", read_from.display()))?;
+    let file_len = file.metadata().ok().map(|m| m.len());
     let mut r = BufReader::new(file);
-    let (meta, thumb_png, _codec, _version) = read_etch_header(&mut r)?;
+    let (meta, thumb_png, _codec, _version, _consumed) = read_etch_header(&mut r, file_len)?;
     let name = logical_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -798,13 +979,19 @@ fn decode_assets_parallel(raw_assets: Vec<Vec<u8>>) -> Result<Vec<Arc<ImageData>
 /// from the sibling rolling `.bak` copy so mindmaps are never lost.
 pub fn load_etch(path: &Path) -> Result<LoadedEtch, String> {
     match load_etch_raw(path) {
-        Ok(loaded) => Ok(loaded),
+        Ok(loaded) => {
+            clear_recovered_marker(path);
+            Ok(loaded)
+        }
         Err(primary_err) => {
             let bak = backup_path_for(path);
             if bak.is_file() {
-                load_etch_raw(&bak).map_err(|bak_err| {
+                let mut recovered = load_etch_raw(&bak).map_err(|bak_err| {
                     format!("{primary_err} (backup recovery also failed: {bak_err})")
-                })
+                })?;
+                recovered.recovered_from_backup = true;
+                mark_recovered_from_backup(path);
+                Ok(recovered)
             } else {
                 Err(primary_err)
             }
@@ -814,22 +1001,47 @@ pub fn load_etch(path: &Path) -> Result<LoadedEtch, String> {
 
 fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
     let file = fs::File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Stat {}: {e}", path.display()))?
+        .len();
     let mut r = BufReader::with_capacity(64 * 1024, file);
-    let (meta, _thumb, codec, version) = read_etch_header(&mut r)?;
+    let (meta, _thumb, codec, version, header_consumed) =
+        read_etch_header(&mut r, Some(file_len))?;
+    let mut remaining = file_len
+        .checked_sub(header_consumed)
+        .ok_or_else(|| "Truncated .etch file after header".to_owned())?;
 
     let (strokes, images) = if version == ETCH_VERSION_V1 {
-        let payload_len = read_u64(&mut r).map_err(|e| format!("Read payload len: {e}"))? as usize;
-        let mut payload_buf = vec![0u8; payload_len];
+        if remaining < 8 {
+            return Err("Truncated .etch v1 payload length".to_owned());
+        }
+        let payload_len_u64 = read_u64(&mut r).map_err(|e| format!("Read payload len: {e}"))?;
+        remaining -= 8;
+        let payload_len = usize::try_from(payload_len_u64)
+            .map_err(|_| format!("Corrupt .etch v1 payload length {payload_len_u64}"))?;
+        let mut payload_buf = try_alloc_bytes(
+            payload_len,
+            MAX_DECOMPRESSED_PAYLOAD_BYTES as usize,
+            Some(remaining),
+            "v1 payload",
+        )?;
         r.read_exact(&mut payload_buf)
             .map_err(|e| format!("Read payload: {e}"))?;
 
         let decompressed = match codec {
             CODEC_RAW => payload_buf,
             CODEC_ZLIB => {
-                let mut dec = ZlibDecoder::new(payload_buf.as_slice());
+                let mut dec = ZlibDecoder::new(payload_buf.as_slice())
+                    .take(MAX_DECOMPRESSED_PAYLOAD_BYTES + 1);
                 let mut out = Vec::new();
                 dec.read_to_end(&mut out)
                     .map_err(|e| format!("Decompression error: {e}"))?;
+                if (out.len() as u64) > MAX_DECOMPRESSED_PAYLOAD_BYTES {
+                    return Err(format!(
+                        "Decompressed .etch v1 payload exceeds limit ({MAX_DECOMPRESSED_PAYLOAD_BYTES} bytes)"
+                    ));
+                }
                 out
             }
             other => return Err(format!("Unsupported .etch compression codec {other}")),
@@ -837,39 +1049,85 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
         decode_payload(&decompressed)?
     } else {
         let err = |e: std::io::Error| format!("Read .etch v2 assets: {e}");
+        if remaining < 4 {
+            return Err("Truncated .etch v2 asset count".to_owned());
+        }
         let asset_count = read_u32(&mut r).map_err(err)? as usize;
-        let mut raw_assets = Vec::with_capacity(asset_count);
+        remaining -= 4;
+        let mut raw_assets: Vec<Vec<u8>> = try_alloc_vec(
+            asset_count,
+            MAX_ASSET_COUNT,
+            Some(remaining / MIN_ASSET_HEADER_BYTES),
+            "v2 image asset",
+        )?;
         for _ in 0..asset_count {
+            if remaining < MIN_ASSET_HEADER_BYTES {
+                return Err("Truncated .etch v2 asset header".to_owned());
+            }
             let _w = read_u32(&mut r).map_err(err)?;
             let _h = read_u32(&mut r).map_err(err)?;
             let png_len = read_u32(&mut r).map_err(err)? as usize;
-            let mut png_bytes = vec![0u8; png_len];
+            remaining -= MIN_ASSET_HEADER_BYTES;
+            let mut png_bytes = try_alloc_bytes(
+                png_len,
+                MAX_ASSET_PNG_LEN,
+                Some(remaining),
+                "v2 asset PNG",
+            )?;
             r.read_exact(&mut png_bytes).map_err(err)?;
+            remaining -= png_len as u64;
             raw_assets.push(png_bytes);
         }
         let assets = decode_assets_parallel(raw_assets)?;
 
+        if remaining < 8 {
+            return Err("Truncated .etch v2 payload length".to_owned());
+        }
         let payload_len = read_u64(&mut r).map_err(|e| format!("Read payload len: {e}"))?;
+        remaining -= 8;
+        if payload_len > remaining {
+            return Err(format!(
+                "Truncated .etch v2 file: payload length {payload_len} exceeds remaining {remaining} bytes"
+            ));
+        }
         let limited = r.by_ref().take(payload_len);
         match codec {
             CODEC_RAW => {
+                if payload_len > MAX_DECOMPRESSED_PAYLOAD_BYTES {
+                    return Err(format!(
+                        "Corrupt .etch v2 raw payload length {payload_len} exceeds cap {MAX_DECOMPRESSED_PAYLOAD_BYTES}"
+                    ));
+                }
                 let mut br = BufReader::with_capacity(64 * 1024, limited);
-                decode_doc_placements_and_strokes(&mut br, &assets)?
+                decode_doc_placements_and_strokes(&mut br, &assets, payload_len)?
             }
             CODEC_ZLIB => {
-                let mut br = BufReader::with_capacity(64 * 1024, ZlibDecoder::new(limited));
-                decode_doc_placements_and_strokes(&mut br, &assets)?
+                let bounded = ZlibDecoder::new(limited).take(MAX_DECOMPRESSED_PAYLOAD_BYTES + 1);
+                let mut br = BufReader::with_capacity(64 * 1024, bounded);
+                decode_doc_placements_and_strokes(&mut br, &assets, MAX_DECOMPRESSED_PAYLOAD_BYTES)?
             }
             other => return Err(format!("Unsupported .etch compression codec {other}")),
         }
     };
 
-    let doc = Document::from_parts(strokes, images);
-    Ok(LoadedEtch { doc, meta })
+    let doc = Document::from_parts(strokes, images)?;
+    Ok(LoadedEtch {
+        doc,
+        meta,
+        recovered_from_backup: false,
+    })
 }
 
-fn read_etch_header(r: &mut impl Read) -> Result<(EtchMetadata, Vec<u8>, u8, u32), String> {
+fn read_etch_header(
+    r: &mut impl Read,
+    file_len: Option<u64>,
+) -> Result<(EtchMetadata, Vec<u8>, u8, u32, u64), String> {
     let err = |e: std::io::Error| format!("Read .etch header: {e}");
+    let mut consumed = 0u64;
+    let remaining_after = |file_len: Option<u64>, used: u64| -> Option<u64> {
+        file_len.map(|total| total.saturating_sub(used))
+    };
+
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic).map_err(err)?;
     if &magic != ETCH_MAGIC {
@@ -882,17 +1140,32 @@ fn read_etch_header(r: &mut impl Read) -> Result<(EtchMetadata, Vec<u8>, u8, u32
     let codec = read_u8(r).map_err(err)?;
     let mut _flags = [0u8; 3];
     r.read_exact(&mut _flags).map_err(err)?;
+    consumed += 12;
 
     let meta_len = read_u32(r).map_err(err)? as usize;
-    let mut meta_buf = vec![0u8; meta_len];
+    consumed += 4;
+    let mut meta_buf = try_alloc_bytes(
+        meta_len,
+        MAX_META_LEN,
+        remaining_after(file_len, consumed),
+        "metadata",
+    )?;
     r.read_exact(&mut meta_buf).map_err(err)?;
+    consumed += meta_len as u64;
     let meta = decode_meta(&meta_buf)?;
 
     let thumb_len = read_u32(r).map_err(err)? as usize;
-    let mut thumb_png = vec![0u8; thumb_len];
+    consumed += 4;
+    let mut thumb_png = try_alloc_bytes(
+        thumb_len,
+        MAX_THUMB_LEN,
+        remaining_after(file_len, consumed),
+        "thumbnail",
+    )?;
     r.read_exact(&mut thumb_png).map_err(err)?;
+    consumed += thumb_len as u64;
 
-    Ok((meta, thumb_png, codec, version))
+    Ok((meta, thumb_png, codec, version, consumed))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1379,12 +1652,47 @@ pub fn ensure_library_root(root: &Path) -> Result<(), String> {
     fs::create_dir_all(root).map_err(|e| format!("Failed to create library folder: {e}"))
 }
 
+/// Sorts canvas summaries in place by `sort`.
+pub fn sort_canvases(items: &mut [EtchSummary], sort: SortMode) {
+    match sort {
+        SortMode::UpdatedDesc => items.sort_by(|a, b| {
+            b.meta
+                .modified_secs
+                .cmp(&a.meta.modified_secs)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }),
+        SortMode::UpdatedAsc => items.sort_by(|a, b| {
+            a.meta
+                .modified_secs
+                .cmp(&b.meta.modified_secs)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }),
+        SortMode::NameAsc => {
+            items.sort_by_key(|a| a.name.to_lowercase());
+        }
+        SortMode::NameDesc => {
+            items.sort_by_key(|a| std::cmp::Reverse(a.name.to_lowercase()));
+        }
+    }
+}
+
 /// Lists all real folders inside `root` (skipping hidden folders and `Exports`).
 pub fn list_folders(root: &Path) -> Vec<FolderEntry> {
+    let (folders, _, _) = list_folders_with_selected(root, None, SortMode::UpdatedDesc);
+    folders
+}
+
+/// Scans all folders inside `root` once and returns `(folders, resolved_selected_folder, canvases)`
+/// without scanning the selected folder a second time.
+pub fn list_folders_with_selected(
+    root: &Path,
+    selected_folder: Option<&Path>,
+    sort: SortMode,
+) -> (Vec<FolderEntry>, Option<PathBuf>, Vec<EtchSummary>) {
     let _ = ensure_library_root(root);
-    let mut folders = Vec::new();
+    let mut folder_paths: Vec<(String, PathBuf)> = Vec::new();
     let Ok(entries) = fs::read_dir(root) else {
-        return folders;
+        return (Vec::new(), None, Vec::new());
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -1397,20 +1705,48 @@ pub fn list_folders(root: &Path) -> Vec<FolderEntry> {
         if name.starts_with('.') || name.eq_ignore_ascii_case("Exports") {
             continue;
         }
+        folder_paths.push((name.to_owned(), path));
+    }
+    folder_paths.sort_by_key(|a| a.0.to_lowercase());
+
+    let resolved_selected = selected_folder
+        .filter(|sel| folder_paths.iter().any(|(_, p)| p.as_path() == *sel))
+        .map(Path::to_path_buf)
+        .or_else(|| folder_paths.first().map(|(_, p)| p.clone()));
+
+    let mut folders = Vec::with_capacity(folder_paths.len());
+    let mut selected_canvases = Vec::new();
+    for (name, path) in folder_paths {
+        let is_selected = resolved_selected
+            .as_deref()
+            .is_some_and(|sel| sel == path.as_path());
         let mut canvases = list_canvases(&path, SortMode::UpdatedDesc);
-        let preview_thumb_png = canvases
-            .first_mut()
-            .filter(|c| !c.thumb_png.is_empty())
-            .map(|c| std::mem::take(&mut c.thumb_png));
+        let canvas_count = canvases.len();
+        let preview_thumb_png = if is_selected {
+            canvases
+                .first()
+                .filter(|c| !c.thumb_png.is_empty())
+                .map(|c| c.thumb_png.clone())
+        } else {
+            canvases
+                .first_mut()
+                .filter(|c| !c.thumb_png.is_empty())
+                .map(|c| std::mem::take(&mut c.thumb_png))
+        };
+        if is_selected {
+            if sort != SortMode::UpdatedDesc {
+                sort_canvases(&mut canvases, sort);
+            }
+            selected_canvases = canvases;
+        }
         folders.push(FolderEntry {
-            name: name.to_owned(),
+            name,
             path,
-            canvas_count: canvases.len(),
+            canvas_count,
             preview_thumb_png,
         });
     }
-    folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    folders
+    (folders, resolved_selected, selected_canvases)
 }
 
 /// Lists all `.etch` files inside `folder`, sorted by `sort`.
@@ -1436,27 +1772,7 @@ pub fn list_canvases(folder: &Path, sort: SortMode) -> Vec<EtchSummary> {
         }
     }
 
-    match sort {
-        SortMode::UpdatedDesc => items.sort_by(|a, b| {
-            b.meta
-                .modified_secs
-                .cmp(&a.meta.modified_secs)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        }),
-        SortMode::UpdatedAsc => items.sort_by(|a, b| {
-            a.meta
-                .modified_secs
-                .cmp(&b.meta.modified_secs)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        }),
-        SortMode::NameAsc => {
-            items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        }
-        SortMode::NameDesc => {
-            items.sort_by(|a, b| b.name.to_lowercase().cmp(&a.name.to_lowercase()))
-        }
-    }
-
+    sort_canvases(&mut items, sort);
     items
 }
 
@@ -1564,8 +1880,17 @@ pub fn move_canvas(path: &Path, dest_folder: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn delete_canvas(path: &Path) -> Result<(), String> {
-    let _ = fs::remove_file(backup_path_for(path));
-    fs::remove_file(path).map_err(|e| format!("Failed to delete canvas: {e}"))
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to delete canvas: {e}")),
+    }
+    let bak = backup_path_for(path);
+    if bak.exists() {
+        let _ = fs::remove_file(bak);
+    }
+    clear_recovered_marker(path);
+    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2110,6 +2435,271 @@ mod tests {
         // `.bak` file must never appear as a duplicate canvas in Gallery listings
         let listed = list_canvases(&dir, SortMode::NameAsc);
         assert_eq!(listed.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_header_and_excessive_lengths_fail_gracefully_without_oom() {
+        let dir = temp_dir("bounds_check");
+
+        // 1. Excessive meta_len (u32::MAX) in header -> returns Err immediately (no OOM)
+        let bad_meta = dir.join("bad_meta.etch");
+        {
+            let mut f = fs::File::create(&bad_meta).unwrap();
+            f.write_all(ETCH_MAGIC).unwrap();
+            write_u32(&mut f, ETCH_VERSION).unwrap();
+            f.write_all(&[CODEC_ZLIB, 0, 0, 0]).unwrap();
+            write_u32(&mut f, u32::MAX).unwrap();
+        }
+        assert!(read_etch_summary(&bad_meta).is_err());
+        assert!(load_etch(&bad_meta).is_err());
+
+        // 2. Truncated thumb_len exceeding remaining file bytes -> returns Err
+        let bad_thumb = dir.join("bad_thumb.etch");
+        {
+            let meta = encode_meta(&EtchMetadata::default());
+            let mut f = fs::File::create(&bad_thumb).unwrap();
+            f.write_all(ETCH_MAGIC).unwrap();
+            write_u32(&mut f, ETCH_VERSION).unwrap();
+            f.write_all(&[CODEC_RAW, 0, 0, 0]).unwrap();
+            write_u32(&mut f, meta.len() as u32).unwrap();
+            f.write_all(&meta).unwrap();
+            write_u32(&mut f, 100_000).unwrap(); // only 4 bytes left
+            f.write_all(&[1, 2, 3, 4]).unwrap();
+        }
+        assert!(read_etch_summary(&bad_thumb).is_err());
+        assert!(load_etch(&bad_thumb).is_err());
+
+        // 3. v2 excessive asset_count -> returns Err
+        let bad_assets = dir.join("bad_assets.etch");
+        {
+            let meta = encode_meta(&EtchMetadata::default());
+            let mut f = fs::File::create(&bad_assets).unwrap();
+            f.write_all(ETCH_MAGIC).unwrap();
+            write_u32(&mut f, ETCH_VERSION).unwrap();
+            f.write_all(&[CODEC_RAW, 0, 0, 0]).unwrap();
+            write_u32(&mut f, meta.len() as u32).unwrap();
+            f.write_all(&meta).unwrap();
+            write_u32(&mut f, 0).unwrap(); // empty thumb
+            write_u32(&mut f, u32::MAX).unwrap(); // absurd asset_count
+        }
+        assert!(load_etch(&bad_assets).is_err());
+
+        // 4. v2 excessive stroke point count -> returns Err
+        let bad_pts = dir.join("bad_pts.etch");
+        {
+            let meta = encode_meta(&EtchMetadata::default());
+            let mut payload = Vec::new();
+            write_u32(&mut payload, 0).unwrap(); // 0 images
+            write_u32(&mut payload, 1).unwrap(); // 1 stroke
+            write_u64(&mut payload, 1).unwrap(); // id
+            payload.push(0); // Pen
+            payload.extend_from_slice(&[255, 255, 255, 255]); // color
+            write_f64(&mut payload, 2.0).unwrap(); // width
+            write_u32(&mut payload, u32::MAX).unwrap(); // absurd point count
+
+            let mut f = fs::File::create(&bad_pts).unwrap();
+            f.write_all(ETCH_MAGIC).unwrap();
+            write_u32(&mut f, ETCH_VERSION).unwrap();
+            f.write_all(&[CODEC_RAW, 0, 0, 0]).unwrap();
+            write_u32(&mut f, meta.len() as u32).unwrap();
+            f.write_all(&meta).unwrap();
+            write_u32(&mut f, 0).unwrap();
+            write_u32(&mut f, 0).unwrap(); // 0 assets
+            write_u64(&mut f, payload.len() as u64).unwrap();
+            f.write_all(&payload).unwrap();
+        }
+        assert!(load_etch(&bad_pts).is_err());
+
+        // 5. v1 truncated payload_len -> returns Err
+        let bad_v1 = dir.join("bad_v1.etch");
+        {
+            let meta = encode_meta(&EtchMetadata::default());
+            let mut f = fs::File::create(&bad_v1).unwrap();
+            f.write_all(ETCH_MAGIC).unwrap();
+            write_u32(&mut f, ETCH_VERSION_V1).unwrap();
+            f.write_all(&[CODEC_ZLIB, 0, 0, 0]).unwrap();
+            write_u32(&mut f, meta.len() as u32).unwrap();
+            f.write_all(&meta).unwrap();
+            write_u32(&mut f, 0).unwrap();
+            write_u64(&mut f, 999_999_999).unwrap();
+        }
+        assert!(load_etch(&bad_v1).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_nan_geometry_camera_and_duplicate_ids_are_rejected() {
+        let dir = temp_dir("nan_dup_validation");
+
+        // 1. Non-finite camera metadata rejected
+        let bad_cam = dir.join("bad_cam.etch");
+        {
+            let meta = EtchMetadata {
+                camera_center: DVec2::new(f64::NAN, 0.0),
+                ..Default::default()
+            };
+            let meta_bytes = encode_meta(&meta);
+            let mut f = fs::File::create(&bad_cam).unwrap();
+            f.write_all(ETCH_MAGIC).unwrap();
+            write_u32(&mut f, ETCH_VERSION).unwrap();
+            f.write_all(&[CODEC_RAW, 0, 0, 0]).unwrap();
+            write_u32(&mut f, meta_bytes.len() as u32).unwrap();
+            f.write_all(&meta_bytes).unwrap();
+            write_u32(&mut f, 0).unwrap();
+            write_u32(&mut f, 0).unwrap();
+            write_u64(&mut f, 8).unwrap();
+            write_u32(&mut f, 0).unwrap();
+            write_u32(&mut f, 0).unwrap();
+        }
+        assert!(load_etch(&bad_cam).is_err());
+
+        // 2. Non-finite stroke point rejected
+        let bad_geo = dir.join("bad_geo.etch");
+        {
+            let meta = encode_meta(&EtchMetadata::default());
+            let mut payload = Vec::new();
+            write_u32(&mut payload, 0).unwrap(); // 0 images
+            write_u32(&mut payload, 1).unwrap(); // 1 stroke
+            write_u64(&mut payload, 1).unwrap();
+            payload.push(0);
+            payload.extend_from_slice(&[255; 4]);
+            write_f64(&mut payload, 2.0).unwrap();
+            write_u32(&mut payload, 1).unwrap();
+            write_f64(&mut payload, f64::INFINITY).unwrap();
+            write_f64(&mut payload, 0.0).unwrap();
+            write_f32(&mut payload, 1.0).unwrap();
+
+            let mut f = fs::File::create(&bad_geo).unwrap();
+            f.write_all(ETCH_MAGIC).unwrap();
+            write_u32(&mut f, ETCH_VERSION).unwrap();
+            f.write_all(&[CODEC_RAW, 0, 0, 0]).unwrap();
+            write_u32(&mut f, meta.len() as u32).unwrap();
+            f.write_all(&meta).unwrap();
+            write_u32(&mut f, 0).unwrap();
+            write_u32(&mut f, 0).unwrap();
+            write_u64(&mut f, payload.len() as u64).unwrap();
+            f.write_all(&payload).unwrap();
+        }
+        assert!(load_etch(&bad_geo).is_err());
+
+        // 3. Duplicate stroke IDs rejected
+        let dup_ids = dir.join("dup_ids.etch");
+        {
+            let meta = encode_meta(&EtchMetadata::default());
+            let mut payload = Vec::new();
+            write_u32(&mut payload, 0).unwrap(); // 0 images
+            write_u32(&mut payload, 2).unwrap(); // 2 strokes with same id=42
+            for _ in 0..2 {
+                write_u64(&mut payload, 42).unwrap();
+                payload.push(0);
+                payload.extend_from_slice(&[255; 4]);
+                write_f64(&mut payload, 2.0).unwrap();
+                write_u32(&mut payload, 1).unwrap();
+                write_f64(&mut payload, 1.0).unwrap();
+                write_f64(&mut payload, 2.0).unwrap();
+                write_f32(&mut payload, 1.0).unwrap();
+            }
+
+            let mut f = fs::File::create(&dup_ids).unwrap();
+            f.write_all(ETCH_MAGIC).unwrap();
+            write_u32(&mut f, ETCH_VERSION).unwrap();
+            f.write_all(&[CODEC_RAW, 0, 0, 0]).unwrap();
+            write_u32(&mut f, meta.len() as u32).unwrap();
+            f.write_all(&meta).unwrap();
+            write_u32(&mut f, 0).unwrap();
+            write_u32(&mut f, 0).unwrap();
+            write_u64(&mut f, payload.len() as u64).unwrap();
+            f.write_all(&payload).unwrap();
+        }
+        assert!(load_etch(&dup_ids).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_is_preserved_across_recovery_save_and_failed_delete() {
+        let dir = temp_dir("bak_preserve");
+        let path = dir.join("Notes.etch");
+        let bak = backup_path_for(&path);
+        let cam = Camera::new(1440, 900);
+
+        // Save #1 (1 stroke) and Save #2 (2 strokes) so `.bak` has 1 stroke.
+        let mut doc = Document::new();
+        let id1 = doc.alloc_id();
+        doc.commit_add(vec![Stroke::from_positions(
+            id1,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &[DVec2::ZERO, DVec2::new(10.0, 0.0)],
+        )]);
+        save_etch_atomic(&path, &EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 0))
+            .unwrap();
+
+        let id2 = doc.alloc_id();
+        doc.commit_add(vec![Stroke::from_positions(
+            id2,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &[DVec2::new(20.0, 0.0), DVec2::new(30.0, 0.0)],
+        )]);
+        save_etch_atomic(&path, &EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 0))
+            .unwrap();
+        let bak_before = fs::read(&bak).unwrap();
+
+        // Corrupt primary, then recover via load_etch.
+        fs::write(&path, b"CORRUPT_PRIMARY").unwrap();
+        let recovered = load_etch(&path).unwrap();
+        assert!(recovered.recovered_from_backup);
+        assert_eq!(recovered.doc.len(), 1);
+
+        // Next save must NOT overwrite the known-good `.bak` with `CORRUPT_PRIMARY`!
+        let mut recovered_doc = recovered.doc;
+        let id3 = recovered_doc.alloc_id();
+        recovered_doc.commit_add(vec![Stroke::from_positions(
+            id3,
+            InkKind::Pen,
+            [255; 4],
+            2.0,
+            &[DVec2::new(40.0, 0.0), DVec2::new(50.0, 0.0)],
+        )]);
+        save_etch_atomic(
+            &path,
+            &EtchSnapshot::capture(&recovered_doc, &cam, CanvasBg::PitchBlack, true, 0),
+        )
+        .unwrap();
+
+        // `.bak` must still be identical to the known-good pre-recovery backup!
+        assert_eq!(fs::read(&bak).unwrap(), bak_before);
+        // Primary now has the newly saved 2 strokes.
+        let reloaded = load_etch(&path).unwrap();
+        assert!(!reloaded.recovered_from_backup);
+        assert_eq!(reloaded.doc.len(), 2);
+
+        // delete_canvas: if primary deletion fails (simulate by pointing at a directory),
+        // `.bak` must NOT be deleted.
+        let dir_as_canvas = dir.join("Locked.etch");
+        fs::create_dir(&dir_as_canvas).unwrap();
+        let dir_bak = backup_path_for(&dir_as_canvas);
+        fs::write(&dir_bak, &bak_before).unwrap();
+        assert!(delete_canvas(&dir_as_canvas).is_err());
+        assert!(dir_bak.is_file(), ".bak must survive when primary deletion fails");
+
+        // Normal delete_canvas removes both primary and `.bak`.
+        delete_canvas(&path).unwrap();
+        assert!(!path.exists());
+        assert!(!bak.exists());
+
+        // Orphaned `.bak` with missing primary is also cleaned up cleanly.
+        let orphan = dir.join("Orphan.etch");
+        let orphan_bak = backup_path_for(&orphan);
+        fs::write(&orphan_bak, &bak_before).unwrap();
+        delete_canvas(&orphan).unwrap();
+        assert!(!orphan_bak.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -131,6 +131,7 @@ pub enum ColorPickerAnchor {
     RadialWheel,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct WheelPopupState {
     pub center_pt: Pos2,
