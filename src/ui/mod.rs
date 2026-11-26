@@ -118,6 +118,7 @@ impl CanvasBg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveToolKind {
+    Select,
     Pen,
     Highlighter,
     Shape,

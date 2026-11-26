@@ -407,6 +407,24 @@ impl Selection {
         self.restore_snapshot(chunks, doc);
     }
 
+    /// Expands any partially selected outermost groups after a document undo/redo so a
+    /// selection never holds half of a group (and deduplicates across multi-lasso chunks).
+    pub fn normalize_groups(&mut self, doc: &Document) {
+        self.sync_with_doc(doc);
+        if self.chunks.is_empty() || doc.all_element_groups().is_empty() {
+            return;
+        }
+        let mut claimed: HashSet<u64> = HashSet::new();
+        for chunk in &mut self.chunks {
+            let expanded = doc.expand_ids_with_groups(std::mem::take(&mut chunk.ids));
+            chunk.ids = expanded
+                .into_iter()
+                .filter(|id| claimed.insert(*id))
+                .collect();
+        }
+        self.sync_with_doc(doc);
+    }
+
     /// Drops any IDs that no longer exist in `doc` and recomputes per-chunk & overall world bounds.
     pub fn sync_with_doc(&mut self, doc: &Document) {
         let mut all_ids = Vec::new();
@@ -1183,6 +1201,50 @@ pub fn recolor_selection(doc: &mut Document, ids: &[u64], color: [u8; 4]) -> boo
     true
 }
 
+/// Builds freshly allocated group chains for duplicated `(old_id, new_id)` pairs so
+/// cloned groups remain independent of the originals (while preserving nested hierarchies).
+fn remap_duplicated_groups(doc: &mut Document, id_pairs: &[(u64, u64)]) -> Vec<(u64, Vec<u64>)> {
+    let mut group_counts: HashMap<u64, usize> = HashMap::new();
+    for &(old_id, _) in id_pairs {
+        for &gid in doc.element_groups(old_id) {
+            *group_counts.entry(gid).or_insert(0) += 1;
+        }
+    }
+    if group_counts.is_empty() {
+        return Vec::new();
+    }
+    let mut old_to_new: HashMap<u64, u64> = HashMap::new();
+    let mut sorted_gids: Vec<u64> = group_counts
+        .into_iter()
+        .filter_map(|(gid, count)| (count >= 2).then_some(gid))
+        .collect();
+    sorted_gids.sort_unstable();
+    for old_gid in sorted_gids {
+        old_to_new.insert(old_gid, doc.alloc_group_id());
+    }
+    if old_to_new.is_empty() {
+        return Vec::new();
+    }
+
+    let mut inherited = Vec::new();
+    let mut added_refs: usize = 0;
+    for &(old_id, new_id) in id_pairs {
+        let new_chain: Vec<u64> = doc
+            .element_groups(old_id)
+            .iter()
+            .filter_map(|old_gid| old_to_new.get(old_gid).copied())
+            .collect();
+        if !new_chain.is_empty() {
+            added_refs = added_refs.saturating_add(new_chain.len());
+            inherited.push((new_id, new_chain));
+        }
+    }
+    if doc.total_group_refs().saturating_add(added_refs) > crate::document::MAX_TOTAL_GROUP_REFS {
+        return Vec::new();
+    }
+    inherited
+}
+
 #[allow(dead_code)]
 pub fn duplicate_selection(doc: &mut Document, ids: &[u64], offset: DVec2) -> Vec<u64> {
     let orig_strokes: Vec<Stroke> = ids
@@ -1196,7 +1258,9 @@ pub fn duplicate_selection(doc: &mut Document, ids: &[u64], offset: DVec2) -> Ve
     let mut clones = Vec::with_capacity(orig_strokes.len());
     let mut img_clones = Vec::with_capacity(orig_images.len());
     let mut new_ids = Vec::with_capacity(orig_strokes.len() + orig_images.len());
+    let mut id_pairs = Vec::with_capacity(orig_strokes.len() + orig_images.len());
     for stroke in orig_strokes {
+        let old_id = stroke.id;
         let new_id = doc.alloc_id();
         let points: Vec<StrokePoint> = stroke
             .points
@@ -1214,8 +1278,10 @@ pub fn duplicate_selection(doc: &mut Document, ids: &[u64], offset: DVec2) -> Ve
             points,
         ));
         new_ids.push(new_id);
+        id_pairs.push((old_id, new_id));
     }
     for img in orig_images {
+        let old_id = img.id;
         let new_id = doc.alloc_id();
         img_clones.push(CanvasImage::new(
             new_id,
@@ -1225,18 +1291,22 @@ pub fn duplicate_selection(doc: &mut Document, ids: &[u64], offset: DVec2) -> Ve
             img.half_v,
         ));
         new_ids.push(new_id);
+        id_pairs.push((old_id, new_id));
     }
-    if img_clones.is_empty() {
-        if !clones.is_empty() {
-            doc.commit_add(clones);
-        }
-    } else {
-        doc.commit_replace_mixed(Vec::new(), clones, Vec::new(), img_clones);
+    let inherited_groups = remap_duplicated_groups(doc, &id_pairs);
+    if !clones.is_empty() || !img_clones.is_empty() {
+        doc.commit_replace_mixed_with_groups(
+            Vec::new(),
+            clones,
+            Vec::new(),
+            img_clones,
+            inherited_groups,
+        );
     }
     new_ids
 }
 
-/// Duplicates a selection while preserving its multi-chunk grouping!
+/// Duplicates a selection while preserving both its multi-chunk grouping and document groups!
 pub fn duplicate_selection_chunks(
     doc: &mut Document,
     selection: &Selection,
@@ -1244,6 +1314,7 @@ pub fn duplicate_selection_chunks(
 ) -> Vec<Vec<u64>> {
     let mut clones = Vec::new();
     let mut img_clones = Vec::new();
+    let mut id_pairs = Vec::new();
     let mut new_chunks = Vec::with_capacity(selection.chunks.len());
 
     for chunk in &selection.chunks {
@@ -1267,6 +1338,7 @@ pub fn duplicate_selection_chunks(
                     points,
                 ));
                 chunk_new_ids.push(new_id);
+                id_pairs.push((id, new_id));
             } else if let Some(img) = doc.image(id).cloned() {
                 let new_id = doc.alloc_id();
                 img_clones.push(CanvasImage::new(
@@ -1277,6 +1349,7 @@ pub fn duplicate_selection_chunks(
                     img.half_v,
                 ));
                 chunk_new_ids.push(new_id);
+                id_pairs.push((id, new_id));
             }
         }
         if !chunk_new_ids.is_empty() {
@@ -1284,12 +1357,15 @@ pub fn duplicate_selection_chunks(
         }
     }
 
-    if img_clones.is_empty() {
-        if !clones.is_empty() {
-            doc.commit_add(clones);
-        }
-    } else {
-        doc.commit_replace_mixed(Vec::new(), clones, Vec::new(), img_clones);
+    let inherited_groups = remap_duplicated_groups(doc, &id_pairs);
+    if !clones.is_empty() || !img_clones.is_empty() {
+        doc.commit_replace_mixed_with_groups(
+            Vec::new(),
+            clones,
+            Vec::new(),
+            img_clones,
+            inherited_groups,
+        );
     }
     new_chunks
 }
@@ -2170,5 +2246,56 @@ mod tests {
         assert!(doc.undo());
         assert_eq!(doc.len(), 2);
         assert_eq!(doc.image_count(), 2);
+    }
+
+    #[test]
+    fn duplicating_grouped_selection_creates_independent_cloned_groups() {
+        let mut doc = Document::new();
+        let a = add_line(&mut doc, DVec2::new(0.0, 0.0), DVec2::new(20.0, 0.0));
+        let b = add_line(&mut doc, DVec2::new(0.0, 10.0), DVec2::new(20.0, 10.0));
+        let c = add_line(&mut doc, DVec2::new(0.0, 20.0), DVec2::new(20.0, 20.0));
+
+        let inner = doc.commit_group(&[a, b]).unwrap();
+        let outer = doc.commit_group(&[a, b, c]).unwrap();
+
+        let mut sel = Selection::default();
+        sel.set(vec![a, b, c], &doc);
+        let dup_chunks = duplicate_selection_chunks(&mut doc, &sel, DVec2::new(50.0, 0.0));
+        assert_eq!(dup_chunks.len(), 1);
+        let dups = &dup_chunks[0];
+        assert_eq!(dups.len(), 3);
+
+        // Cloned elements belong to fresh groups completely independent of originals.
+        let dup_outer = doc.outermost_group_of(dups[0]).expect("cloned outer group");
+        assert_ne!(dup_outer, outer);
+        assert_eq!(doc.group_members(dup_outer), dups.as_slice());
+        assert_eq!(doc.group_members(outer), &[a, b, c]);
+        assert_eq!(doc.element_groups(dups[0]).len(), 2);
+        assert_ne!(doc.element_groups(dups[0])[0], inner);
+        assert_eq!(doc.element_groups(dups[0])[0], doc.element_groups(dups[1])[0]);
+        assert_eq!(doc.element_groups(dups[2]).len(), 1);
+
+        // Single undo removes cloned strokes AND cloned groups.
+        assert!(doc.undo());
+        assert_eq!(doc.len(), 3);
+        assert_eq!(doc.group_count(), 2);
+        assert_eq!(doc.group_members(outer), &[a, b, c]);
+    }
+
+    #[test]
+    fn normalize_groups_expands_partial_selection_after_undo() {
+        let mut doc = Document::new();
+        let a = add_line(&mut doc, DVec2::new(0.0, 0.0), DVec2::new(20.0, 0.0));
+        let b = add_line(&mut doc, DVec2::new(0.0, 20.0), DVec2::new(20.0, 20.0));
+        doc.commit_group(&[a, b]).unwrap();
+        assert_eq!(doc.commit_ungroup(&[a, b]), 1);
+
+        // User clears, taps only `a`, then presses Ctrl+Z (restoring the group {a, b}).
+        let mut sel = Selection::default();
+        sel.set(vec![a], &doc);
+        assert!(doc.undo());
+        sel.normalize_groups(&doc);
+        assert_eq!(sel.ids, vec![a, b]);
+        assert_eq!(sel.chunk_count(), 1);
     }
 }

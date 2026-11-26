@@ -25,7 +25,7 @@ use super::presets::{
 };
 use super::{ActiveToolKind, CanvasBg, ColorPickerAnchor, PALETTE_SLOT_COUNT, UiAction};
 
-pub const COMPACT_PALETTE_WIDTH: f32 = 228.0;
+pub const COMPACT_PALETTE_WIDTH: f32 = 240.0;
 
 /// Adaptive borderless glass palette matched to the active canvas background.
 #[derive(Clone, Copy)]
@@ -430,6 +430,13 @@ pub fn show_compact_palette(
                         "Expand Undo / Redo & Quick Shapes"
                     },
                     action: UiAction::ToggleToolsExpanded,
+                },
+                SegSpec {
+                    content: SegContent::Icon(ToolIcon::Select),
+                    active: !view.is_pan_active && view.tool == ActiveToolKind::Select,
+                    enabled: true,
+                    tooltip: "Select cursor (V · click/drag objects & groups, drag empty space for box)",
+                    action: UiAction::SelectTool(ActiveToolKind::Select),
                 },
                 SegSpec {
                     content: SegContent::Icon(ToolIcon::Lasso),

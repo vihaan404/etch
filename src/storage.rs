@@ -17,7 +17,7 @@
 //! [...]    payload_bytes    = zlib-compressed assets + image placements + strokes
 //! ```
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -32,19 +32,25 @@ use flate2::write::ZlibEncoder;
 use glam::DVec2;
 
 use crate::camera::Camera;
-use crate::document::Document;
+use crate::document::{Document, MAX_GROUP_CHAIN_LEN, MAX_TOTAL_GROUP_REFS};
 use crate::images::{CanvasImage, ImageData};
 use crate::ink::{Aabb, InkKind, Stroke, StrokePoint};
 use crate::ui::CanvasBg;
 
 pub const ETCH_MAGIC: &[u8; 4] = b"ETCH";
 const ETCH_VERSION_V1: u32 = 1;
-pub const ETCH_VERSION: u32 = 2;
+const ETCH_VERSION_V2: u32 = 2;
+pub const ETCH_VERSION: u32 = 3;
 const CODEC_RAW: u8 = 0;
 const CODEC_ZLIB: u8 = 1;
 
-pub const THUMB_WIDTH: u32 = 448;
-pub const THUMB_HEIGHT: u32 = 280;
+pub const THUMB_WIDTH: u32 = 640;
+pub const THUMB_HEIGHT: u32 = 400;
+/// Stored in `.etch` header byte 9 (`flags[0]`). Legacy files have `0` and are lazily
+/// upgraded to crisp sub-pixel SDF thumbnails on first Gallery scan (preserving timestamps).
+const THUMB_VERSION: u8 = 1;
+/// Physical sub-pixel radius floor matching the GPU stroke shader (`src/renderer.rs`).
+const THUMB_MIN_RADIUS_PX: f32 = 0.35;
 
 // Sane upper caps for untrusted/corrupt `.etch` file validation (prevent OOM-abort on bad headers).
 const MAX_META_LEN: usize = 64 * 1024;
@@ -56,6 +62,7 @@ const MAX_IMAGE_COUNT: usize = 200_000;
 const MAX_STROKE_COUNT: usize = 5_000_000;
 const MAX_POINTS_PER_STROKE: usize = 2_000_000;
 const MAX_TOTAL_POINTS: usize = 25_000_000;
+const MAX_GROUP_ENTRY_COUNT: usize = MAX_STROKE_COUNT + MAX_IMAGE_COUNT;
 const MAX_DECOMPRESSED_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +98,8 @@ const MIN_ASSET_HEADER_BYTES: u64 = 12; // w(4) + h(4) + png_len(4)
 const IMAGE_PLACEMENT_BYTES: u64 = 60; // id(8) + asset_idx(4) + 6 * f64(48)
 const MIN_STROKE_HEADER_BYTES: u64 = 25; // id(8) + kind(1) + color(4) + width(8) + pt_count(4)
 const STROKE_POINT_BYTES: u64 = 20; // x(8) + y(8) + pressure(4)
+const MIN_GROUP_ENTRY_BYTES: u64 = 12; // elem_id(8) + chain_len(4)
+const GROUP_ID_BYTES: u64 = 8; // group_id(8)
 
 /// Metadata stored in the uncompressed header of an `.etch` file so the Folder Gallery
 /// can scan dozens of canvases in milliseconds without decompressing stroke payloads.
@@ -143,6 +152,7 @@ pub struct LoadedEtch {
 pub struct EtchSnapshot {
     pub strokes: Vec<Stroke>,
     pub images: Vec<CanvasImage>,
+    pub element_groups: BTreeMap<u64, Vec<u64>>,
     pub meta: EtchMetadata,
 }
 
@@ -156,6 +166,7 @@ impl EtchSnapshot {
     ) -> Self {
         let strokes: Vec<Stroke> = doc.strokes().cloned().collect();
         let images: Vec<CanvasImage> = doc.images().cloned().collect();
+        let element_groups = doc.all_element_groups().clone();
         let now = unix_now_secs();
         let meta = EtchMetadata {
             created_secs: if created_secs == 0 { now } else { created_secs },
@@ -170,6 +181,7 @@ impl EtchSnapshot {
         Self {
             strokes,
             images,
+            element_groups,
             meta,
         }
     }
@@ -507,11 +519,45 @@ fn validate_snapshot_for_write(
         }
     }
 
+    let mut total_group_refs: usize = 0;
+    if snapshot.element_groups.len() > MAX_GROUP_ENTRY_COUNT
+        || snapshot.element_groups.len() > u32::MAX as usize
+    {
+        return Err(format!(
+            "Canvas group entry count {} exceeds limit {MAX_GROUP_ENTRY_COUNT}",
+            snapshot.element_groups.len()
+        ));
+    }
+    for (&elem_id, chain) in &snapshot.element_groups {
+        if chain.is_empty() || chain.len() > MAX_GROUP_CHAIN_LEN {
+            return Err(format!(
+                "Element {elem_id} has invalid group chain length {}",
+                chain.len()
+            ));
+        }
+        for &gid in chain {
+            if gid == 0 || gid == u64::MAX {
+                return Err(format!("Element {elem_id} has reserved group ID {gid}"));
+            }
+        }
+        total_group_refs = total_group_refs
+            .checked_add(chain.len())
+            .ok_or_else(|| "Total group ref count overflows budget".to_owned())?;
+        if total_group_refs > MAX_TOTAL_GROUP_REFS {
+            return Err(format!(
+                "Total group ref count {total_group_refs} exceeds limit {MAX_TOTAL_GROUP_REFS}"
+            ));
+        }
+    }
+
     let uncompressed_payload_bytes = 4u64
         .checked_add((snapshot.images.len() as u64).checked_mul(IMAGE_PLACEMENT_BYTES).ok_or_else(|| "Payload size overflow".to_owned())?)
         .and_then(|n| n.checked_add(4))
         .and_then(|n| n.checked_add((snapshot.strokes.len() as u64).checked_mul(MIN_STROKE_HEADER_BYTES)?))
         .and_then(|n| n.checked_add((total_points as u64).checked_mul(STROKE_POINT_BYTES)?))
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add((snapshot.element_groups.len() as u64).checked_mul(MIN_GROUP_ENTRY_BYTES)?))
+        .and_then(|n| n.checked_add((total_group_refs as u64).checked_mul(GROUP_ID_BYTES)?))
         .ok_or_else(|| "Uncompressed payload size overflows budget".to_owned())?;
     if uncompressed_payload_bytes > limits.max_decompressed_payload_bytes {
         return Err(format!(
@@ -614,6 +660,16 @@ fn write_doc_placements_and_strokes(
             write_f32(w, pt.pressure).map_err(io_err)?;
         }
     }
+
+    // v3 element groups section: element_id -> [innermost .. outermost group_id]
+    write_u32(w, snapshot.element_groups.len() as u32).map_err(io_err)?;
+    for (&elem_id, chain) in &snapshot.element_groups {
+        write_u64(w, elem_id).map_err(io_err)?;
+        write_u32(w, chain.len() as u32).map_err(io_err)?;
+        for &gid in chain {
+            write_u64(w, gid).map_err(io_err)?;
+        }
+    }
     Ok(())
 }
 
@@ -636,7 +692,8 @@ fn decode_doc_placements_and_strokes(
     r: &mut impl Read,
     assets: &[Arc<ImageData>],
     max_bytes: u64,
-) -> Result<(Vec<Stroke>, Vec<CanvasImage>), String> {
+    read_groups: bool,
+) -> Result<(Vec<Stroke>, Vec<CanvasImage>, BTreeMap<u64, Vec<u64>>), String> {
     let err = |e: std::io::Error| format!("Corrupt .etch payload: {e}");
     let mut remaining = max_bytes;
     let consume = |rem: &mut u64, n: u64| -> Result<(), String> {
@@ -741,7 +798,62 @@ fn decode_doc_placements_and_strokes(
         strokes.push(Stroke::new(id, kind, color, width, pts));
     }
 
-    Ok((strokes, images))
+    let mut element_groups: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    if read_groups {
+        consume(&mut remaining, 4)?;
+        let entry_count = read_u32(r).map_err(err)? as usize;
+        if entry_count > MAX_GROUP_ENTRY_COUNT {
+            return Err(format!(
+                "Corrupt .etch payload: group entry count {entry_count} exceeds cap {MAX_GROUP_ENTRY_COUNT}"
+            ));
+        }
+        if (entry_count as u64) > remaining / MIN_GROUP_ENTRY_BYTES {
+            return Err(format!(
+                "Truncated .etch payload: group entry count {entry_count} exceeds remaining capacity"
+            ));
+        }
+        let mut total_group_refs: usize = 0;
+        for _ in 0..entry_count {
+            consume(&mut remaining, MIN_GROUP_ENTRY_BYTES)?;
+            let elem_id = read_u64(r).map_err(err)?;
+            let chain_len = read_u32(r).map_err(err)? as usize;
+            if chain_len == 0 || chain_len > MAX_GROUP_CHAIN_LEN {
+                return Err(format!(
+                    "Corrupt .etch payload: element {elem_id} has invalid group chain length {chain_len}"
+                ));
+            }
+            let refs_left = MAX_TOTAL_GROUP_REFS.saturating_sub(total_group_refs);
+            if chain_len > refs_left {
+                return Err(format!(
+                    "Corrupt .etch payload: total group ref count exceeds cap {MAX_TOTAL_GROUP_REFS}"
+                ));
+            }
+            let mut chain: Vec<u64> = try_alloc_vec(
+                chain_len,
+                MAX_GROUP_CHAIN_LEN,
+                Some(remaining / GROUP_ID_BYTES),
+                "group chain",
+            )?;
+            for _ in 0..chain_len {
+                consume(&mut remaining, GROUP_ID_BYTES)?;
+                let gid = read_u64(r).map_err(err)?;
+                if gid == 0 || gid == u64::MAX {
+                    return Err(format!(
+                        "Corrupt .etch payload: invalid group ID {gid} on element {elem_id}"
+                    ));
+                }
+                chain.push(gid);
+            }
+            total_group_refs += chain_len;
+            if element_groups.insert(elem_id, chain).is_some() {
+                return Err(format!(
+                    "Corrupt .etch payload: duplicate group entry for element {elem_id}"
+                ));
+            }
+        }
+    }
+
+    Ok((strokes, images, element_groups))
 }
 
 #[cfg(test)]
@@ -859,14 +971,15 @@ fn decode_payload_with_budget(
     }
 
     let remaining = bytes.len() as u64;
-    let result = decode_doc_placements_and_strokes(&mut bytes, &assets, remaining)?;
+    let (strokes, images, _groups) =
+        decode_doc_placements_and_strokes(&mut bytes, &assets, remaining, false)?;
     if !bytes.is_empty() {
         return Err(format!(
             "Corrupt .etch v1 payload: {} unexpected trailing bytes",
             bytes.len()
         ));
     }
-    Ok(result)
+    Ok((strokes, images))
 }
 
 /// Returns the hidden sibling rolling-backup path for a canvas (e.g. `.DBMS.etch.bak`).
@@ -944,7 +1057,8 @@ fn is_etch_file_structurally_valid(path: &Path) -> bool {
     let Ok(file_len) = file.metadata().map(|m| m.len()) else {
         return false;
     };
-    let Ok((_meta, _thumb, codec, version, consumed)) = read_etch_header(&mut file, Some(file_len))
+    let Ok((_meta, _thumb, codec, version, _thumb_ver, consumed)) =
+        read_etch_header(&mut file, Some(file_len))
     else {
         return false;
     };
@@ -1073,7 +1187,7 @@ fn save_etch_atomic_with_limits(
         let io_err = |e: std::io::Error| format!("Write error: {e}");
         w.write_all(ETCH_MAGIC).map_err(io_err)?;
         write_u32(&mut w, ETCH_VERSION).map_err(io_err)?;
-        w.write_all(&[CODEC_ZLIB, 0, 0, 0]).map_err(io_err)?;
+        w.write_all(&[CODEC_ZLIB, THUMB_VERSION, 0, 0]).map_err(io_err)?;
         write_u32(&mut w, meta_bytes.len() as u32).map_err(io_err)?;
         w.write_all(&meta_bytes).map_err(io_err)?;
         write_u32(&mut w, thumb_png.len() as u32).map_err(io_err)?;
@@ -1155,7 +1269,29 @@ fn read_etch_summary_raw(read_from: &Path, logical_path: &Path) -> Result<EtchSu
         fs::File::open(read_from).map_err(|e| format!("Open {}: {e}", read_from.display()))?;
     let file_len = file.metadata().ok().map(|m| m.len());
     let mut r = BufReader::new(file);
-    let (meta, thumb_png, _codec, _version, _consumed) = read_etch_header(&mut r, file_len)?;
+    let (meta, mut thumb_png, _codec, _version, thumb_version, _consumed) =
+        read_etch_header(&mut r, file_len)?;
+    drop(r);
+
+    // Lazily upgrade legacy (pre-subpixel-SDF) embedded thumbnails while preserving timestamps.
+    if thumb_version < THUMB_VERSION
+        && (meta.stroke_count > 0 || meta.image_count > 0)
+        && read_from == logical_path
+        && let Ok(loaded) = load_etch_raw(read_from)
+    {
+        let snap = EtchSnapshot {
+            strokes: loaded.doc.strokes().cloned().collect(),
+            images: loaded.doc.images().cloned().collect(),
+            element_groups: loaded.doc.all_element_groups().clone(),
+            meta: loaded.meta,
+        };
+        if let Ok(fresh_thumb) = render_thumbnail_png(&snap, THUMB_WIDTH, THUMB_HEIGHT) {
+            thumb_png = fresh_thumb;
+            // Best-effort persist so subsequent Gallery opens stay instant without re-rasterizing.
+            let _ = save_etch_atomic(logical_path, &snap);
+        }
+    }
+
     let name = logical_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1309,13 +1445,13 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
         .map_err(|e| format!("Stat {}: {e}", path.display()))?
         .len();
     let mut r = BufReader::with_capacity(64 * 1024, file);
-    let (meta, _thumb, codec, version, header_consumed) =
+    let (meta, _thumb, codec, version, _thumb_ver, header_consumed) =
         read_etch_header(&mut r, Some(file_len))?;
     let mut remaining = file_len
         .checked_sub(header_consumed)
         .ok_or_else(|| "Truncated .etch file after header".to_owned())?;
 
-    let (strokes, images) = if version == ETCH_VERSION_V1 {
+    let (strokes, images, element_groups) = if version == ETCH_VERSION_V1 {
         if remaining < 8 {
             return Err("Truncated .etch v1 payload length".to_owned());
         }
@@ -1363,11 +1499,13 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
             }
             other => return Err(format!("Unsupported .etch compression codec {other}")),
         };
-        decode_payload(&decompressed)?
+        let (strokes, images) = decode_payload(&decompressed)?;
+        (strokes, images, BTreeMap::new())
     } else {
-        let err = |e: std::io::Error| format!("Read .etch v2 assets: {e}");
+        let read_groups = version >= ETCH_VERSION;
+        let err = |e: std::io::Error| format!("Read .etch v{version} assets: {e}");
         if remaining < 4 {
-            return Err("Truncated .etch v2 asset count".to_owned());
+            return Err(format!("Truncated .etch v{version} asset count"));
         }
         let asset_count = read_u32(&mut r).map_err(err)? as usize;
         remaining -= 4;
@@ -1379,7 +1517,7 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
         )?;
         for _ in 0..asset_count {
             if remaining < MIN_ASSET_HEADER_BYTES {
-                return Err("Truncated .etch v2 asset header".to_owned());
+                return Err(format!("Truncated .etch v{version} asset header"));
             }
             let _w = read_u32(&mut r).map_err(err)?;
             let _h = read_u32(&mut r).map_err(err)?;
@@ -1398,18 +1536,18 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
         let assets = decode_assets_parallel(raw_assets)?;
 
         if remaining < 8 {
-            return Err("Truncated .etch v2 payload length".to_owned());
+            return Err(format!("Truncated .etch v{version} payload length"));
         }
         let payload_len = read_u64(&mut r).map_err(|e| format!("Read payload len: {e}"))?;
         remaining -= 8;
         if payload_len > remaining {
             return Err(format!(
-                "Truncated .etch v2 file: payload length {payload_len} exceeds remaining {remaining} bytes"
+                "Truncated .etch v{version} file: payload length {payload_len} exceeds remaining {remaining} bytes"
             ));
         }
         if payload_len != remaining {
             return Err(format!(
-                "Corrupt .etch v2 file: {} unexpected trailing bytes after payload",
+                "Corrupt .etch v{version} file: {} unexpected trailing bytes after payload",
                 remaining - payload_len
             ));
         }
@@ -1418,43 +1556,47 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
             CODEC_RAW => {
                 if payload_len > MAX_DECOMPRESSED_PAYLOAD_BYTES {
                     return Err(format!(
-                        "Corrupt .etch v2 raw payload length {payload_len} exceeds cap {MAX_DECOMPRESSED_PAYLOAD_BYTES}"
+                        "Corrupt .etch v{version} raw payload length {payload_len} exceeds cap {MAX_DECOMPRESSED_PAYLOAD_BYTES}"
                     ));
                 }
                 let mut br = BufReader::with_capacity(64 * 1024, limited);
-                let decoded = decode_doc_placements_and_strokes(&mut br, &assets, payload_len)?;
+                let decoded =
+                    decode_doc_placements_and_strokes(&mut br, &assets, payload_len, read_groups)?;
                 let mut trailing = [0u8; 1];
                 match br.read(&mut trailing) {
                     Ok(0) => decoded,
                     Ok(_) => {
-                        return Err(
-                            "Corrupt .etch v2 raw payload: unexpected trailing data".to_owned()
-                        );
+                        return Err(format!(
+                            "Corrupt .etch v{version} raw payload: unexpected trailing data"
+                        ));
                     }
-                    Err(e) => return Err(format!("Corrupt .etch v2 raw payload: {e}")),
+                    Err(e) => return Err(format!("Corrupt .etch v{version} raw payload: {e}")),
                 }
             }
             CODEC_ZLIB => {
                 let dec = flate2::bufread::ZlibDecoder::new(limited);
                 let bounded = dec.take(MAX_DECOMPRESSED_PAYLOAD_BYTES + 1);
                 let mut br = BufReader::with_capacity(64 * 1024, bounded);
-                let decoded =
-                    decode_doc_placements_and_strokes(&mut br, &assets, MAX_DECOMPRESSED_PAYLOAD_BYTES)?;
+                let decoded = decode_doc_placements_and_strokes(
+                    &mut br,
+                    &assets,
+                    MAX_DECOMPRESSED_PAYLOAD_BYTES,
+                    read_groups,
+                )?;
                 let mut trailing = [0u8; 1];
                 match br.read(&mut trailing) {
                     Ok(0) => {}
                     Ok(_) => {
-                        return Err(
-                            "Corrupt .etch v2 payload: unexpected trailing decompressed data"
-                                .to_owned(),
-                        );
+                        return Err(format!(
+                            "Corrupt .etch v{version} payload: unexpected trailing decompressed data"
+                        ));
                     }
-                    Err(e) => return Err(format!("Corrupt .etch v2 compressed stream: {e}")),
+                    Err(e) => return Err(format!("Corrupt .etch v{version} compressed stream: {e}")),
                 }
                 let dec = br.into_inner().into_inner();
                 if dec.total_in() != payload_len {
                     return Err(format!(
-                        "Corrupt .etch v2 payload: {} unexpected trailing compressed bytes",
+                        "Corrupt .etch v{version} payload: {} unexpected trailing compressed bytes",
                         payload_len.saturating_sub(dec.total_in())
                     ));
                 }
@@ -1464,7 +1606,7 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
         }
     };
 
-    let doc = Document::from_parts(strokes, images)?;
+    let doc = Document::from_parts_with_groups(strokes, images, element_groups)?;
     Ok(LoadedEtch {
         doc,
         meta,
@@ -1475,7 +1617,7 @@ fn load_etch_raw(path: &Path) -> Result<LoadedEtch, String> {
 fn read_etch_header(
     r: &mut impl Read,
     file_len: Option<u64>,
-) -> Result<(EtchMetadata, Vec<u8>, u8, u32, u64), String> {
+) -> Result<(EtchMetadata, Vec<u8>, u8, u32, u8, u64), String> {
     let err = |e: std::io::Error| format!("Read .etch header: {e}");
     let mut consumed = 0u64;
     let remaining_after = |file_len: Option<u64>, used: u64| -> Option<u64> {
@@ -1488,12 +1630,13 @@ fn read_etch_header(
         return Err("Not an .etch file (bad magic)".to_owned());
     }
     let version = read_u32(r).map_err(err)?;
-    if version != ETCH_VERSION_V1 && version != ETCH_VERSION {
+    if !matches!(version, ETCH_VERSION_V1 | ETCH_VERSION_V2 | ETCH_VERSION) {
         return Err(format!("Unsupported .etch version {version}"));
     }
     let codec = read_u8(r).map_err(err)?;
-    let mut _flags = [0u8; 3];
-    r.read_exact(&mut _flags).map_err(err)?;
+    let mut flags = [0u8; 3];
+    r.read_exact(&mut flags).map_err(err)?;
+    let thumb_version = flags[0];
     consumed += 12;
 
     let meta_len = read_u32(r).map_err(err)? as usize;
@@ -1519,7 +1662,7 @@ fn read_etch_header(
     r.read_exact(&mut thumb_png).map_err(err)?;
     consumed += thumb_len as u64;
 
-    Ok((meta, thumb_png, codec, version, consumed))
+    Ok((meta, thumb_png, codec, version, thumb_version, consumed))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1550,9 +1693,10 @@ pub fn render_thumbnail_png(
             bg[1].saturating_add(30),
             bg[2].saturating_add(38),
         ];
-        let step = 28usize;
-        for y in (14..h).step_by(step) {
-            for x in (14..w).step_by(step) {
+        let step = (w / 16).max(16);
+        let offset = step / 2;
+        for y in (offset..h).step_by(step) {
+            for x in (offset..w).step_by(step) {
                 let i = (y * w + x) * 4;
                 rgba[i] = dot_rgb[0];
                 rgba[i + 1] = dot_rgb[1];
@@ -1610,9 +1754,8 @@ pub fn render_thumbnail_png(
             .iter()
             .filter(|s| s.kind == InkKind::Highlighter)
         {
-            let radius = ((s.width * 0.5 * zoom) as f32).max(1.2);
             let alpha = (s.color[3] as f32 / 255.0) * 0.42;
-            rasterize_stroke_thumb(&mut hl_buf, width, height, s, radius, alpha, true, &world_to_px);
+            rasterize_stroke_thumb(&mut hl_buf, width, height, s, zoom, alpha, true, &world_to_px);
         }
         // Composite premultiplied MAX layer over rgba
         for i in (0..rgba.len()).step_by(4) {
@@ -1628,9 +1771,8 @@ pub fn render_thumbnail_png(
 
     // 3. Pen strokes on top
     for s in snapshot.strokes.iter().filter(|s| s.kind == InkKind::Pen) {
-        let radius = ((s.width * 0.5 * zoom) as f32).max(0.65);
         let alpha = s.color[3] as f32 / 255.0;
-        rasterize_stroke_thumb(&mut rgba, width, height, s, radius, alpha, false, &world_to_px);
+        rasterize_stroke_thumb(&mut rgba, width, height, s, zoom, alpha, false, &world_to_px);
     }
 
     encode_rgba_to_png(width, height, &rgba)
@@ -1697,13 +1839,19 @@ fn rasterize_image_thumb(
     }
 }
 
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_stroke_thumb(
     buf: &mut [u8],
     width: u32,
     height: u32,
     stroke: &Stroke,
-    radius: f32,
+    zoom: f64,
     alpha: f32,
     max_blend: bool,
     world_to_px: &impl Fn(DVec2) -> (f32, f32),
@@ -1714,16 +1862,29 @@ fn rasterize_stroke_thumb(
     let color = stroke.color;
     let w = width as i32;
     let h = height as i32;
+    let base_r_px = stroke.width * 0.5 * zoom;
+    let point_rf = |pressure: f32| -> (f32, f32) {
+        let mult = match stroke.kind {
+            InkKind::Highlighter => 1.0,
+            InkKind::Pen => (pressure as f64).clamp(0.45, 1.40),
+        };
+        let true_r = (base_r_px * mult) as f32;
+        let r = true_r.max(THUMB_MIN_RADIUS_PX);
+        let fade = (true_r / THUMB_MIN_RADIUS_PX).clamp(0.08, 1.0);
+        (r, fade)
+    };
 
-    // Fast path for sub-pixel strokes at 100k+ scale: plot a single blended pixel at center.
+    // Fast path for sub-pixel strokes at 100k+ scale: plot a single sub-pixel-faded pixel at center.
     let (min_x, min_y) = world_to_px(stroke.bounds.min);
     let (max_x, max_y) = world_to_px(stroke.bounds.max);
     if (max_x - min_x) < 1.2 && (max_y - min_y) < 1.2 {
         let cx = ((min_x + max_x) * 0.5) as i32;
         let cy = ((min_y + max_y) * 0.5) as i32;
         if cx >= 0 && cx < w && cy >= 0 && cy < h {
+            let (r, fade) = point_rf(stroke.points[0].pressure);
+            let center_cov = (r + 0.5).min(1.0);
+            let a = (alpha * center_cov * fade).clamp(0.0, 1.0);
             let idx = (cy as usize * width as usize + cx as usize) * 4;
-            let a = alpha.clamp(0.0, 1.0);
             if max_blend {
                 let pr = (color[0] as f32 * a).round() as u8;
                 let pg = (color[1] as f32 * a).round() as u8;
@@ -1743,8 +1904,20 @@ fn rasterize_stroke_thumb(
         return;
     }
 
-    let mut draw_capsule = |ax: f32, ay: f32, bx: f32, by: f32| {
-        let pad = radius + 1.2;
+    // Analytic tapered SDF capsule matching `src/shaders/stroke.wgsl`:
+    // - true sub-pixel radius floor (0.35px) + proportional opacity fade
+    // - +0.5px AA edge
+    // - start-cap disk subtraction when zoomed out (fade < 0.99) so curved joints never blob
+    let mut draw_capsule = |ax: f32,
+                            ay: f32,
+                            r0: f32,
+                            fade0: f32,
+                            bx: f32,
+                            by: f32,
+                            r1: f32,
+                            fade1: f32,
+                            has_prev: bool| {
+        let pad = r0.max(r1) + 1.5;
         let x0 = (ax.min(bx) - pad).floor().max(0.0) as i32;
         let y0 = (ay.min(by) - pad).floor().max(0.0) as i32;
         let x1 = (ax.max(bx) + pad).ceil().min((w - 1) as f32) as i32;
@@ -1765,11 +1938,23 @@ fn rasterize_stroke_thumb(
                 let dx = fx - (ax + abx * t);
                 let dy = fy - (ay + aby * t);
                 let dist = (dx * dx + dy * dy).sqrt();
-                let cov = (radius + 0.6 - dist).clamp(0.0, 1.0);
+                let r_t = r0 + (r1 - r0) * t;
+                let fade_t = fade0 + (fade1 - fade0) * t;
+                let mut cov = (r_t - dist + 0.5).clamp(0.0, 1.0);
                 if cov <= 0.0 {
                     continue;
                 }
-                let a = cov * alpha;
+                if !max_blend && has_prev && fade_t < 0.99 {
+                    let subpixel_strength = 1.0 - smoothstep(0.65, 0.99, fade_t);
+                    let dax = fx - ax;
+                    let day = fy - ay;
+                    let prev_cap = (r0 - (dax * dax + day * day).sqrt() + 0.5).clamp(0.0, 1.0);
+                    cov = (cov - prev_cap * subpixel_strength).max(0.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                }
+                let a = (cov * fade_t * alpha).clamp(0.0, 1.0);
                 let idx = (py as usize * width as usize + px as usize) * 4;
                 if max_blend {
                     let pr = (color[0] as f32 * a).round() as u8;
@@ -1792,21 +1977,28 @@ fn rasterize_stroke_thumb(
 
     if stroke.points.len() == 1 {
         let (x, y) = world_to_px(stroke.points[0].pos);
-        draw_capsule(x, y, x, y);
+        let (r, fade) = point_rf(stroke.points[0].pressure);
+        draw_capsule(x, y, r, fade, x, y, r, fade, false);
         return;
     }
 
     // Decimate tiny sub-pixel steps in thumbnail space so 50k+ stroke maps render in milliseconds.
     let (mut prev_x, mut prev_y) = world_to_px(stroke.points[0].pos);
+    let (mut prev_r, mut prev_fade) = point_rf(stroke.points[0].pressure);
+    let mut has_prev = false;
     let last_idx = stroke.points.len() - 1;
     for (i, pt) in stroke.points.iter().enumerate().skip(1) {
         let (x, y) = world_to_px(pt.pos);
         let dx = x - prev_x;
         let dy = y - prev_y;
         if i == last_idx || dx * dx + dy * dy >= 0.64 {
-            draw_capsule(prev_x, prev_y, x, y);
+            let (r, fade) = point_rf(pt.pressure);
+            draw_capsule(prev_x, prev_y, prev_r, prev_fade, x, y, r, fade, has_prev);
             prev_x = x;
             prev_y = y;
+            prev_r = r;
+            prev_fade = fade;
+            has_prev = true;
         }
     }
 }
@@ -2185,6 +2377,7 @@ pub fn create_new_canvas(folder: &Path, base_name: &str, bg: CanvasBg) -> Result
     let snap = EtchSnapshot {
         strokes: Vec::new(),
         images: Vec::new(),
+        element_groups: BTreeMap::new(),
         meta,
     };
     save_etch_atomic(&path, &snap)?;
@@ -2961,6 +3154,7 @@ mod tests {
                 write_f64(&mut payload, 2.0).unwrap();
                 write_f32(&mut payload, 1.0).unwrap();
             }
+            write_u32(&mut payload, 0).unwrap(); // 0 group entries
 
             let mut f = fs::File::create(&dup_ids).unwrap();
             f.write_all(ETCH_MAGIC).unwrap();
@@ -3271,6 +3465,157 @@ mod tests {
         let p_bad_checksum = dir.join("bad_checksum.etch");
         write_custom_v2(&p_bad_checksum, &bad_checksum);
         assert!(load_etch(&p_bad_checksum).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_roundtrip_preserves_nested_and_mixed_groups_and_loads_legacy_v2() {
+        let dir = temp_dir("v3_groups");
+        let cam = Camera::new(1440, 900);
+        let mut doc = Document::new();
+
+        let s1 = doc.alloc_id();
+        let s2 = doc.alloc_id();
+        let s3 = doc.alloc_id();
+        doc.commit_add(vec![
+            Stroke::from_positions(s1, InkKind::Pen, [255; 4], 2.0, &[DVec2::ZERO, DVec2::new(10.0, 0.0)]),
+            Stroke::from_positions(s2, InkKind::Pen, [56, 189, 248, 255], 2.0, &[DVec2::new(20.0, 0.0), DVec2::new(30.0, 0.0)]),
+            Stroke::from_positions(s3, InkKind::Pen, [250, 204, 21, 255], 2.0, &[DVec2::new(40.0, 0.0), DVec2::new(50.0, 0.0)]),
+        ]);
+        let img_id = doc.alloc_id();
+        let data = Arc::new(ImageData::new(2, 2, vec![255; 16]).unwrap());
+        doc.commit_add_images(vec![CanvasImage::from_size(
+            img_id,
+            data,
+            DVec2::new(80.0, 0.0),
+            DVec2::new(20.0, 20.0),
+        )]);
+
+        // Inner group g1 = {s1, s2}, outer group g2 = {g1, img_id}, s3 stays ungrouped.
+        let g1 = doc.commit_group(&[s1, s2]).unwrap();
+        let g2 = doc.commit_group(&[s1, img_id]).unwrap();
+
+        let v3_path = dir.join("grouped.etch");
+        let snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, true, 0);
+        save_etch_atomic(&v3_path, &snap).unwrap();
+
+        let loaded = load_etch(&v3_path).unwrap();
+        assert_eq!(loaded.doc.element_groups(s1), &[g1, g2]);
+        assert_eq!(loaded.doc.element_groups(s2), &[g1, g2]);
+        assert_eq!(loaded.doc.element_groups(img_id), &[g2]);
+        assert!(loaded.doc.element_groups(s3).is_empty());
+        assert_eq!(loaded.doc.group_members(g2), &[s1, s2, img_id]);
+        assert_eq!(loaded.doc.expand_ids_with_groups(vec![s2]), vec![s1, s2, img_id]);
+
+        // Also verify a legacy v2 file (without the groups section) still loads cleanly.
+        let v2_path = dir.join("legacy_v2.etch");
+        {
+            let mut raw = Vec::new();
+            write_u32(&mut raw, 0).unwrap(); // 0 images
+            write_u32(&mut raw, 1).unwrap(); // 1 stroke
+            write_u64(&mut raw, 10).unwrap();
+            raw.push(0);
+            raw.extend_from_slice(&[255; 4]);
+            write_f64(&mut raw, 2.0).unwrap();
+            write_u32(&mut raw, 2).unwrap();
+            write_f64(&mut raw, 0.0).unwrap();
+            write_f64(&mut raw, 0.0).unwrap();
+            write_f32(&mut raw, 1.0).unwrap();
+            write_f64(&mut raw, 10.0).unwrap();
+            write_f64(&mut raw, 5.0).unwrap();
+            write_f32(&mut raw, 1.0).unwrap();
+
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&raw).unwrap();
+            let comp = enc.finish().unwrap();
+
+            let meta_bytes = encode_meta(&EtchMetadata::default());
+            let mut f = fs::File::create(&v2_path).unwrap();
+            f.write_all(ETCH_MAGIC).unwrap();
+            write_u32(&mut f, ETCH_VERSION_V2).unwrap();
+            f.write_all(&[CODEC_ZLIB, 0, 0, 0]).unwrap();
+            write_u32(&mut f, meta_bytes.len() as u32).unwrap();
+            f.write_all(&meta_bytes).unwrap();
+            write_u32(&mut f, 0).unwrap(); // 0 thumb
+            write_u32(&mut f, 0).unwrap(); // 0 assets
+            write_u64(&mut f, comp.len() as u64).unwrap();
+            f.write_all(&comp).unwrap();
+        }
+        let legacy = load_etch(&v2_path).unwrap();
+        assert_eq!(legacy.doc.len(), 1);
+        assert_eq!(legacy.doc.group_count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_subpixel_strokes_fade_without_joint_blobbing() {
+        let mut doc = Document::new();
+        // Wide canvas (10,000 world units) so a 2.0-unit pen stroke is deeply sub-pixel (~0.05px).
+        let id1 = doc.alloc_id();
+        let pts: Vec<DVec2> = (0..64)
+            .map(|i| DVec2::new(-5000.0 + i as f64 * 160.0, (i as f64 * 0.4).sin() * 40.0))
+            .collect();
+        doc.commit_add(vec![Stroke::from_positions(
+            id1,
+            InkKind::Pen,
+            [255, 255, 255, 255],
+            2.0,
+            &pts,
+        )]);
+
+        let cam = Camera::new(1280, 720);
+        let snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, false, 1_795_000_000);
+        let png = render_thumbnail_png(&snap, THUMB_WIDTH, THUMB_HEIGHT).unwrap();
+        let (tw, th, rgba) = decode_png_to_rgba(&png).unwrap();
+        assert_eq!((tw, th), (THUMB_WIDTH, THUMB_HEIGHT));
+
+        let bg = CanvasBg::PitchBlack.rgb()[0];
+        let max_luma = rgba.chunks_exact(4).map(|px| px[0]).max().unwrap_or(0);
+        // Must be visible above background, yet faded well below full 255 white (no opaque blob).
+        assert!(max_luma > bg + 10, "expected visible stroke, got max_luma={max_luma}");
+        assert!(
+            max_luma < 140,
+            "expected sub-pixel faded stroke without joint stacking, got max_luma={max_luma}"
+        );
+    }
+
+    #[test]
+    fn legacy_thumbnail_version_auto_upgrades_preserving_timestamps() {
+        let dir = temp_dir("thumb_upgrade");
+        let path = dir.join("legacy_thumb.etch");
+
+        let mut doc = Document::new();
+        let id = doc.alloc_id();
+        doc.commit_add(vec![Stroke::from_positions(
+            id,
+            InkKind::Pen,
+            [255, 200, 80, 255],
+            2.0,
+            &[DVec2::new(-2000.0, 0.0), DVec2::new(2000.0, 500.0)],
+        )]);
+
+        let cam = Camera::new(1280, 720);
+        let mut snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::PitchBlack, false, 1_700_000_000);
+        snap.meta.modified_secs = 1_750_000_123;
+        save_etch_atomic(&path, &snap).unwrap();
+
+        // Simulate a legacy file by resetting header byte 9 (`flags[0]`) to 0 and writing a tiny dummy thumb.
+        let mut bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes[9], THUMB_VERSION);
+        bytes[9] = 0;
+        fs::write(&path, &bytes).unwrap();
+
+        let summary = read_etch_summary(&path).unwrap();
+        assert_eq!(summary.meta.created_secs, 1_700_000_000);
+        assert_eq!(summary.meta.modified_secs, 1_750_000_123);
+        let (tw, th, _) = decode_png_to_rgba(&summary.thumb_png).unwrap();
+        assert_eq!((tw, th), (THUMB_WIDTH, THUMB_HEIGHT));
+
+        // File on disk should now carry THUMB_VERSION so future reads stay fast.
+        let upgraded = fs::read(&path).unwrap();
+        assert_eq!(upgraded[9], THUMB_VERSION);
 
         let _ = fs::remove_dir_all(&dir);
     }

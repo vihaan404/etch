@@ -6,6 +6,7 @@ use egui::{Color32, Pos2, Rect, Shape, Stroke, Vec2};
 pub enum ToolIcon {
     #[allow(dead_code)]
     Pan,
+    Select,
     Lasso,
     MultiLasso,
     Eraser,
@@ -62,6 +63,19 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Col
                 painter.line_segment([tip, back + perp], thin);
                 painter.line_segment([tip, back - perp], thin);
             }
+        }
+        ToolIcon::Select => {
+            // Classic crisp pointer arrow cursor (tilted slightly like OS pointer)
+            let pts = vec![
+                Pos2::new(c.x - s * 0.56, c.y - s * 0.78),
+                Pos2::new(c.x - s * 0.56, c.y + s * 0.62),
+                Pos2::new(c.x - s * 0.14, c.y + s * 0.28),
+                Pos2::new(c.x + s * 0.16, c.y + s * 0.82),
+                Pos2::new(c.x + s * 0.36, c.y + s * 0.72),
+                Pos2::new(c.x + s * 0.08, c.y + s * 0.18),
+                Pos2::new(c.x + s * 0.60, c.y + s * 0.18),
+            ];
+            painter.add(Shape::closed_line(pts, stroke));
         }
         ToolIcon::Lasso => {
             // Smooth Ahmni-style oval lasso loop + knot

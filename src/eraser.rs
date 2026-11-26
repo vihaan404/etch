@@ -159,10 +159,15 @@ impl EraserSession {
             }
             EraserMode::Slice => {
                 let mut fragments = Vec::new();
+                let mut inherited_groups = Vec::new();
                 for id in &removed {
+                    let parent_chain = doc.element_groups(*id).to_vec();
                     if let Some(frags) = self.sliced.get(id) {
                         for f in frags {
                             let new_id = doc.alloc_id();
+                            if !parent_chain.is_empty() {
+                                inherited_groups.push((new_id, parent_chain.clone()));
+                            }
                             fragments.push(Stroke::new(
                                 new_id,
                                 f.kind,
@@ -173,7 +178,7 @@ impl EraserSession {
                         }
                     }
                 }
-                doc.commit_replace(removed, fragments);
+                doc.commit_replace_with_groups(removed, fragments, inherited_groups);
             }
         }
         true
@@ -461,5 +466,31 @@ mod tests {
 
         assert!(doc.undo());
         assert_eq!(doc.len(), 1);
+    }
+
+    #[test]
+    fn slice_eraser_preserves_group_membership_and_undoes_cleanly() {
+        let mut doc = Document::new();
+        let a = doc.alloc_id();
+        let b = doc.alloc_id();
+        doc.commit_add(vec![
+            Stroke::from_positions(a, InkKind::Pen, [255; 4], 2.0, &[DVec2::new(0.0, 0.0), DVec2::new(100.0, 0.0)]),
+            Stroke::from_positions(b, InkKind::Pen, [255; 4], 2.0, &[DVec2::new(0.0, 40.0), DVec2::new(100.0, 40.0)]),
+        ]);
+        let g = doc.commit_group(&[a, b]).unwrap();
+
+        let mut slice = EraserSession::begin(EraserMode::Slice, 10.0, DVec2::new(50.0, -20.0), &doc);
+        slice.step(DVec2::new(50.0, 20.0), &doc);
+        assert!(slice.commit(&mut doc));
+
+        // Original `a` was split into 2 fragments, both staying inside group `g` with `b`.
+        assert_eq!(doc.len(), 3);
+        assert_eq!(doc.group_members(g).len(), 3);
+        assert!(doc.group_members(g).contains(&b));
+        assert!(!doc.group_members(g).contains(&a));
+
+        // Undo restores `a` back into group `g` cleanly.
+        assert!(doc.undo());
+        assert_eq!(doc.group_members(g), &[a, b]);
     }
 }

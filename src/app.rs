@@ -128,12 +128,22 @@ enum DragAction {
     Ink,
     /// Dragging a quick geometric shape (Line / Arrow / Box / Diamond / Circle).
     Shape,
-    /// Drawing a freeform or box lasso.
+    /// Drawing a freeform or box lasso (or Basic Select marquee box).
     Lasso,
+    /// Pointer-down on an object or selection interior in Basic Select (waits for 4px move to drag).
+    SelectPending,
     /// Dragging a transform box handle (move / resize / stretch / rotate).
     Transform,
     /// Swiping stroke or slice eraser.
     Erase,
+}
+
+#[derive(Debug, Clone)]
+struct SelectPendingMove {
+    start_px: DVec2,
+    start_world: DVec2,
+    clicked_unit: Option<Vec<u64>>,
+    was_already_selected: bool,
 }
 
 impl DragAction {
@@ -507,6 +517,7 @@ pub struct EtchApp {
     bar_slider_angle_deg: f32,
     bar_slider_scale: f32,
     lasso_drag: Option<LassoDrag>,
+    select_pending_move: Option<SelectPendingMove>,
     selection: Selection,
     transform: Option<TransformSession>,
     wheel_transform_deadline: Option<Instant>,
@@ -620,6 +631,7 @@ impl EtchApp {
             bar_slider_angle_deg: 0.0,
             bar_slider_scale: 1.0,
             lasso_drag: None,
+            select_pending_move: None,
             selection: Selection::default(),
             transform: None,
             wheel_transform_deadline: None,
@@ -686,7 +698,7 @@ impl EtchApp {
         match self.tool {
             ActiveTool::Pen | ActiveTool::Shape => Some(InkKind::Pen),
             ActiveTool::Highlighter => Some(InkKind::Highlighter),
-            ActiveTool::Lasso | ActiveTool::Eraser => None,
+            ActiveTool::Select | ActiveTool::Lasso | ActiveTool::Eraser => None,
         }
     }
 
@@ -750,8 +762,12 @@ impl EtchApp {
 
     /// In Loop-First Multi-Lasso (Ahmni style), canvas drags always draw new loops
     /// unless the user explicitly enables Move/Handles (`✥`) or holds `Ctrl`.
+    /// In Basic Select (`ActiveTool::Select`), handles are always enabled.
     fn multi_handles_enabled(&self) -> bool {
-        !self.multi_lasso || self.multi_move_mode || self.modifiers.control_key()
+        self.tool == ActiveTool::Select
+            || !self.multi_lasso
+            || self.multi_move_mode
+            || self.modifiers.control_key()
     }
 
     fn reset_multi_bar_state(&mut self) {
@@ -794,8 +810,18 @@ impl EtchApp {
 
     fn select_tool(&mut self, tool: ActiveTool) {
         self.commit_wheel_transform_if_any();
-        if self.tool != tool && tool != ActiveTool::Lasso {
+        self.select_pending_move = None;
+        let is_selection_tool = matches!(tool, ActiveTool::Select | ActiveTool::Lasso);
+        if self.tool != tool && !is_selection_tool {
             self.selection.clear();
+            self.last_lasso_tap = None;
+            self.reset_multi_bar_state();
+        } else if tool == ActiveTool::Select {
+            // Keep existing selection when switching from Lasso -> Select, flattened into one unified box.
+            if self.selection.is_multi() {
+                let ids = self.selection.ids.clone();
+                self.selection.set(ids, &self.doc);
+            }
             self.last_lasso_tap = None;
             self.reset_multi_bar_state();
         }
@@ -842,16 +868,16 @@ impl EtchApp {
                 self.eraser_width_pt = (self.eraser_width_pt * factor).clamp(lo, hi);
                 self.request_redraw();
             }
-            ActiveTool::Lasso => {}
+            ActiveTool::Select | ActiveTool::Lasso => {}
         }
     }
 
     fn hovered_transform_handle(&self) -> Option<TransformHandle> {
-        if self.tool != ActiveTool::Lasso
+        if !matches!(self.tool, ActiveTool::Select | ActiveTool::Lasso)
             || self.selection.is_empty()
             || self.is_pan_active()
             || self.is_zoom_drag_modifier_active()
-            || self.is_lasso_subtracting()
+            || (self.tool == ActiveTool::Lasso && self.is_lasso_subtracting())
             || !self.multi_handles_enabled()
             || self.pointer_over_ui
         {
@@ -860,7 +886,8 @@ impl EtchApp {
         let cursor = self.cursor_pos?;
         // When Move/Handles is explicitly enabled in Multi-Lasso, allow dragging anywhere
         // inside the outer bounds too so thin scattered text nodes are easy to grab.
-        let restrict_to_chunks = self.multi_lasso && !self.multi_move_mode;
+        let restrict_to_chunks =
+            self.tool == ActiveTool::Lasso && self.multi_lasso && !self.multi_move_mode;
         hit_test_selection(
             &self.selection,
             restrict_to_chunks,
@@ -868,6 +895,25 @@ impl EtchApp {
             self.scale_factor,
             cursor,
         )
+    }
+
+    /// Returns the world-space object/group under the cursor in Basic Select mode (for cursor icon & hover outline).
+    fn hovered_select_unit(&self) -> Option<(Vec<u64>, bool)> {
+        if self.tool != ActiveTool::Select
+            || self.drag_action != DragAction::None
+            || self.is_pan_active()
+            || self.is_zoom_drag_modifier_active()
+            || self.pointer_over_ui
+        {
+            return None;
+        }
+        let cursor = self.cursor_pos?;
+        let world = self.camera.screen_to_world(cursor);
+        let hit_r = 10.0 * self.scale_factor / self.camera.zoom;
+        let id = select_at_point(&self.doc, world, hit_r)?;
+        let is_grouped = self.doc.outermost_group_of(id).is_some();
+        let unit = self.doc.expand_ids_with_groups(vec![id]);
+        Some((unit, is_grouped))
     }
 
     /// True when our custom reticle replaces the OS cursor (pen, highlighter, eraser over canvas).
@@ -894,6 +940,9 @@ impl EtchApp {
 
     fn update_cursor_icon(&mut self) {
         let hovered_handle = self.hovered_transform_handle();
+        let hovered_select_object = hovered_handle.is_none()
+            && self.tool == ActiveTool::Select
+            && self.hovered_select_unit().is_some();
         let Some(window) = &self.window else { return };
         if self.view == AppView::Gallery || self.export_modal.is_some() {
             window.set_cursor(CursorIcon::Default);
@@ -915,6 +964,7 @@ impl EtchApp {
         let icon = match self.drag_action {
             DragAction::Pan => CursorIcon::Grabbing,
             DragAction::Zoom { .. } => CursorIcon::NsResize,
+            DragAction::SelectPending => CursorIcon::Move,
             DragAction::Ink | DragAction::Shape | DragAction::Lasso | DragAction::Erase => {
                 CursorIcon::Crosshair
             }
@@ -937,6 +987,10 @@ impl EtchApp {
                     CursorIcon::Default
                 } else if let Some(h) = hovered_handle {
                     handle_icon(h)
+                } else if hovered_select_object {
+                    CursorIcon::Move
+                } else if self.tool == ActiveTool::Select {
+                    CursorIcon::Default
                 } else {
                     CursorIcon::Crosshair
                 }
@@ -1143,6 +1197,98 @@ impl EtchApp {
         match self.tool {
             ActiveTool::Pen | ActiveTool::Highlighter => self.begin_stroke(cursor),
             ActiveTool::Shape => self.begin_shape(cursor),
+            ActiveTool::Select => {
+                let shift = self.modifiers.shift_key();
+                let hit_r = 10.0 * self.scale_factor / self.camera.zoom;
+
+                // 1. Transform box handles (rotate, corners, edges) always take priority.
+                if !self.selection.is_empty()
+                    && let Some(handle) = hit_test_selection(
+                        &self.selection,
+                        false,
+                        &self.camera,
+                        self.scale_factor,
+                        cursor,
+                    )
+                    && handle != TransformHandle::Interior
+                    && let Some(session) = TransformSession::begin_with_mode(
+                        &self.selection,
+                        &self.doc,
+                        handle,
+                        world,
+                        self.multi_rotate_mode,
+                    )
+                {
+                    if let Some(t) = &mut self.temp_tool
+                        && t.key == KeyCode::KeyV
+                    {
+                        t.used = true;
+                    }
+                    self.transform = Some(session);
+                    self.drag_action = DragAction::Transform;
+                    return;
+                }
+
+                // 2. Direct hit on a stroke, image, or group.
+                if let Some(id) = select_at_point(&self.doc, world, hit_r) {
+                    let unit = self.doc.expand_ids_with_groups(vec![id]);
+                    let all_already_selected = !unit.is_empty()
+                        && unit
+                            .iter()
+                            .all(|u| self.selection.ids.binary_search(u).is_ok());
+
+                    if shift {
+                        if all_already_selected {
+                            self.selection.subtract(&unit, &self.doc);
+                        } else {
+                            self.selection.add(unit, &self.doc);
+                        }
+                        self.update_cursor_icon();
+                        self.request_redraw();
+                        return;
+                    }
+
+                    if !all_already_selected {
+                        self.selection.set(unit.clone(), &self.doc);
+                    }
+                    self.select_pending_move = Some(SelectPendingMove {
+                        start_px: cursor,
+                        start_world: world,
+                        clicked_unit: Some(unit),
+                        was_already_selected: all_already_selected,
+                    });
+                    self.drag_action = DragAction::SelectPending;
+                    self.update_cursor_icon();
+                    self.request_redraw();
+                    return;
+                }
+
+                // 3. Empty space inside the active selection box -> drag moves the whole selection.
+                if !shift
+                    && !self.selection.is_empty()
+                    && hit_test_selection(
+                        &self.selection,
+                        false,
+                        &self.camera,
+                        self.scale_factor,
+                        cursor,
+                    ) == Some(TransformHandle::Interior)
+                {
+                    self.select_pending_move = Some(SelectPendingMove {
+                        start_px: cursor,
+                        start_world: world,
+                        clicked_unit: None,
+                        was_already_selected: true,
+                    });
+                    self.drag_action = DragAction::SelectPending;
+                    self.update_cursor_icon();
+                    return;
+                }
+
+                // 4. Empty canvas -> drag rectangular marquee box (or click to clear).
+                self.lasso_drag = Some(LassoDrag::begin(LassoMode::Box, world));
+                self.drag_action = DragAction::Lasso;
+            }
             ActiveTool::Lasso => {
                 let subtracting = self.is_lasso_subtracting();
                 let shift = self.modifiers.shift_key();
@@ -1162,6 +1308,7 @@ impl EtchApp {
                     if let Some(shape_id) = shape_id
                         && let Some(contents) = select_closed_shape_contents(&self.doc, shape_id)
                     {
+                        let contents = self.doc.expand_ids_with_groups(contents);
                         self.last_lasso_tap = None;
                         if self.multi_lasso || shift {
                             self.selection
@@ -1264,6 +1411,38 @@ impl EtchApp {
                     drag.push(world, min_step);
                 }
             }
+            DragAction::SelectPending => {
+                let deadzone = 4.0 * self.scale_factor.max(1.0);
+                if let Some(pending) = &self.select_pending_move
+                    && current.distance(pending.start_px) >= deadzone
+                {
+                    let start_world = pending.start_world;
+                    self.select_pending_move = None;
+                    if let Some(mut session) = TransformSession::begin_with_mode(
+                        &self.selection,
+                        &self.doc,
+                        TransformHandle::Interior,
+                        start_world,
+                        self.multi_rotate_mode,
+                    ) {
+                        if let Some(t) = &mut self.temp_tool
+                            && t.key == KeyCode::KeyV
+                        {
+                            t.used = true;
+                        }
+                        let world = self.camera.screen_to_world(current);
+                        session.update_with_mods(
+                            world,
+                            self.modifiers.shift_key(),
+                            self.modifiers.alt_key(),
+                        );
+                        self.transform = Some(session);
+                        self.drag_action = DragAction::Transform;
+                    } else {
+                        self.drag_action = DragAction::None;
+                    }
+                }
+            }
             DragAction::Transform => {
                 let world = self.camera.screen_to_world(current);
                 let shift = self.modifiers.shift_key();
@@ -1332,44 +1511,71 @@ impl EtchApp {
                     self.finish_shape();
                 }
             }
+            DragAction::SelectPending => {
+                if let Some(pending) = self.select_pending_move.take()
+                    && !cancelled
+                    && pending.was_already_selected
+                    && let Some(unit) = pending.clicked_unit
+                    && unit.len() < self.selection.ids.len()
+                {
+                    // Short click on one specific item/group inside a larger selection narrows to it.
+                    self.selection.set(unit, &self.doc);
+                }
+                self.drag_action = DragAction::None;
+            }
             DragAction::Lasso => {
                 if let Some(drag) = self.lasso_drag.take()
                     && !cancelled
                 {
                     let shift = self.modifiers.shift_key();
-                    let subtracting = self.is_lasso_subtracting();
-                    let hit_mode = self.active_lasso_hit_mode();
+                    let is_basic_select = self.tool == ActiveTool::Select;
+                    let subtracting = !is_basic_select && self.is_lasso_subtracting();
+                    let hit_mode = if is_basic_select {
+                        LassoHitMode::Partial
+                    } else {
+                        self.active_lasso_hit_mode()
+                    };
                     if drag.is_tap(&self.camera, self.scale_factor) {
-                        let hit_r = 10.0 * self.scale_factor / self.camera.zoom;
-                        let tap_px = self.camera.world_to_screen(drag.anchor_world());
-                        if let Some(id) = select_at_point(&self.doc, drag.anchor_world(), hit_r) {
-                            if subtracting {
-                                self.selection.subtract(&[id], &self.doc);
-                                self.last_lasso_tap = None;
-                            } else if self.multi_lasso {
-                                self.selection.push_chunk(vec![id], &self.doc);
-                                self.last_lasso_tap = Some((Instant::now(), tap_px, Some(id)));
-                            } else if shift {
-                                self.selection.add(vec![id], &self.doc);
-                                self.last_lasso_tap = Some((Instant::now(), tap_px, Some(id)));
-                            } else {
-                                self.selection.set(vec![id], &self.doc);
-                                self.last_lasso_tap = Some((Instant::now(), tap_px, Some(id)));
-                            }
-                        } else {
-                            let enclosing =
-                                find_enclosing_closed_shape(&self.doc, drag.anchor_world());
-                            self.last_lasso_tap = Some((Instant::now(), tap_px, enclosing));
-                            // In Multi-Lasso (Ahmni style), never wipe circled chunks on a stray
-                            // empty-canvas tap — require explicit Esc or the bar's × button.
-                            if !shift && !subtracting && !self.multi_lasso {
+                        if is_basic_select {
+                            // Basic Select click on empty canvas clears selection unless Shift is held.
+                            if !shift {
                                 self.selection.clear();
                                 self.reset_multi_bar_state();
+                            }
+                        } else {
+                            let hit_r = 10.0 * self.scale_factor / self.camera.zoom;
+                            let tap_px = self.camera.world_to_screen(drag.anchor_world());
+                            if let Some(id) = select_at_point(&self.doc, drag.anchor_world(), hit_r)
+                            {
+                                let tapped = self.doc.expand_ids_with_groups(vec![id]);
+                                if subtracting {
+                                    self.selection.subtract(&tapped, &self.doc);
+                                    self.last_lasso_tap = None;
+                                } else if self.multi_lasso {
+                                    self.selection.push_chunk(tapped, &self.doc);
+                                    self.last_lasso_tap = Some((Instant::now(), tap_px, Some(id)));
+                                } else if shift {
+                                    self.selection.add(tapped, &self.doc);
+                                    self.last_lasso_tap = Some((Instant::now(), tap_px, Some(id)));
+                                } else {
+                                    self.selection.set(tapped, &self.doc);
+                                    self.last_lasso_tap = Some((Instant::now(), tap_px, Some(id)));
+                                }
+                            } else {
+                                let enclosing =
+                                    find_enclosing_closed_shape(&self.doc, drag.anchor_world());
+                                self.last_lasso_tap = Some((Instant::now(), tap_px, enclosing));
+                                // In Multi-Lasso (Ahmni style), never wipe circled chunks on a stray
+                                // empty-canvas tap — require explicit Esc or the bar's × button.
+                                if !shift && !subtracting && !self.multi_lasso {
+                                    self.selection.clear();
+                                    self.reset_multi_bar_state();
+                                }
                             }
                         }
                     } else {
                         self.last_lasso_tap = None;
-                        let hits = match drag {
+                        let raw_hits = match drag {
                             LassoDrag::Freeform(pts) => {
                                 select_by_freeform_mode(&self.doc, &pts, hit_mode)
                             }
@@ -1379,9 +1585,13 @@ impl EtchApp {
                                 hit_mode,
                             ),
                         };
+                        let hits = match hit_mode {
+                            LassoHitMode::Partial => self.doc.expand_ids_with_groups(raw_hits),
+                            LassoHitMode::Full => self.doc.filter_ids_for_full_groups(raw_hits),
+                        };
                         if subtracting {
                             self.selection.subtract(&hits, &self.doc);
-                        } else if self.multi_lasso {
+                        } else if !is_basic_select && self.multi_lasso {
                             self.selection.push_chunk(hits, &self.doc);
                         } else if shift {
                             self.selection.add(hits, &self.doc);
@@ -1429,6 +1639,7 @@ impl EtchApp {
         self.builder.is_some()
             || self.shape_builder.is_some()
             || self.lasso_drag.is_some()
+            || self.select_pending_move.is_some()
             || (self.transform.is_some()
                 && self.wheel_transform_deadline.is_none()
                 && self
@@ -1452,7 +1663,7 @@ impl EtchApp {
         }
         if self.doc.undo() {
             self.selection.clear_step_history();
-            self.selection.sync_with_doc(&self.doc);
+            self.selection.normalize_groups(&self.doc);
             self.request_redraw();
         }
     }
@@ -1471,7 +1682,7 @@ impl EtchApp {
         }
         if self.doc.redo() {
             self.selection.clear_step_history();
-            self.selection.sync_with_doc(&self.doc);
+            self.selection.normalize_groups(&self.doc);
             self.request_redraw();
         }
     }
@@ -1509,6 +1720,72 @@ impl EtchApp {
             self.update_cursor_icon();
             self.request_redraw();
         }
+    }
+
+    fn group_selected(&mut self) {
+        self.commit_wheel_transform_if_any();
+        if self.is_busy_editing() || self.selection.is_empty() {
+            return;
+        }
+        match self.doc.commit_group(&self.selection.ids) {
+            Ok(gid) => {
+                let members = self.doc.group_members(gid).to_vec();
+                let count = members.len();
+                self.selection.set(members, &self.doc);
+                self.multi_subtract_mode = false;
+                self.set_toast(format!("Grouped {count} items (Ctrl+F to ungroup)"));
+                self.update_cursor_icon();
+                self.request_redraw();
+            }
+            Err(reason) => {
+                self.set_toast(reason);
+            }
+        }
+    }
+
+    fn ungroup_selected(&mut self) {
+        self.commit_wheel_transform_if_any();
+        if self.is_busy_editing() || self.selection.is_empty() {
+            return;
+        }
+        let dissolved = self.doc.commit_ungroup(&self.selection.ids);
+        if dissolved == 0 {
+            self.set_toast("Selection is not grouped");
+            return;
+        }
+        if self.tool == ActiveTool::Lasso && self.multi_lasso {
+            // In Multi-Lasso, split newly independent child groups/items into separate chunks
+            // (when count is sensible) so Local Rotate immediately acts on each child independently.
+            let mut seen_groups = HashSet::new();
+            let mut chunks: Vec<Vec<u64>> = Vec::new();
+            for &id in &self.selection.ids {
+                if let Some(gid) = self.doc.outermost_group_of(id) {
+                    if seen_groups.insert(gid) {
+                        chunks.push(self.doc.group_members(gid).to_vec());
+                    }
+                } else {
+                    chunks.push(vec![id]);
+                }
+            }
+            if chunks.len() >= 2 && chunks.len() <= 32 {
+                self.selection.set_chunks(chunks, &self.doc);
+            } else {
+                self.selection.clear_step_history();
+                self.selection.sync_with_doc(&self.doc);
+            }
+        } else {
+            self.selection.clear_step_history();
+            self.selection.sync_with_doc(&self.doc);
+        }
+        let remaining = self.doc.selection_group_info(&self.selection.ids);
+        if remaining.can_ungroup {
+            self.set_toast("Ungrouped (nested groups remain · Ctrl+F again)");
+        } else if dissolved == 1 {
+            self.set_toast("Ungrouped");
+        } else {
+            self.set_toast(format!("Ungrouped {dissolved} groups"));
+        }
+        self.request_redraw();
     }
 
     fn apply_ui_action(&mut self, action: UiAction) {
@@ -2600,7 +2877,7 @@ impl EtchApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "1-8 Presets · C Colors · Tab Palette · Space/H Pan · E Eraser · A Lasso · S Multi-Lasso (O Mode · Shift+X Full · Ctrl+Drag Move · Shift+Scroll Rotate) · F Fit · G Grid · F1 Hints · F3 Stats  ·  {coords}"
+                                "1-8 Presets · C Colors · Tab Palette · Space/H Pan · V Select · A Lasso · S Multi-Lasso · E Eraser · Ctrl+G Group · Ctrl+F Ungroup · F Fit · G Grid · F1 Hints · F3 Stats  ·  {coords}"
                             ))
                             .font(FontId::monospace(11.0))
                             .color(Color32::from_rgb(105, 112, 126)),
@@ -2752,6 +3029,7 @@ impl EtchApp {
                             Color32::from_rgba_unmultiplied(r, g, b, 235),
                         );
                     }
+                    ActiveTool::Select => {}
                     ActiveTool::Lasso => {
                         if self.drag_action == DragAction::None
                             && self.hovered_transform_handle().is_none()
@@ -2874,6 +3152,42 @@ impl EtchApp {
                     );
                 }
                 _ => {}
+            }
+        }
+
+        // 1b. Subtle hover highlight in Basic Select cursor over unselected objects/groups
+        if self.tool == ActiveTool::Select
+            && self.drag_action == DragAction::None
+            && self.hovered_transform_handle().is_none()
+            && let Some((hover_ids, is_grouped)) = self.hovered_select_unit()
+        {
+            let already_selected = hover_ids
+                .iter()
+                .all(|id| self.selection.ids.binary_search(id).is_ok());
+            if !already_selected {
+                let mut hb = Aabb::EMPTY;
+                for &id in &hover_ids {
+                    if let Some(s) = self.doc.stroke(id) {
+                        hb.include(s.bounds.min);
+                        hb.include(s.bounds.max);
+                    } else if let Some(img) = self.doc.image(id) {
+                        hb.include(img.bounds.min);
+                        hb.include(img.bounds.max);
+                    }
+                }
+                if !hb.is_empty() {
+                    let (hmin, hmax) = padded_screen_rect(hb, &self.camera, self.scale_factor);
+                    let hrect = Rect::from_min_max(
+                        Pos2::new(hmin.x as f32 / sf, hmin.y as f32 / sf),
+                        Pos2::new(hmax.x as f32 / sf, hmax.y as f32 / sf),
+                    );
+                    let hcol = if is_grouped {
+                        Color32::from_rgba_unmultiplied(167, 139, 250, 155)
+                    } else {
+                        Color32::from_rgba_unmultiplied(148, 210, 252, 125)
+                    };
+                    painter.rect_stroke(hrect, 2.5, Stroke::new(1.1, hcol), egui::StrokeKind::Middle);
+                }
             }
         }
 
@@ -3068,6 +3382,13 @@ impl EtchApp {
         let mid_y = rect.center().y;
         let is_multi = self.selection.is_multi();
         let multi_ui = self.multi_lasso || is_multi;
+        let group_info = self.doc.selection_group_info(&self.selection.ids);
+        let group_violet = Color32::from_rgb(167, 139, 250);
+        let box_accent = if group_info.is_single_group {
+            group_violet
+        } else {
+            cyan
+        };
 
         if !is_slider_transform {
             if multi_ui && !self.selection.chunks.is_empty() {
@@ -3081,21 +3402,24 @@ impl EtchApp {
                     if chunk.bounds.is_empty() {
                         continue;
                     }
+                    let chunk_grouped = self.doc.selection_group_info(&chunk.ids).is_single_group;
+                    let chunk_col = if chunk_grouped { group_violet } else { cyan };
+                    let chunk_fill = if chunk_grouped {
+                        Color32::from_rgba_unmultiplied(167, 139, 250, chunk_fill_alpha)
+                    } else {
+                        Color32::from_rgba_unmultiplied(56, 189, 248, chunk_fill_alpha)
+                    };
                     let (cmin, cmax) =
                         padded_screen_rect(chunk.bounds, &self.camera, self.scale_factor);
                     let crect = Rect::from_min_max(
                         Pos2::new(cmin.x as f32 / sf, cmin.y as f32 / sf),
                         Pos2::new(cmax.x as f32 / sf, cmax.y as f32 / sf),
                     );
-                    painter.rect_filled(
-                        crect,
-                        3.0,
-                        Color32::from_rgba_unmultiplied(56, 189, 248, chunk_fill_alpha),
-                    );
+                    painter.rect_filled(crect, 3.0, chunk_fill);
                     painter.rect_stroke(
                         crect,
                         3.0,
-                        Stroke::new(1.4, cyan),
+                        Stroke::new(1.4, chunk_col),
                         egui::StrokeKind::Middle,
                     );
                 }
@@ -3121,29 +3445,68 @@ impl EtchApp {
                 } else {
                     11
                 };
-                painter.rect_filled(
+                let interior_fill = if group_info.is_single_group {
+                    Color32::from_rgba_unmultiplied(167, 139, 250, interior_alpha)
+                } else {
+                    Color32::from_rgba_unmultiplied(56, 189, 248, interior_alpha)
+                };
+                painter.rect_filled(rect, 2.0, interior_fill);
+                painter.rect_stroke(
                     rect,
                     2.0,
-                    Color32::from_rgba_unmultiplied(56, 189, 248, interior_alpha),
+                    Stroke::new(1.4, box_accent),
+                    egui::StrokeKind::Middle,
                 );
-                painter.rect_stroke(rect, 2.0, Stroke::new(1.4, cyan), egui::StrokeKind::Middle);
+            }
+
+            if group_info.is_single_group {
+                let badge_text = if group_info.max_depth > 1 {
+                    format!("GROUP · L{}", group_info.max_depth)
+                } else {
+                    "GROUP".to_owned()
+                };
+                let galley = painter.layout_no_wrap(
+                    badge_text,
+                    FontId::proportional(10.0),
+                    Color32::from_rgb(221, 214, 254),
+                );
+                let pad = Vec2::new(6.0, 2.0);
+                let sz = galley.size() + pad * 2.0;
+                let badge_y = if rect.min.y - sz.y - 6.0 >= 44.0 {
+                    rect.min.y - sz.y - 6.0
+                } else {
+                    rect.min.y + 6.0
+                };
+                let badge_rect = Rect::from_min_size(Pos2::new(rect.min.x, badge_y), sz);
+                painter.rect_filled(
+                    badge_rect,
+                    4.0,
+                    Color32::from_rgba_unmultiplied(24, 20, 36, 228),
+                );
+                painter.rect_stroke(
+                    badge_rect,
+                    4.0,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(167, 139, 250, 170)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(badge_rect.min + pad, galley, Color32::WHITE);
             }
 
             // Show outer transform handles in Single Lasso, or in Multi-Lasso when Move/Ctrl is active
             if handles_enabled {
                 let top_mid = Pos2::new(mid_x, rect.min.y);
                 let rot_pos = Pos2::new(mid_x, rect.min.y - ROTATE_STEM_PT as f32);
-                painter.line_segment([top_mid, rot_pos], Stroke::new(1.2, cyan));
+                painter.line_segment([top_mid, rot_pos], Stroke::new(1.2, box_accent));
                 let rot_hot = hovered == Some(TransformHandle::Rotate);
                 painter.circle_filled(
                     rot_pos,
                     if rot_hot { 6.0 } else { 5.0 },
-                    if rot_hot { cyan } else { handle_fill },
+                    if rot_hot { box_accent } else { handle_fill },
                 );
                 painter.circle_stroke(
                     rot_pos,
                     if rot_hot { 6.0 } else { 5.0 },
-                    Stroke::new(1.5, cyan),
+                    Stroke::new(1.5, box_accent),
                 );
                 if is_multi
                     && matches!(
@@ -3168,11 +3531,11 @@ impl EtchApp {
                     let hot = hovered == Some(h);
                     let sz = if hot { 9.5 } else { 8.0 };
                     let r = Rect::from_center_size(pos, Vec2::splat(sz));
-                    painter.rect_filled(r, 1.5, if hot { cyan } else { handle_fill });
+                    painter.rect_filled(r, 1.5, if hot { box_accent } else { handle_fill });
                     painter.rect_stroke(
                         r,
                         1.5,
-                        Stroke::new(1.5, cyan),
+                        Stroke::new(1.5, box_accent),
                         egui::StrokeKind::Middle,
                     );
                 }
@@ -3189,11 +3552,11 @@ impl EtchApp {
                         pos,
                         if hot { size + Vec2::splat(1.5) } else { size },
                     );
-                    painter.rect_filled(r, 2.5, if hot { cyan } else { handle_fill });
+                    painter.rect_filled(r, 2.5, if hot { box_accent } else { handle_fill });
                     painter.rect_stroke(
                         r,
                         2.5,
-                        Stroke::new(1.4, cyan),
+                        Stroke::new(1.4, box_accent),
                         egui::StrokeKind::Middle,
                     );
                 }
@@ -3231,6 +3594,8 @@ impl EtchApp {
         let mut instant_flip_v = false;
         let mut do_clear_sel = false;
         let mut do_undo_loop = false;
+        let mut do_group = false;
+        let mut do_ungroup = false;
         let mut slider_changed_angle: Option<f32> = None;
         let mut slider_changed_scale: Option<f32> = None;
         let mut slider_commit = false;
@@ -3246,7 +3611,9 @@ impl EtchApp {
             } else {
                 (rect.min.y - ROTATE_STEM_PT as f32 - 48.0).max(60.0)
             };
-            let bar_w = if has_strokes { 440.0f32 } else { 260.0f32 };
+            let group_extra = (if group_info.can_group { 52.0 } else { 0.0 })
+                + (if group_info.can_ungroup { 64.0 } else { 0.0 });
+            let bar_w = (if has_strokes { 440.0f32 } else { 260.0f32 }) + group_extra;
             let bar_x = (mid_x - bar_w * 0.5).clamp(14.0, (vp_pt.x - bar_w - 14.0).max(14.0));
             egui::Area::new(egui::Id::unique("etch_selection_bar"))
                 .fixed_pos(Pos2::new(bar_x, bar_y))
@@ -3496,6 +3863,29 @@ impl EtchApp {
                             }
                             ui.separator();
                         }
+                        if group_info.can_group {
+                            let grp = ui
+                                .add(pill_button("Group", false))
+                                .on_hover_text("Group selection (Ctrl+G)");
+                            if grp.clicked() {
+                                do_group = true;
+                                grp.surrender_focus();
+                            }
+                        }
+                        if group_info.can_ungroup {
+                            let ungrp_tip = if group_info.max_depth > 1 {
+                                "Ungroup outer level (Ctrl+F · contains nested groups)"
+                            } else {
+                                "Ungroup selection (Ctrl+F)"
+                            };
+                            let ungrp = ui
+                                .add(pill_button("Ungroup", group_info.is_single_group))
+                                .on_hover_text(ungrp_tip);
+                            if ungrp.clicked() {
+                                do_ungroup = true;
+                                ungrp.surrender_focus();
+                            }
+                        }
                         let dup = ui
                             .add(pill_button("Dup", false))
                             .on_hover_text("Duplicate selection (Ctrl+D)");
@@ -3592,6 +3982,12 @@ impl EtchApp {
                 self.selection.sync_with_doc(&self.doc);
                 self.request_redraw();
             }
+        }
+        if do_group {
+            self.group_selected();
+        }
+        if do_ungroup {
+            self.ungroup_selected();
         }
         if do_undo_loop {
             self.commit_wheel_transform_if_any();
@@ -4070,7 +4466,10 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                 self.last_cursor_pos = Some(current);
                 forward_move_to_egui(&mut self.egui_state);
                 self.update_wheel_popup_hover(current);
-                if entered || (self.tool == ActiveTool::Lasso && !self.selection.is_empty()) {
+                if entered
+                    || (self.tool == ActiveTool::Lasso && !self.selection.is_empty())
+                    || self.tool == ActiveTool::Select
+                {
                     self.update_cursor_icon();
                 }
 
@@ -4595,6 +4994,16 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                         KeyCode::KeyD if ctrl && pressed && !event.repeat => {
                             self.duplicate_selected();
                         }
+                        KeyCode::KeyG if ctrl && pressed && !event.repeat => {
+                            if shift {
+                                self.ungroup_selected();
+                            } else {
+                                self.group_selected();
+                            }
+                        }
+                        KeyCode::KeyF if ctrl && pressed && !event.repeat => {
+                            self.ungroup_selected();
+                        }
                         KeyCode::KeyS if ctrl && pressed && !event.repeat => {
                             if self.active_canvas_path.is_some() {
                                 self.flush_save_now(false, true);
@@ -4738,6 +5147,44 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                                 self.temp_tool = None;
                                 if t.used || t.pressed_at.elapsed().as_millis() >= 260 {
                                     if self.drag_action == DragAction::Erase {
+                                        self.revert_tool_after_drag = Some(t.prev_tool);
+                                    } else {
+                                        self.select_tool(t.prev_tool);
+                                    }
+                                }
+                            }
+                        }
+                        // V: Smart tap-vs-hold Basic Select pointer cursor (Ctrl+V still pastes images)
+                        KeyCode::KeyV if !ctrl => {
+                            if pressed && !event.repeat {
+                                if self.tool != ActiveTool::Select {
+                                    self.temp_tool = Some(TempToolKey {
+                                        key: KeyCode::KeyV,
+                                        prev_tool: self.tool,
+                                        pressed_at: Instant::now(),
+                                        used: false,
+                                    });
+                                    self.select_tool(ActiveTool::Select);
+                                } else {
+                                    // Tap V again while in Select: toggle back to Pen
+                                    self.temp_tool = None;
+                                    self.select_tool(ActiveTool::Pen);
+                                }
+                            } else if !pressed
+                                && let Some(t) = self.temp_tool
+                                && t.key == KeyCode::KeyV
+                            {
+                                self.temp_tool = None;
+                                if t.used
+                                    || (t.pressed_at.elapsed().as_millis() >= 260
+                                        && self.selection.is_empty())
+                                {
+                                    if matches!(
+                                        self.drag_action,
+                                        DragAction::Lasso
+                                            | DragAction::Transform
+                                            | DragAction::SelectPending
+                                    ) {
                                         self.revert_tool_after_drag = Some(t.prev_tool);
                                     } else {
                                         self.select_tool(t.prev_tool);
@@ -5046,8 +5493,8 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                 self.update_wheel_popup_hover(current);
                 if entered
                     || (self.drag_action == DragAction::None
-                        && self.tool == ActiveTool::Lasso
-                        && !self.selection.is_empty())
+                        && (self.tool == ActiveTool::Select
+                            || (self.tool == ActiveTool::Lasso && !self.selection.is_empty())))
                 {
                     self.update_cursor_icon();
                 }
@@ -5819,6 +6266,7 @@ fn resolve_key_code(event: &KeyEvent) -> Option<KeyCode> {
             "r" => Some(KeyCode::KeyR),
             "g" => Some(KeyCode::KeyG),
             "b" => Some(KeyCode::KeyB),
+            "v" => Some(KeyCode::KeyV),
             "x" => Some(KeyCode::KeyX),
             "z" => Some(KeyCode::KeyZ),
             _ => None,
