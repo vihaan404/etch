@@ -218,6 +218,7 @@ pub enum UiAction {
     SetEraserMode(EraserMode),
     ToggleGrid,
     ToggleZoomLock,
+    ToggleTouchscreenPad,
     CycleCanvasBg,
     SetZoomPercent(f64),
     ToggleColorPicker(ColorPickerAnchor),

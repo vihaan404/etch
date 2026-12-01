@@ -45,8 +45,11 @@ pub struct PenEvent {
 #[cfg(not(windows))]
 pub fn install(_window: &Window, _proxy: EventLoopProxy<AppEvent>) {}
 
+#[cfg(not(windows))]
+pub fn prepare_dark_window(_window: &Window) {}
+
 #[cfg(windows)]
-pub use imp::install;
+pub use imp::{install, prepare_dark_window};
 
 #[cfg(windows)]
 mod imp {
@@ -54,16 +57,19 @@ mod imp {
     use std::sync::OnceLock;
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, GetStockObject, InvalidateRect, ScreenToClient,
+    };
     use windows_sys::Win32::UI::Input::Pointer::{
         GetPointerDeviceRects, GetPointerInfo, GetPointerPenInfo, GetPointerPenInfoHistory,
         POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
         POINTER_FLAG_SECONDBUTTON, POINTER_FLAG_UP, POINTER_INFO, POINTER_PEN_INFO,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GWLP_WNDPROC, PT_PEN, PT_TOUCH, PT_TOUCHPAD, SetWindowLongPtrW,
-        WM_INPUT, WM_POINTERACTIVATE, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER,
-        WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WNDPROC,
+        CallWindowProcW, GCLP_HBRBACKGROUND, GWLP_WNDPROC, PT_PEN, PT_TOUCH, PT_TOUCHPAD,
+        SetClassLongPtrW, SetWindowLongPtrW, WM_INPUT, WM_MOUSEMOVE, WM_POINTERACTIVATE,
+        WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP,
+        WM_POINTERUPDATE, WNDPROC,
     };
 
     /// Windows DirectManipulation hit-test message sent on Precision Touchpad / touch contact.
@@ -81,6 +87,24 @@ mod imp {
 
     // Etch has a single main window; OnceLock gives lock-free reads inside WndProc.
     static HOOK: OnceLock<HookState> = OnceLock::new();
+
+    /// Sets the window class background brush to pure black (`BLACK_BRUSH`) so Windows
+    /// never paints a white flash during startup reveal, maximize, or rapid resize.
+    pub fn prepare_dark_window(window: &Window) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win32.hwnd.get() as HWND;
+        unsafe {
+            let brush = GetStockObject(BLACK_BRUSH);
+            if !brush.is_null() {
+                SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);
+            }
+        }
+    }
 
     pub fn install(window: &Window, proxy: EventLoopProxy<AppEvent>) {
         let Ok(handle) = window.window_handle() else {
@@ -171,6 +195,7 @@ mod imp {
         if info.pointerType != PT_PEN {
             return false;
         }
+        crate::raw_touchpad::notify_pen_activity();
 
         // Try to pull the full coalesced 200-300Hz history for this frame.
         let mut count: u32 = 0;
@@ -270,6 +295,9 @@ mod imp {
                     }
                 }
                 // Fall through so DefWindowProc cleans up WM_INPUT properly.
+            }
+            WM_MOUSEMOVE => {
+                crate::raw_touchpad::pin_cursor_if_touchpad_active();
             }
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
                 if handle_pen_message(hwnd, msg, wparam, &state.proxy) {

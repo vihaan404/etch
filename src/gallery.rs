@@ -60,6 +60,7 @@ enum GalleryModal {
 
 struct CachedThumb {
     modified_secs: u64,
+    thumb_len: usize,
     handle: TextureHandle,
 }
 
@@ -125,6 +126,7 @@ fn get_or_upload_thumb(
 ) -> Option<TextureHandle> {
     if let Some(cached) = thumbs.get(&summary.path)
         && cached.modified_secs == summary.meta.modified_secs
+        && cached.thumb_len == summary.thumb_png.len()
     {
         return Some(cached.handle.clone());
     }
@@ -145,6 +147,7 @@ fn get_or_upload_thumb(
         summary.path.clone(),
         CachedThumb {
             modified_secs: summary.meta.modified_secs,
+            thumb_len: summary.thumb_png.len(),
             handle: handle.clone(),
         },
     );

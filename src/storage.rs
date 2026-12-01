@@ -1273,7 +1273,9 @@ fn read_etch_summary_raw(read_from: &Path, logical_path: &Path) -> Result<EtchSu
         read_etch_header(&mut r, file_len)?;
     drop(r);
 
-    // Lazily upgrade legacy (pre-subpixel-SDF) embedded thumbnails while preserving timestamps.
+    // Lazily upgrade legacy (pre-subpixel-SDF) thumbnails in memory for display.
+    // Keep Gallery scans strictly read-only so we never overwrite edits from another window;
+    // the upgraded embedded thumbnail will persist naturally on the next real save.
     if thumb_version < THUMB_VERSION
         && (meta.stroke_count > 0 || meta.image_count > 0)
         && read_from == logical_path
@@ -1287,8 +1289,6 @@ fn read_etch_summary_raw(read_from: &Path, logical_path: &Path) -> Result<EtchSu
         };
         if let Ok(fresh_thumb) = render_thumbnail_png(&snap, THUMB_WIDTH, THUMB_HEIGHT) {
             thumb_png = fresh_thumb;
-            // Best-effort persist so subsequent Gallery opens stay instant without re-rasterizing.
-            let _ = save_etch_atomic(logical_path, &snap);
         }
     }
 
@@ -2524,6 +2524,7 @@ impl MaxFps {
 
 const MAX_FPS_FILE: &str = ".etch_max_fps";
 const LASSO_PREFS_FILE: &str = ".etch_lasso_prefs";
+const TOUCHSCREEN_PAD_FILE: &str = ".etch_touchscreen_pad";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LassoPrefs {
@@ -2610,6 +2611,24 @@ pub fn save_max_fps(root: &Path, limit: MaxFps) -> std::io::Result<()> {
     result
 }
 
+pub fn load_touchscreen_pad(root: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(root.join(TOUCHSCREEN_PAD_FILE)) else {
+        return false;
+    };
+    matches!(text.trim(), "1" | "true" | "on")
+}
+
+pub fn save_touchscreen_pad(root: &Path, enabled: bool) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    let tmp = root.join(format!("{TOUCHSCREEN_PAD_FILE}.{}.tmp", std::process::id()));
+    fs::write(&tmp, if enabled { "1" } else { "0" })?;
+    let result = fs::rename(&tmp, root.join(TOUCHSCREEN_PAD_FILE));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Formats a Unix timestamp as a concise human-readable date (e.g. `21 Nov 2026`).
 pub fn format_unix_date(secs: u64) -> String {
     if secs == 0 {
@@ -2682,6 +2701,17 @@ mod tests {
         };
         save_lasso_prefs(&dir, custom).unwrap();
         assert_eq!(load_lasso_prefs(&dir), custom);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn touchscreen_pad_pref_defaults_false_and_persists() {
+        let dir = temp_dir("touchscreen_pad");
+        assert!(!load_touchscreen_pad(&dir));
+        save_touchscreen_pad(&dir, true).unwrap();
+        assert!(load_touchscreen_pad(&dir));
+        save_touchscreen_pad(&dir, false).unwrap();
+        assert!(!load_touchscreen_pad(&dir));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3613,9 +3643,10 @@ mod tests {
         let (tw, th, _) = decode_png_to_rgba(&summary.thumb_png).unwrap();
         assert_eq!((tw, th), (THUMB_WIDTH, THUMB_HEIGHT));
 
-        // File on disk should now carry THUMB_VERSION so future reads stay fast.
-        let upgraded = fs::read(&path).unwrap();
-        assert_eq!(upgraded[9], THUMB_VERSION);
+        // Gallery scans must stay strictly read-only on disk so they can never overwrite
+        // concurrent edits from another Etch window; the upgraded thumbnail persists on next save.
+        let after_scan = fs::read(&path).unwrap();
+        assert_eq!(after_scan, bytes);
 
         let _ = fs::remove_dir_all(&dir);
     }

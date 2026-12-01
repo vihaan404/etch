@@ -91,15 +91,23 @@ impl EraserSession {
             EraserMode::Slice => {
                 let mut changed = false;
 
-                // 1. Slice any already-tracked fragments.
+                // 1. Slice any already-tracked fragments whose bounds intersect the current sweep.
                 for fragments in self.sliced.values_mut() {
                     if fragments.is_empty() {
+                        continue;
+                    }
+                    if !fragments
+                        .iter()
+                        .any(|frag| frag.bounds.expand(frag.width * 0.5).intersects(query))
+                    {
                         continue;
                     }
                     let mut next = Vec::with_capacity(fragments.len());
                     let mut any_hit = false;
                     for frag in fragments.iter() {
-                        if let Some(cut) = slice_stroke(frag, e0, e1, self.radius) {
+                        if frag.bounds.expand(frag.width * 0.5).intersects(query)
+                            && let Some(cut) = slice_stroke(frag, e0, e1, self.radius)
+                        {
                             any_hit = true;
                             next.extend(cut);
                         } else {

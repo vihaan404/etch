@@ -23,7 +23,7 @@ use crate::images::{
     load_from_clipboard, load_from_path,
 };
 use crate::ink::{Aabb, InkKind, Stroke as InkStroke, StrokeBuilder};
-use crate::raw_touchpad::RawTouchpad;
+use crate::raw_touchpad::{RawTouchpad, TouchpadAction};
 use crate::renderer::{Renderer, Scene};
 use crate::selection::{
     BOX_PAD_PT, LassoDrag, LassoHitMode, LassoMode, MultiRotateMode, ROTATE_STEM_PT, Selection,
@@ -38,8 +38,9 @@ use crate::storage::{
     AutoSaveWorker, EtchSnapshot, LassoPrefs, LibraryState, MaxFps, SortMode, create_folder,
     create_new_canvas, default_library_root, delete_canvas, delete_folder, duplicate_canvas,
     ensure_library_root, list_canvases, list_folders, load_etch, load_lasso_prefs,
-    load_library_state, load_max_fps, move_canvas, rename_canvas, rename_folder, sanitize_name,
-    save_etch_atomic, save_lasso_prefs, save_library_state, save_max_fps, unix_now_secs,
+    load_library_state, load_max_fps, load_touchscreen_pad, move_canvas, rename_canvas,
+    rename_folder, sanitize_name, save_etch_atomic, save_lasso_prefs, save_library_state,
+    save_max_fps, save_touchscreen_pad, unix_now_secs,
 };
 use crate::ui::color_wheel::{PICKER_WIDTH, show_color_picker};
 use crate::ui::compact_palette::{
@@ -543,6 +544,8 @@ pub struct EtchApp {
     modifiers: ModifiersState,
     grid_enabled: bool,
     zoom_locked: bool,
+    touchscreen_pad: bool,
+    window_focused: bool,
     canvas_bg: CanvasBg,
     natural_ink: bool,
     last_pen_pressure: f32,
@@ -579,7 +582,41 @@ pub struct EtchApp {
     export_modal: Option<ExportModalState>,
     pending_export_request: Option<(PathBuf, ExportScope, f64, bool)>,
 
+    // Startup reveal & surface recovery
+    startup_intro: Option<StartupIntro>,
+    surface_recovery_retries: u8,
+
     startup: StartupOptions,
+}
+
+const INTRO_HOLD_SECS: f32 = 0.14;
+const INTRO_FADE_SECS: f32 = 0.28;
+
+struct StartupIntro {
+    revealed_at: Option<Instant>,
+    icon_tex: Option<egui::TextureHandle>,
+}
+
+impl StartupIntro {
+    fn new_pending() -> Self {
+        Self {
+            revealed_at: None,
+            icon_tex: None,
+        }
+    }
+
+    fn mark_revealed(&mut self) {
+        self.revealed_at = Some(Instant::now());
+    }
+
+    fn dismiss_early(&mut self) {
+        if let Some(at) = self.revealed_at {
+            let hold = Duration::from_secs_f32(INTRO_HOLD_SECS);
+            if at.elapsed() < hold {
+                self.revealed_at = Some(Instant::now() - hold);
+            }
+        }
+    }
 }
 
 impl EtchApp {
@@ -653,6 +690,8 @@ impl EtchApp {
             modifiers: ModifiersState::empty(),
             grid_enabled: true,
             zoom_locked: false,
+            touchscreen_pad: load_touchscreen_pad(&library_root),
+            window_focused: true,
             canvas_bg: CanvasBg::PitchBlack,
             natural_ink: true,
             last_pen_pressure: 0.5,
@@ -682,6 +721,8 @@ impl EtchApp {
             save_tracker: SaveTracker::new(),
             export_modal: None,
             pending_export_request: None,
+            startup_intro: None,
+            surface_recovery_retries: 0,
             startup,
         }
     }
@@ -1067,6 +1108,15 @@ impl EtchApp {
 
     fn canvas_accepts_touchpad_gestures(&self) -> bool {
         self.view == AppView::Canvas && self.export_modal.is_none()
+    }
+
+    fn sync_touchpad_mode(&mut self) {
+        let active = self.touchscreen_pad
+            && self.window_focused
+            && self.canvas_accepts_touchpad_gestures();
+        if let Some(raw_tp) = &mut self.raw_touchpad {
+            raw_tp.set_touchscreen_mode(active);
+        }
     }
 
     fn begin_stroke(&mut self, cursor: DVec2) {
@@ -1650,41 +1700,55 @@ impl EtchApp {
     }
 
     fn undo(&mut self) {
+        self.undo_checked();
+    }
+
+    fn undo_checked(&mut self) -> bool {
         self.commit_wheel_transform_if_any();
         if self.is_busy_editing() {
-            return;
+            return false;
         }
         if self.tool == ActiveTool::Lasso && self.selection.can_undo_step() {
             if self.selection.undo_step(&self.doc) {
                 self.update_cursor_icon();
                 self.request_redraw();
+                return true;
             }
-            return;
+            return false;
         }
         if self.doc.undo() {
             self.selection.clear_step_history();
             self.selection.normalize_groups(&self.doc);
             self.request_redraw();
+            return true;
         }
+        false
     }
 
     fn redo(&mut self) {
+        self.redo_checked();
+    }
+
+    fn redo_checked(&mut self) -> bool {
         self.commit_wheel_transform_if_any();
         if self.is_busy_editing() {
-            return;
+            return false;
         }
         if self.tool == ActiveTool::Lasso && self.selection.can_redo_step() {
             if self.selection.redo_step(&self.doc) {
                 self.update_cursor_icon();
                 self.request_redraw();
+                return true;
             }
-            return;
+            return false;
         }
         if self.doc.redo() {
             self.selection.clear_step_history();
             self.selection.normalize_groups(&self.doc);
             self.request_redraw();
+            return true;
         }
+        false
     }
 
     fn recolor_selected(&mut self, color: [u8; 4]) {
@@ -2045,6 +2109,17 @@ impl EtchApp {
                     "Zoom unlocked"
                 });
             }
+            UiAction::ToggleTouchscreenPad => {
+                self.touchscreen_pad = !self.touchscreen_pad;
+                let _ = save_touchscreen_pad(&self.library_root, self.touchscreen_pad);
+                self.sync_touchpad_mode();
+                self.set_toast(if self.touchscreen_pad {
+                    "Touchscreen Pad ON — 1-finger pan · 2-finger tap Undo · 3-finger tap Redo (T)"
+                } else {
+                    "Touchscreen Pad OFF — standard touchpad"
+                });
+                self.request_redraw();
+            }
             UiAction::CycleCanvasBg => {
                 self.canvas_bg = self.canvas_bg.next();
                 self.set_toast(self.canvas_bg.label());
@@ -2328,6 +2403,7 @@ impl EtchApp {
         self.persist_library_state();
         self.update_window_title();
         self.update_cursor_icon();
+        self.sync_touchpad_mode();
         self.request_redraw();
         Ok(())
     }
@@ -2343,6 +2419,7 @@ impl EtchApp {
         self.view = AppView::Gallery;
         self.update_window_title();
         self.update_cursor_icon();
+        self.sync_touchpad_mode();
         self.request_redraw();
     }
 
@@ -2487,20 +2564,18 @@ impl EtchApp {
                 }
                 Err(err) => self.set_toast(err),
             },
-            GalleryAction::DeleteFolder(path) => {
-                if let Some(active) = &self.active_canvas_path
-                    && active.starts_with(&path)
-                {
-                    self.active_canvas_path = None;
-                }
-                match delete_folder(&path) {
-                    Ok(()) => {
-                        self.gallery.refresh();
-                        self.persist_library_state();
+            GalleryAction::DeleteFolder(path) => match delete_folder(&path) {
+                Ok(()) => {
+                    if let Some(active) = &self.active_canvas_path
+                        && active.starts_with(&path)
+                    {
+                        self.active_canvas_path = None;
                     }
-                    Err(err) => self.set_toast(err),
+                    self.gallery.refresh();
+                    self.persist_library_state();
                 }
-            }
+                Err(err) => self.set_toast(err),
+            },
             GalleryAction::OpenCanvas(path) => {
                 if let Err(err) = self.open_canvas_from_path(&path) {
                     self.set_toast(err);
@@ -2645,6 +2720,7 @@ impl EtchApp {
                 self.apply_ui_action(win_act);
             }
             self.draw_status_toast(&ctx);
+            self.draw_startup_intro(&ctx);
             return;
         }
 
@@ -2692,6 +2768,7 @@ impl EtchApp {
             is_pan_active: self.is_pan_active(),
             grid_enabled: self.grid_enabled,
             zoom_locked: self.zoom_locked,
+            touchscreen_pad: self.touchscreen_pad,
             canvas_bg: self.canvas_bg,
             color_picker_open: self.ui.color_picker_open,
             can_undo: self.doc.can_undo()
@@ -2877,7 +2954,7 @@ impl EtchApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "1-8 Presets · C Colors · Tab Palette · Space/H Pan · V Select · A Lasso · S Multi-Lasso · E Eraser · Ctrl+G Group · Ctrl+F Ungroup · F Fit · G Grid · F1 Hints · F3 Stats  ·  {coords}"
+                                "1-8 Presets · C Colors · Tab Palette · Space/H Pan · V Select · A Lasso · S Multi-Lasso · E Eraser · Ctrl+G Group · Ctrl+F Ungroup · F Fit · G Grid · T TouchPad · F1 Hints · F3 Stats  ·  {coords}"
                             ))
                             .font(FontId::monospace(11.0))
                             .color(Color32::from_rgb(105, 112, 126)),
@@ -3045,6 +3122,8 @@ impl EtchApp {
                 }
             }
         }
+
+        self.draw_startup_intro(&ctx);
     }
 
     fn draw_canvas_overlays(&mut self, ctx: &egui::Context) {
@@ -4034,6 +4113,97 @@ impl EtchApp {
         }
     }
 
+    fn draw_startup_intro(&mut self, ctx: &egui::Context) {
+        let Some(intro) = &mut self.startup_intro else {
+            return;
+        };
+
+        let elapsed = intro
+            .revealed_at
+            .map(|at| at.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+        let total = INTRO_HOLD_SECS + INTRO_FADE_SECS;
+        if elapsed >= total {
+            self.startup_intro = None;
+            return;
+        }
+
+        // Cubic ease-out dissolve after a brief crisp hold.
+        let (veil_alpha, mark_alpha, mark_scale) = if elapsed < INTRO_HOLD_SECS {
+            let t = (elapsed / INTRO_HOLD_SECS).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            (1.0_f32, 1.0_f32, 0.96 + 0.04 * ease)
+        } else {
+            let t = ((elapsed - INTRO_HOLD_SECS) / INTRO_FADE_SECS).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let inv = 1.0 - ease;
+            (inv, inv, 1.0 + 0.04 * ease)
+        };
+
+        if intro.icon_tex.is_none()
+            && let Some((w, h, rgba)) = crate::icon::icon_rgba()
+        {
+            let color_image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            intro.icon_tex = Some(ctx.load_texture(
+                "etch_startup_intro_icon",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+
+        let sf = self.scale_factor.max(1.0) as f32;
+        let screen_rect = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(
+                (self.camera.viewport.x as f32 / sf).max(1.0),
+                (self.camera.viewport.y as f32 / sf).max(1.0),
+            ),
+        );
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::unique("etch_startup_intro"),
+        ));
+
+        let [br, bg, bb] = self.canvas_bg.rgb();
+        let veil_color = Color32::from_rgba_unmultiplied(
+            br,
+            bg,
+            bb,
+            (veil_alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+        painter.rect_filled(screen_rect, 0.0, veil_color);
+
+        let center = screen_rect.center();
+        let mark_a = (mark_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        if let Some(tex) = &intro.icon_tex {
+            let icon_side = 68.0 * mark_scale;
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(center.x, center.y - 14.0),
+                Vec2::splat(icon_side),
+            );
+            let tint = Color32::from_rgba_unmultiplied(255, 255, 255, mark_a);
+            painter.image(
+                tex.id(),
+                icon_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                tint,
+            );
+        }
+
+        let wordmark_color = Color32::from_rgba_unmultiplied(226, 232, 240, (mark_alpha * 195.0).round() as u8);
+        painter.text(
+            Pos2::new(center.x, center.y + 38.0),
+            egui::Align2::CENTER_CENTER,
+            "E T C H",
+            FontId::proportional(13.0 * mark_scale),
+            wordmark_color,
+        );
+
+        if intro.revealed_at.is_some() {
+            ctx.request_repaint();
+        }
+    }
+
     fn draw_export_modal(&mut self, ctx: &egui::Context) {
         let Some(mut modal) = self.export_modal.clone() else {
             return;
@@ -4228,11 +4398,17 @@ impl EtchApp {
         }
 
         match renderer.render(&scene, &self.egui_ctx, full_output) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.surface_recovery_retries = 0;
+            }
             Err(wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated) => {
                 if let Some(window) = &self.window {
                     let s = window.inner_size();
                     renderer.resize(s.width, s.height);
+                }
+                if self.surface_recovery_retries < 3 && self.can_draw() {
+                    self.surface_recovery_retries += 1;
+                    self.request_redraw();
                 }
             }
             Err(wgpu::CurrentSurfaceTexture::Timeout) => {}
@@ -4572,6 +4748,11 @@ impl ApplicationHandler<AppEvent> for EtchApp {
         let mut attrs = Window::default_attributes()
             .with_title("Etch")
             .with_decorations(false)
+            .with_theme(Some(winit::window::Theme::Dark))
+            // Always start hidden and defer maximization until the first dark GPU frame is
+            // presented. In winit 0.30 on Windows, `with_maximized(true)` calls ShowWindow
+            // during creation and reveals a blank white surface before wgpu finishes init.
+            .with_visible(false)
             .with_inner_size(LogicalSize::new(1440.0, 900.0))
             .with_min_inner_size(LogicalSize::new(640.0, 400.0));
         if let Some(icon) = crate::icon::window_icon() {
@@ -4582,19 +4763,16 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                 attrs = attrs.with_taskbar_icon(Some(icon));
             }
         }
-        let headless = self.startup.screenshot_path.is_some() || self.startup.benchmark_stress;
-        if headless {
-            // Keep verification/benchmark window invisible so automated runs never disrupt the desktop.
-            attrs = attrs.with_visible(false);
-        } else {
-            attrs = attrs.with_maximized(true);
-        }
+        let headless = self.startup.screenshot_path.is_some()
+            || self.startup.benchmark_stress
+            || self.startup.export_png_path.is_some();
 
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
                 .expect("failed to create window"),
         );
+        win_pen::prepare_dark_window(&window);
 
         self.scale_factor = window.scale_factor();
         let inner = window.inner_size();
@@ -4656,6 +4834,8 @@ impl ApplicationHandler<AppEvent> for EtchApp {
             self.view = AppView::Gallery;
         } else if let Some(open_path) = self.startup.open_path.clone() {
             if let Err(err) = self.open_canvas_from_path(&open_path) {
+                self.gallery.refresh();
+                self.view = AppView::Gallery;
                 self.set_toast(err);
             }
         } else if is_transient_demo {
@@ -4700,14 +4880,14 @@ impl ApplicationHandler<AppEvent> for EtchApp {
             if let Some(last_folder) = lib_state.last_folder {
                 self.gallery.selected_folder = Some(last_folder);
             }
-            self.gallery.refresh();
 
             if self.startup.start_in_gallery {
+                self.gallery.refresh();
                 self.view = AppView::Gallery;
             } else if let Some(last_canvas) = lib_state.last_canvas
                 && self.open_canvas_from_path(&last_canvas).is_ok()
             {
-                // Restored last canvas + exact camera + background!
+                // Restored last canvas + exact camera + background directly; defer Gallery scan.
             } else {
                 // Find most recently updated canvas across folders, or create default General/Untitled.etch.
                 let mut most_recent: Option<(u64, PathBuf)> = None;
@@ -4720,13 +4900,29 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                         most_recent = Some((first.meta.modified_secs, first.path.clone()));
                     }
                 }
+                let mut open_err: Option<String> = None;
                 if let Some((_, path)) = most_recent {
-                    let _ = self.open_canvas_from_path(&path);
+                    if let Err(err) = self.open_canvas_from_path(&path) {
+                        open_err = Some(err);
+                    }
                 } else {
                     let default_folder = self.library_root.join("General");
-                    if let Ok(path) = create_new_canvas(&default_folder, "Untitled", self.canvas_bg)
-                    {
-                        let _ = self.open_canvas_from_path(&path);
+                    match create_new_canvas(&default_folder, "Untitled", self.canvas_bg) {
+                        Ok(path) => {
+                            if let Err(err) = self.open_canvas_from_path(&path) {
+                                open_err = Some(err);
+                            }
+                        }
+                        Err(err) => {
+                            open_err = Some(err);
+                        }
+                    }
+                }
+                if self.active_canvas_path.is_none() {
+                    self.gallery.refresh();
+                    self.view = AppView::Gallery;
+                    if let Some(err) = open_err {
+                        self.set_toast(format!("Could not open canvas: {err}"));
                     }
                 }
             }
@@ -4757,6 +4953,7 @@ impl ApplicationHandler<AppEvent> for EtchApp {
         }
         self.update_window_title();
         self.update_cursor_icon();
+        self.sync_touchpad_mode();
 
         // `--export-png <path>`: export clean high-res PNG of canvas and exit.
         if let Some(exp_path) = self.startup.export_png_path.clone() {
@@ -4777,6 +4974,21 @@ impl ApplicationHandler<AppEvent> for EtchApp {
             return;
         }
 
+        // Interactive reveal: present our dark intro frame onto the swapchain while the window
+        // is still hidden, then maximize and show it so Windows never flashes white.
+        if !headless {
+            self.startup_intro = Some(StartupIntro::new_pending());
+            self.draw_frame(None);
+            if let Some(window) = &self.window {
+                window.set_maximized(true);
+                window.set_visible(true);
+                window.focus_window();
+            }
+            if let Some(intro) = &mut self.startup_intro {
+                intro.mark_revealed();
+            }
+        }
+
         self.request_redraw();
     }
 
@@ -4786,6 +4998,44 @@ impl ApplicationHandler<AppEvent> for EtchApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if let Some(intro) = &mut self.startup_intro
+            && matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } | WindowEvent::KeyboardInput { .. }
+            )
+        {
+            intro.dismiss_early();
+        }
+        self.sync_touchpad_mode();
+
+        // In Touchscreen Pad mode, swallow Windows-synthesized mouse cursor moves and
+        // tap-clicks / right-clicks emitted by the touchpad while a raw finger is down (or
+        // within the brief post-lift grace window). Huion pen (`AppEvent::Pen`) and external
+        // mouse drags remain completely unaffected.
+        if self.canvas_accepts_touchpad_gestures()
+            && self.touchscreen_pad
+            && self
+                .raw_touchpad
+                .as_ref()
+                .is_some_and(|rt| rt.suppress_mouse_events())
+        {
+            let active_mouse_drag =
+                self.drag_action != DragAction::None && self.active_touch_id.is_none();
+            let swallow = match &event {
+                WindowEvent::CursorMoved { .. } => !active_mouse_drag,
+                WindowEvent::MouseInput { state, .. } => {
+                    !active_mouse_drag || *state == ElementState::Pressed
+                }
+                _ => false,
+            };
+            if swallow {
+                return;
+            }
+        }
+
         // Forward events to egui first so HUD clicks never leak to the canvas.
         // Never forward Space or Tab to egui when it isn't editing text, so egui cannot steal focus.
         let skip_egui_key = matches!(
@@ -4852,8 +5102,14 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                 self.scale_factor = scale_factor;
                 self.request_redraw();
             }
+            WindowEvent::Focused(true) => {
+                self.window_focused = true;
+                self.sync_touchpad_mode();
+            }
             WindowEvent::Focused(false) => {
                 // Never leave a half-drawn stroke, drag, stuck spring-pan, or touchpad gesture when alt-tabbing away.
+                self.window_focused = false;
+                self.sync_touchpad_mode();
                 self.end_primary_action(None, true);
                 self.reset_touchpad_gestures();
                 self.active_touch_id = None;
@@ -5255,6 +5511,9 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                             self.grid_enabled = !self.grid_enabled;
                             self.request_redraw();
                         }
+                        KeyCode::KeyT if !ctrl && pressed && !event.repeat => {
+                            self.apply_ui_action(UiAction::ToggleTouchscreenPad);
+                        }
                         KeyCode::KeyB if !ctrl && pressed && !event.repeat => {
                             self.apply_ui_action(UiAction::CycleCanvasBg);
                         }
@@ -5643,13 +5902,33 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                     let allow_zoom = !self.zoom_locked;
                     let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
                     // Pump Raw HID Precision Touchpad (works even while Huion pen hovers or draws!).
+                    let mut tp_actions = Vec::new();
                     if let Some(raw_tp) = &mut self.raw_touchpad {
-                        raw_tp.update(&mut self.camera, anchor, self.scale_factor, allow_zoom);
+                        let upd = raw_tp.update(&mut self.camera, anchor, self.scale_factor, allow_zoom);
+                        tp_actions = upd.actions;
+                    }
+                    for action in tp_actions {
+                        match action {
+                            TouchpadAction::Undo => {
+                                if self.undo_checked() {
+                                    self.set_toast("Undo");
+                                }
+                            }
+                            TouchpadAction::Redo => {
+                                if self.redo_checked() {
+                                    self.set_toast("Redo");
+                                }
+                            }
+                        }
                     }
                     // Pump Windows DirectManipulation fallback (touchscreen / non-HID touchpad).
                     if let Some(touchpad) = &mut self.touchpad {
                         touchpad.update(&mut self.camera, anchor, allow_zoom);
                     }
+                } else {
+                    // Discard any HID/DM touchpad snapshots accumulated while in Gallery or modals
+                    // so stale pan/pinch/tap gestures never replay when returning to Canvas.
+                    self.reset_touchpad_gestures();
                 }
 
                 let dt_ms = now.duration_since(self.last_frame_instant).as_secs_f64() * 1000.0;
@@ -6265,6 +6544,7 @@ fn resolve_key_code(event: &KeyEvent) -> Option<KeyCode> {
             "m" => Some(KeyCode::KeyM),
             "r" => Some(KeyCode::KeyR),
             "g" => Some(KeyCode::KeyG),
+            "t" => Some(KeyCode::KeyT),
             "b" => Some(KeyCode::KeyB),
             "v" => Some(KeyCode::KeyV),
             "x" => Some(KeyCode::KeyX),

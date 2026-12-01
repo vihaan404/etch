@@ -23,6 +23,7 @@ pub enum ToolIcon {
     Redo,
     Fit,
     Grid,
+    TouchPad,
     #[allow(dead_code)]
     CollapseLeft,
     #[allow(dead_code)]
@@ -245,6 +246,13 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: ToolIcon, color: Col
                     painter.circle_filled(Pos2::new(c.x + dx * step, c.y + dy * step), 1.2, color);
                 }
             }
+        }
+        ToolIcon::TouchPad => {
+            // Minimalist touchpad frame with a centered touch-ripple ring + fingertip dot
+            let pad = Rect::from_center_size(c, Vec2::new(s * 1.72, s * 1.32));
+            painter.rect_stroke(pad, 2.2, thin, egui::StrokeKind::Middle);
+            painter.circle_stroke(c, s * 0.36, thin);
+            painter.circle_filled(c, s * 0.14, color);
         }
         ToolIcon::CollapseLeft => {
             let pts = vec![

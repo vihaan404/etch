@@ -376,13 +376,37 @@ impl ImageGpuCache {
             existing.last_used_frame = self.frame_index;
             return;
         }
-        let mip_count = mip_level_count(data.width, data.height);
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let (upload_w, upload_h, downscaled_rgba): (u32, u32, Option<Vec<u8>>) =
+            if data.width > max_dim || data.height > max_dim {
+                let scale = (max_dim as f64 / data.width.max(data.height) as f64).min(1.0);
+                let dst_w = ((data.width as f64 * scale).round() as u32).clamp(1, max_dim);
+                let dst_h = ((data.height as f64 * scale).round() as u32).clamp(1, max_dim);
+                if let Some(src) =
+                    image::RgbaImage::from_raw(data.width, data.height, data.rgba.clone())
+                {
+                    let resized = image::imageops::resize(
+                        &src,
+                        dst_w,
+                        dst_h,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    (dst_w, dst_h, Some(resized.into_raw()))
+                } else {
+                    return;
+                }
+            } else {
+                (data.width, data.height, None)
+            };
+        let level0_rgba: &[u8] = downscaled_rgba.as_deref().unwrap_or(&data.rgba);
+
+        let mip_count = mip_level_count(upload_w, upload_h);
 
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("etch_pasted_image_tex"),
             size: wgpu::Extent3d {
-                width: data.width,
-                height: data.height,
+                width: upload_w,
+                height: upload_h,
                 depth_or_array_layers: 1,
             },
             mip_level_count: mip_count,
@@ -415,15 +439,15 @@ impl ImageGpuCache {
             );
         };
 
-        // Level 0: upload directly from &data.rgba without copying.
-        write_level(0, data.width, data.height, &data.rgba);
+        // Level 0: upload directly from &data.rgba (or the GPU-clamped downscale) without extra copying.
+        write_level(0, upload_w, upload_h, level0_rgba);
 
-        let mut cur_w = data.width;
-        let mut cur_h = data.height;
+        let mut cur_w = upload_w;
+        let mut cur_h = upload_h;
         let mut level = 1u32;
         let mut prev_owned: Option<Vec<u8>> = None;
         while cur_w > 1 || cur_h > 1 {
-            let src_slice = prev_owned.as_deref().unwrap_or(&data.rgba);
+            let src_slice = prev_owned.as_deref().unwrap_or(level0_rgba);
             let (next_w, next_h, next) = downsample_2x2(cur_w, cur_h, src_slice);
             write_level(level, next_w, next_h, &next);
             cur_w = next_w;
@@ -448,7 +472,7 @@ impl ImageGpuCache {
             ],
         });
 
-        let vram_bytes = texture_vram_bytes(data.width, data.height);
+        let vram_bytes = texture_vram_bytes(upload_w, upload_h);
         self.total_vram_bytes += vram_bytes;
         self.textures.insert(
             data.asset_id,

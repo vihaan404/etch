@@ -82,6 +82,7 @@ pub struct CompactPaletteView<'a> {
     pub is_pan_active: bool,
     pub grid_enabled: bool,
     pub zoom_locked: bool,
+    pub touchscreen_pad: bool,
     pub canvas_bg: CanvasBg,
     pub color_picker_open: bool,
     pub can_undo: bool,
@@ -170,12 +171,24 @@ pub fn show_compact_palette(
                 }
 
                 let bg_tip = format!("Canvas background: {} (B)", view.canvas_bg.label());
+                let tp_tip = if view.touchscreen_pad {
+                    "Touchscreen Pad ON (T · 1-finger pan, 2-finger pinch/tap Undo, 3-finger tap Redo)"
+                } else {
+                    "Touchscreen Pad OFF (T · turn touchpad into 1-finger iPad pan + tap gestures)"
+                };
                 let fs_tip = if view.is_fullscreen {
                     "Exit fullscreen (F11)"
                 } else {
                     "Borderless fullscreen (F11)"
                 };
                 let right_items = [
+                    SegSpec {
+                        content: SegContent::Icon(ToolIcon::TouchPad),
+                        active: view.touchscreen_pad,
+                        enabled: true,
+                        tooltip: tp_tip,
+                        action: UiAction::ToggleTouchscreenPad,
+                    },
                     SegSpec {
                         content: SegContent::Icon(ToolIcon::Grid),
                         active: view.grid_enabled,
@@ -210,7 +223,7 @@ pub fn show_compact_palette(
                     },
                 ];
                 if let Some(a) =
-                    draw_segmented_bar(ui, "top_right", 144.0, 28.0, 7.0, theme, &right_items)
+                    draw_segmented_bar(ui, "top_right", 180.0, 28.0, 7.0, theme, &right_items)
                 {
                     action = Some(a);
                 }

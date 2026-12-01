@@ -58,6 +58,15 @@ impl Aabb {
         }
     }
 
+    /// True when `self` and `other` overlap (including touching edges).
+    #[inline]
+    pub fn intersects(self, other: Aabb) -> bool {
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+    }
+
     /// True when `other` lies completely inside `self`.
     pub fn contains(&self, other: &Aabb) -> bool {
         other.min.x >= self.min.x
