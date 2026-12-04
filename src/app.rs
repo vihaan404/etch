@@ -2954,7 +2954,7 @@ impl EtchApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "1-8 Presets · C Colors · Tab Palette · Space/H Pan · V Select · A Lasso · S Multi-Lasso · E Eraser · Ctrl+G Group · Ctrl+F Ungroup · F Fit · G Grid · T TouchPad · F1 Hints · F3 Stats  ·  {coords}"
+                                "1-8 Presets · C Colors · \\ Palette · Space/H Pan · V Select · A Lasso · S Multi-Lasso · E Eraser · Ctrl+G Group · Ctrl+F Ungroup · F Fit · G Grid · T TouchPad · F1 Hints · F3 Stats  ·  {coords}"
                             ))
                             .font(FontId::monospace(11.0))
                             .color(Color32::from_rgb(105, 112, 126)),
@@ -3042,12 +3042,16 @@ impl EtchApp {
                     ActiveTool::Pen | ActiveTool::Highlighter => {
                         let p = *self.active_preset();
                         let [r, g, b, a] = p.color;
-                        let radius = (p.width_pt * 0.5).max(0.6);
+                        let radius = (p.width_pt * 0.5).max(if self.tool == ActiveTool::Pen {
+                            1.25
+                        } else {
+                            1.5
+                        });
                         if self.tool == ActiveTool::Pen {
                             painter.circle_filled(
                                 pos_pt,
                                 radius,
-                                Color32::from_rgba_unmultiplied(r, g, b, a.min(235)),
+                                Color32::from_rgba_unmultiplied(r, g, b, a.min(245)),
                             );
                         } else {
                             let hl_a = ((a as f32 / 255.0) * 96.0).round() as u8;
@@ -3062,13 +3066,42 @@ impl EtchApp {
                                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 190)),
                             );
                         }
-                        if self.drag_action != DragAction::Ink {
-                            // Faint locator ring so tiny nibs are easy to find without a screen.
-                            painter.circle_stroke(
-                                pos_pt,
-                                radius + 4.0,
-                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 248, 255, 60)),
-                            );
+                        // Dual-tone open crosshair (+) around the center ink dot so the cursor
+                        // stays unmistakable against any canvas background or existing ink.
+                        let inking = self.drag_action == DragAction::Ink;
+                        let gap = (radius + if inking { 2.5 } else { 3.0 }).max(if inking {
+                            4.0
+                        } else {
+                            4.5
+                        });
+                        let arm = if inking { 4.5 } else { 6.5 };
+                        let halo_pad = 0.8;
+                        let halo_stroke = Stroke::new(
+                            3.0,
+                            Color32::from_rgba_unmultiplied(0, 0, 0, if inking { 125 } else { 195 }),
+                        );
+                        let inner_stroke = Stroke::new(
+                            1.4,
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                if inking { 165 } else { 240 },
+                            ),
+                        );
+                        let dirs = [
+                            egui::vec2(1.0, 0.0),
+                            egui::vec2(-1.0, 0.0),
+                            egui::vec2(0.0, 1.0),
+                            egui::vec2(0.0, -1.0),
+                        ];
+                        for d in dirs {
+                            let halo_start = pos_pt + d * (gap - halo_pad);
+                            let halo_end = pos_pt + d * (gap + arm + halo_pad);
+                            painter.line_segment([halo_start, halo_end], halo_stroke);
+                            let start = pos_pt + d * gap;
+                            let end = pos_pt + d * (gap + arm);
+                            painter.line_segment([start, end], inner_stroke);
                         }
                     }
                     ActiveTool::Eraser => {
@@ -5230,6 +5263,10 @@ impl ApplicationHandler<AppEvent> for EtchApp {
 
                 let ctrl = self.modifiers.control_key();
                 let shift = self.modifiers.shift_key();
+                let alt = self.modifiers.alt_key();
+                if alt && pressed {
+                    return;
+                }
 
                 if let Some(code) = resolve_key_code(&event) {
                     match code {
@@ -5331,8 +5368,8 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                             self.ui.color_picker_open = !self.ui.color_picker_open;
                             self.request_redraw();
                         }
-                        // Tab: Collapse / expand Justin Sung compact palette
-                        KeyCode::Tab if !ctrl && pressed && !event.repeat => {
+                        // \: Collapse / expand Justin Sung compact palette
+                        KeyCode::Backslash if !ctrl && !alt && pressed && !event.repeat => {
                             self.ui.palette_collapsed = !self.ui.palette_collapsed;
                             self.request_redraw();
                         }
@@ -6549,6 +6586,7 @@ fn resolve_key_code(event: &KeyEvent) -> Option<KeyCode> {
             "v" => Some(KeyCode::KeyV),
             "x" => Some(KeyCode::KeyX),
             "z" => Some(KeyCode::KeyZ),
+            "\\" => Some(KeyCode::Backslash),
             _ => None,
         },
         _ => None,

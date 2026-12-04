@@ -313,7 +313,7 @@ pub fn show_compact_palette(
                 // Subtle Eye button to hide/show the Ahmni dock
                 let (eye_rect, eye_resp) =
                     ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
-                let eye_resp = eye_resp.on_hover_text("Hide / show dock (Tab)");
+                let eye_resp = eye_resp.on_hover_text("Hide / show dock (\\)");
                 let eye_fill = if !view.collapsed {
                     theme.bg
                 } else if eye_resp.hovered() {
