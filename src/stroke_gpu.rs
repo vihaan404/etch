@@ -104,6 +104,64 @@ pub fn merge_ranges_with_gap(ranges: &mut [Range<u32>], max_gap: u32, out: &mut 
     }
 }
 
+/// Punches sorted/unsorted `excluded` intervals out of sorted, disjoint `base` intervals.
+/// Used to hide strokes (during transform/eraser drags) directly from cached draw ranges
+/// without re-querying the R-tree or breaking merged ranges for untouched strokes.
+pub fn subtract_ranges(
+    base: &[Range<u32>],
+    excluded: &mut Vec<Range<u32>>,
+    out: &mut Vec<Range<u32>>,
+) {
+    out.clear();
+    if base.is_empty() {
+        return;
+    }
+    if excluded.is_empty() {
+        out.extend_from_slice(base);
+        return;
+    }
+    excluded.retain(|r| r.start < r.end);
+    if excluded.is_empty() {
+        out.extend_from_slice(base);
+        return;
+    }
+    excluded.sort_unstable_by_key(|r| r.start);
+    let mut w = 0usize;
+    for r in 1..excluded.len() {
+        if excluded[r].start <= excluded[w].end {
+            excluded[w].end = excluded[w].end.max(excluded[r].end);
+        } else {
+            w += 1;
+            excluded[w] = excluded[r].clone();
+        }
+    }
+    excluded.truncate(w + 1);
+
+    let mut ei = 0usize;
+    for b in base {
+        let mut cur_start = b.start;
+        let cur_end = b.end;
+        while ei < excluded.len() && excluded[ei].end <= cur_start {
+            ei += 1;
+        }
+        let mut j = ei;
+        while j < excluded.len() && excluded[j].start < cur_end {
+            let ex = &excluded[j];
+            if ex.start > cur_start {
+                out.push(cur_start..ex.start);
+            }
+            cur_start = cur_start.max(ex.end);
+            if cur_start >= cur_end {
+                break;
+            }
+            j += 1;
+        }
+        if cur_start < cur_end {
+            out.push(cur_start..cur_end);
+        }
+    }
+}
+
 pub struct InkBuffer {
     label: &'static str,
     cpu: Vec<GpuPoint>,
@@ -419,5 +477,21 @@ mod tests {
         let mut ranges = vec![50_000..50_040, 0..20, 100..150, 50_100..50_200, 100_000..100_500];
         coalesce_dirty_ranges(&mut ranges, 60_000);
         assert_eq!(ranges, vec![0..150, 50_000..50_200]);
+    }
+
+    #[test]
+    fn subtract_ranges_punches_hidden_strokes_out_of_merged_ranges() {
+        let base = vec![0..100, 200..250];
+        let mut out = Vec::new();
+
+        // Hidden stroke inside a MERGE_GAP bridge (e.g. segments 30..45) + adjacent hidden strokes (45..50).
+        let mut ex = vec![45..50, 30..45, 200..250];
+        subtract_ranges(&base, &mut ex, &mut out);
+        assert_eq!(out, vec![0..30, 50..100]);
+
+        // Hidden strokes at start and end boundaries.
+        let mut ex2 = vec![0..10, 90..120, 220..230];
+        subtract_ranges(&base, &mut ex2, &mut out);
+        assert_eq!(out, vec![10..90, 200..220, 230..250]);
     }
 }

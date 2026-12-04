@@ -156,6 +156,14 @@ pub struct StrokeBuilder {
     smoothed_pressure: f32,
     smoothed_speed_px: f64,
     last_time: Instant,
+    /// Cumulative raw sample arc-length (used to gate prefix freezing once start taper settles).
+    total_arc_len: f64,
+    /// Number of settled raw segments `[0..frozen_raw_end]` already subdivided into `frozen_pts`.
+    frozen_raw_end: usize,
+    /// Cumulative arc-length along `frozen_pts` (for exact start-taper placement).
+    frozen_arc_len: f64,
+    /// Cached smoothed + weight-interpolated prefix points (start-taper already applied).
+    frozen_pts: Vec<StrokePoint>,
     /// When true (Shift held while drawing), snaps the stroke to a crisp straight line.
     straight: bool,
 }
@@ -204,6 +212,10 @@ impl StrokeBuilder {
             smoothed_pressure: p,
             smoothed_speed_px: 0.0,
             last_time: Instant::now(),
+            total_arc_len: 0.0,
+            frozen_raw_end: 0,
+            frozen_arc_len: 0.0,
+            frozen_pts: Vec::new(),
             straight: false,
         }
     }
@@ -218,8 +230,21 @@ impl StrokeBuilder {
     }
 
     pub fn push_with_pressure(&mut self, raw: DVec2, raw_pressure: f32) {
+        self.push_with_pressure_dt(raw, raw_pressure, None);
+    }
+
+    /// Appends a raw pointer/pen sample with an optional hardware timestamp delta (`dt_secs`).
+    /// Falls back to wall-clock `Instant::now()` when `dt_override` is absent or invalid.
+    pub fn push_with_pressure_dt(
+        &mut self,
+        raw: DVec2,
+        raw_pressure: f32,
+        dt_override: Option<f64>,
+    ) {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_time).as_secs_f64();
+        let dt = dt_override
+            .filter(|&d| d.is_finite() && d > 0.0)
+            .unwrap_or_else(|| now.duration_since(self.last_time).as_secs_f64());
         let raw_step_px = raw.distance(self.raw_last) / self.px_world;
         if dt > 0.0004 && dt < 0.2 {
             let inst_speed = raw_step_px / dt;
@@ -236,17 +261,84 @@ impl StrokeBuilder {
         let follow = 1.0 - 0.85 * self.smoothing;
         self.filtered += (raw - self.filtered) * follow;
         let min_step = 0.75 * self.px_world;
-        if let Some(last) = self.samples.last()
-            && self.filtered.distance(*last) >= min_step
-        {
-            self.samples.push(self.filtered);
-            let w = if self.natural_ink {
-                natural_weight_multiplier(self.smoothed_pressure, self.smoothed_speed_px)
-            } else {
-                1.0
-            };
-            self.weights.push(w);
+        if let Some(last) = self.samples.last().copied() {
+            let dist = self.filtered.distance(last);
+            if dist >= min_step {
+                self.total_arc_len += dist;
+                self.samples.push(self.filtered);
+                let w = if self.natural_ink {
+                    natural_weight_multiplier(self.smoothed_pressure, self.smoothed_speed_px)
+                } else {
+                    1.0
+                };
+                self.weights.push(w);
+                self.advance_frozen_prefix();
+            }
         }
+    }
+
+    /// Incrementally subdivides settled Catmull-Rom segments into `frozen_pts` once the stroke is
+    /// long enough that the start taper (`5 * px_world`) has finalized and at least 4 trailing
+    /// samples remain mutable (preserving exact Catmull-Rom tangent continuity).
+    fn advance_frozen_prefix(&mut self) {
+        if self.total_arc_len < 25.0 * self.px_world || self.samples.len() < 6 {
+            return;
+        }
+        let target_end = self.samples.len() - 4;
+        if target_end <= self.frozen_raw_end {
+            return;
+        }
+        let step = 1.5 * self.px_world;
+        let start_len = 5.0 * self.px_world;
+        let n = self.samples.len();
+
+        if self.frozen_pts.is_empty() {
+            let mut w0 = if self.natural_ink { self.weights[0] } else { 1.0 };
+            if self.natural_ink {
+                w0 = (w0 * 0.85).clamp(0.50, 1.18);
+            }
+            self.frozen_pts.push(StrokePoint {
+                pos: self.samples[0],
+                pressure: w0,
+            });
+            self.frozen_arc_len = 0.0;
+        }
+
+        for i in self.frozen_raw_end..target_end {
+            let p1 = self.samples[i];
+            let p2 = self.samples[i + 1];
+            let p0 = if i == 0 { p1 * 2.0 - p2 } else { self.samples[i - 1] };
+            let p3 = if i + 2 < n { self.samples[i + 2] } else { p2 * 2.0 - p1 };
+            let w1 = self.weights[i];
+            let w2 = self.weights[i + 1];
+            let seg_len = p1.distance(p2);
+            let divisions = ((seg_len / step).ceil() as usize).clamp(1, 24);
+            for k in 1..=divisions {
+                let u = k as f64 / divisions as f64;
+                let pos = if k == divisions {
+                    p2
+                } else {
+                    catmull_rom_centripetal(p0, p1, p2, p3, u)
+                };
+                if let Some(prev) = self.frozen_pts.last() {
+                    self.frozen_arc_len += prev.pos.distance(pos);
+                }
+                let pressure = if self.natural_ink {
+                    let base_w = w1 + (w2 - w1) * u as f32;
+                    let mult = if self.frozen_arc_len < start_len {
+                        let t = (self.frozen_arc_len / start_len).clamp(0.0, 1.0) as f32;
+                        0.85 + 0.15 * t
+                    } else {
+                        1.0
+                    };
+                    (base_w * mult).clamp(0.50, 1.18)
+                } else {
+                    1.0
+                };
+                self.frozen_pts.push(StrokePoint { pos, pressure });
+            }
+        }
+        self.frozen_raw_end = target_end;
     }
 
     /// Stabilized samples plus a catch-up tail that lands exactly on the last raw pen position.
@@ -263,6 +355,8 @@ impl StrokeBuilder {
         (pts, wts)
     }
 
+    /// Fast O(tail) live preview for in-progress strokes: reuses `frozen_pts` and only subdivides
+    /// the bounded trailing window without running full-stroke RDP on every frame.
     pub fn preview(&self) -> Stroke {
         if self.straight {
             let start = self.samples[0];
@@ -274,23 +368,101 @@ impl StrokeBuilder {
             };
             return Stroke::from_positions(0, self.kind, self.color, self.width, &pts);
         }
+
+        if self.frozen_raw_end == 0 || self.frozen_pts.is_empty() {
+            let (raw_pts, raw_wts) = self.samples_with_tail();
+            let pts = smooth_polyline(&raw_pts, self.px_world);
+            if !self.natural_ink || pts.len() <= 1 {
+                return Stroke::from_positions(0, self.kind, self.color, self.width, &pts);
+            }
+            let mut stroke_pts = interpolate_weights_by_arclen(&raw_pts, &raw_wts, &pts);
+            apply_subtle_end_taper(&mut stroke_pts, self.px_world, self.smoothed_speed_px);
+            return Stroke::new(0, self.kind, self.color, self.width, stroke_pts);
+        }
+
+        // Build only the mutable trailing slice `[frozen_raw_end - 1 ..]` + catch-up raw tail.
+        let tail_base = self.frozen_raw_end - 1;
+        let mut tail_pts: Vec<DVec2> = self.samples[tail_base..].to_vec();
+        let mut tail_wts: Vec<f32> = self.weights[tail_base..].to_vec();
+        let last = *tail_pts.last().unwrap_or(&self.raw_last);
+        if last.distance(self.raw_last) > 0.5 * self.px_world {
+            tail_pts.push(self.raw_last);
+            tail_wts.push(*tail_wts.last().unwrap_or(&1.0));
+        }
+
+        let step = 1.5 * self.px_world;
+        let mut out = Vec::with_capacity(self.frozen_pts.len() + tail_pts.len() * 4);
+        out.extend_from_slice(&self.frozen_pts);
+
+        let tn = tail_pts.len();
+        // Segment 0 in `tail_pts` is `frozen_raw_end - 1 .. frozen_raw_end` (already in `frozen_pts`),
+        // so start subdividing from `i = 1` (which corresponds to `self.frozen_raw_end`).
+        for i in 1..tn - 1 {
+            let p1 = tail_pts[i];
+            let p2 = tail_pts[i + 1];
+            let p0 = tail_pts[i - 1];
+            let p3 = if i + 2 < tn {
+                tail_pts[i + 2]
+            } else {
+                p2 * 2.0 - p1
+            };
+            let w1 = tail_wts[i];
+            let w2 = tail_wts[i + 1];
+            let seg_len = p1.distance(p2);
+            let divisions = ((seg_len / step).ceil() as usize).clamp(1, 24);
+            for k in 1..=divisions {
+                let u = k as f64 / divisions as f64;
+                let pos = if k == divisions {
+                    p2
+                } else {
+                    catmull_rom_centripetal(p0, p1, p2, p3, u)
+                };
+                let pressure = if self.natural_ink {
+                    (w1 + (w2 - w1) * u as f32).clamp(0.50, 1.18)
+                } else {
+                    1.0
+                };
+                out.push(StrokePoint { pos, pressure });
+            }
+        }
+
+        if self.natural_ink && out.len() >= 3 {
+            // Apply end taper only over the trailing `end_len` window (walking backwards).
+            let flick_t = ((self.smoothed_speed_px - 150.0) / 900.0).clamp(0.0, 1.0);
+            let end_len = (7.0 + 6.0 * flick_t) * self.px_world;
+            let end_min = (0.76 - 0.16 * flick_t) as f32;
+            let mut rem = 0.0f64;
+            let last_idx = out.len() - 1;
+            out[last_idx].pressure = (out[last_idx].pressure * end_min).clamp(0.50, 1.18);
+            for i in (0..last_idx).rev() {
+                rem += out[i].pos.distance(out[i + 1].pos);
+                if rem >= end_len {
+                    break;
+                }
+                let t = (rem / end_len).clamp(0.0, 1.0) as f32;
+                let mult = end_min + (1.0 - end_min) * t;
+                out[i].pressure = (out[i].pressure * mult).clamp(0.50, 1.18);
+            }
+        }
+
+        Stroke::new(0, self.kind, self.color, self.width, out)
+    }
+
+    /// Runs full Catmull-Rom + RDP simplification once on pen-up for compact committed geometry.
+    pub fn finish(self, id: u64) -> Stroke {
+        if self.straight {
+            let mut stroke = self.preview();
+            stroke.id = id;
+            return stroke;
+        }
         let (raw_pts, raw_wts) = self.samples_with_tail();
         let pts = smooth_polyline(&raw_pts, self.px_world);
         if !self.natural_ink || pts.len() <= 1 {
-            return Stroke::from_positions(0, self.kind, self.color, self.width, &pts);
+            return Stroke::from_positions(id, self.kind, self.color, self.width, &pts);
         }
-
-        // Interpolate the natural weight profile smoothly along arc-length, then apply
-        // a subtle start & flick-end taper so handwriting ends cleanly like a fine nib.
         let mut stroke_pts = interpolate_weights_by_arclen(&raw_pts, &raw_wts, &pts);
         apply_subtle_end_taper(&mut stroke_pts, self.px_world, self.smoothed_speed_px);
-        Stroke::new(0, self.kind, self.color, self.width, stroke_pts)
-    }
-
-    pub fn finish(self, id: u64) -> Stroke {
-        let mut stroke = self.preview();
-        stroke.id = id;
-        stroke
+        Stroke::new(id, self.kind, self.color, self.width, stroke_pts)
     }
 }
 

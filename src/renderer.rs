@@ -12,7 +12,7 @@ use crate::camera::Camera;
 use crate::document::{DocChange, Document};
 use crate::images::{CanvasImage, ImageGpuCache, ImageVertex};
 use crate::ink::{Aabb, InkKind, Stroke};
-use crate::stroke_gpu::{InkBuffer, MERGE_GAP, merge_ranges_with_gap};
+use crate::stroke_gpu::{InkBuffer, MERGE_GAP, merge_ranges_with_gap, subtract_ranges};
 
 /// When the camera drifts this far (world units) from the GPU render origin, all ink buffers are
 /// re-encoded relative to a new origin so f32 vertex precision never degrades.
@@ -155,30 +155,23 @@ pub struct InkStats {
     pub cached_textures: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 struct CullCacheKey {
-    center_x: u64,
-    center_y: u64,
-    zoom: u64,
-    viewport_x: u64,
-    viewport_y: u64,
+    cached_view: Aabb,
+    cached_zoom: f64,
     doc_rev: u64,
     origin_x: u64,
     origin_y: u64,
 }
 
 impl CullCacheKey {
-    fn from_scene(cam: &Camera, doc_rev: u64, origin: DVec2) -> Self {
-        Self {
-            center_x: cam.center.x.to_bits(),
-            center_y: cam.center.y.to_bits(),
-            zoom: cam.zoom.to_bits(),
-            viewport_x: cam.viewport.x.to_bits(),
-            viewport_y: cam.viewport.y.to_bits(),
-            doc_rev,
-            origin_x: origin.x.to_bits(),
-            origin_y: origin.y.to_bits(),
-        }
+    fn matches(&self, view: &Aabb, zoom: f64, doc_rev: u64, origin: DVec2) -> bool {
+        self.doc_rev == doc_rev
+            && self.origin_x == origin.x.to_bits()
+            && self.origin_y == origin.y.to_bits()
+            && zoom >= self.cached_zoom * 0.65
+            && zoom <= self.cached_zoom * 1.55
+            && self.cached_view.contains(view)
     }
 }
 
@@ -822,7 +815,7 @@ impl Renderer {
         let view = Aabb::from_corners(cam.screen_to_world(DVec2::ZERO), cam.screen_to_world(cam.viewport))
             .expand(2.0 / cam.zoom);
         let doc_bounds = scene.doc.bounds();
-        let cull_key = CullCacheKey::from_scene(cam, scene.doc.revision(), self.render_origin);
+        let doc_rev = scene.doc.revision();
         let visible_strokes;
         if let Some(keep) = only_ids {
             // Direct selection export path: draw only the selected IDs without building a
@@ -848,56 +841,98 @@ impl Renderer {
         } else if doc_bounds.is_empty() {
             visible_strokes = 0;
             self.cull_cache_key = None;
-        } else if scene.hidden_ids.is_empty() && self.cull_cache_key == Some(cull_key) {
-            visible_strokes = self.cached_visible_strokes + scene.preview_strokes.len();
-            lists.pen.extend_from_slice(&self.cached_pen_ranges);
-            lists.highlight.extend_from_slice(&self.cached_hl_ranges);
-        } else if scene.hidden_ids.is_empty() && view.contains(&doc_bounds) {
-            // Whole map on screen: skip the query, draw each layer in one call.
-            visible_strokes = scene.doc.len() + scene.preview_strokes.len();
-            lists.pen.extend(self.ink_pen.full_range());
-            lists.highlight.extend(self.ink_highlight.full_range());
-            self.cached_pen_ranges.clear();
-            self.cached_pen_ranges.extend_from_slice(&lists.pen);
-            self.cached_hl_ranges.clear();
-            self.cached_hl_ranges.extend_from_slice(&lists.highlight);
-            self.cached_visible_strokes = scene.doc.len();
-            self.cull_cache_key = Some(cull_key);
         } else {
-            let mut ids = std::mem::take(&mut self.visible_scratch);
-            scene.doc.query_visible(view, &mut ids);
-            let mut count = 0usize;
-            self.pen_ranges_scratch.clear();
-            self.hl_ranges_scratch.clear();
-            for &id in &ids {
-                if scene.hidden_ids.contains(&id) {
-                    continue;
-                }
-                count += 1;
-                if let Some(r) = self.ink_pen.segment_range(id) {
-                    self.pen_ranges_scratch.push(r);
-                } else if let Some(r) = self.ink_highlight.segment_range(id) {
-                    self.hl_ranges_scratch.push(r);
+            // Reuse expanded-margin cull cache while camera stays inside the cached world rect
+            // and zoom stays within ~[0.65x, 1.55x] — including during eraser/transform drags!
+            let cache_hit = self
+                .cull_cache_key
+                .is_some_and(|k| k.matches(&view, cam.zoom, doc_rev, self.render_origin));
+            if !cache_hit {
+                if view.contains(&doc_bounds) {
+                    self.cached_pen_ranges.clear();
+                    self.cached_pen_ranges.extend(self.ink_pen.full_range());
+                    self.cached_hl_ranges.clear();
+                    self.cached_hl_ranges.extend(self.ink_highlight.full_range());
+                    self.cached_visible_strokes = scene.doc.len();
+                    self.cull_cache_key = Some(CullCacheKey {
+                        cached_view: Aabb {
+                            min: view.min.min(doc_bounds.min),
+                            max: view.max.max(doc_bounds.max),
+                        },
+                        cached_zoom: cam.zoom,
+                        doc_rev,
+                        origin_x: self.render_origin.x.to_bits(),
+                        origin_y: self.render_origin.y.to_bits(),
+                    });
+                } else {
+                    // Query a ~1.35x expanded world rect so smooth panning hits the cache across frames.
+                    let pad = (view.max - view.min) * 0.175;
+                    let expanded_view = Aabb {
+                        min: view.min - pad,
+                        max: view.max + pad,
+                    };
+                    let mut ids = std::mem::take(&mut self.visible_scratch);
+                    scene.doc.query_visible(expanded_view, &mut ids);
+                    self.pen_ranges_scratch.clear();
+                    self.hl_ranges_scratch.clear();
+                    for &id in &ids {
+                        if let Some(r) = self.ink_pen.segment_range(id) {
+                            self.pen_ranges_scratch.push(r);
+                        } else if let Some(r) = self.ink_highlight.segment_range(id) {
+                            self.hl_ranges_scratch.push(r);
+                        }
+                    }
+                    merge_ranges_with_gap(
+                        &mut self.pen_ranges_scratch,
+                        MERGE_GAP,
+                        &mut self.cached_pen_ranges,
+                    );
+                    merge_ranges_with_gap(
+                        &mut self.hl_ranges_scratch,
+                        MERGE_GAP,
+                        &mut self.cached_hl_ranges,
+                    );
+                    self.cached_visible_strokes = ids.len();
+                    self.visible_scratch = ids;
+                    self.cull_cache_key = Some(CullCacheKey {
+                        cached_view: expanded_view,
+                        cached_zoom: cam.zoom,
+                        doc_rev,
+                        origin_x: self.render_origin.x.to_bits(),
+                        origin_y: self.render_origin.y.to_bits(),
+                    });
                 }
             }
-            visible_strokes = count + scene.preview_strokes.len();
-            // When any strokes are hidden (active lasso transform or eraser drag), never bridge
-            // across non-adjacent GPU ranges or hidden strokes in the gap would still be drawn.
-            let merge_gap = if scene.hidden_ids.is_empty() {
-                MERGE_GAP
-            } else {
-                1
-            };
-            merge_ranges_with_gap(&mut self.pen_ranges_scratch, merge_gap, &mut lists.pen);
-            merge_ranges_with_gap(&mut self.hl_ranges_scratch, merge_gap, &mut lists.highlight);
-            self.visible_scratch = ids;
+
             if scene.hidden_ids.is_empty() {
-                self.cached_pen_ranges.clear();
-                self.cached_pen_ranges.extend_from_slice(&lists.pen);
-                self.cached_hl_ranges.clear();
-                self.cached_hl_ranges.extend_from_slice(&lists.highlight);
-                self.cached_visible_strokes = count;
-                self.cull_cache_key = Some(cull_key);
+                lists.pen.extend_from_slice(&self.cached_pen_ranges);
+                lists.highlight.extend_from_slice(&self.cached_hl_ranges);
+                visible_strokes = self.cached_visible_strokes + scene.preview_strokes.len();
+            } else {
+                // Punch exact hidden stroke segment ranges out of the cached draw intervals.
+                self.pen_ranges_scratch.clear();
+                self.hl_ranges_scratch.clear();
+                for &id in scene.hidden_ids {
+                    if let Some(r) = self.ink_pen.segment_range(id) {
+                        self.pen_ranges_scratch.push(r);
+                    } else if let Some(r) = self.ink_highlight.segment_range(id) {
+                        self.hl_ranges_scratch.push(r);
+                    }
+                }
+                subtract_ranges(
+                    &self.cached_pen_ranges,
+                    &mut self.pen_ranges_scratch,
+                    &mut lists.pen,
+                );
+                subtract_ranges(
+                    &self.cached_hl_ranges,
+                    &mut self.hl_ranges_scratch,
+                    &mut lists.highlight,
+                );
+                visible_strokes = self
+                    .cached_visible_strokes
+                    .saturating_sub(scene.hidden_ids.len())
+                    + scene.preview_strokes.len();
             }
         }
 

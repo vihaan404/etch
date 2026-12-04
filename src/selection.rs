@@ -591,6 +591,27 @@ fn rotate_vec(v: DVec2, angle: f64) -> DVec2 {
     DVec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos)
 }
 
+/// Precomputed 2D affine matrix `p' = [m00 m01; m10 m11] * p + (tx, ty)` for fast per-point transforms.
+#[derive(Debug, Clone, Copy)]
+struct Affine2D {
+    m00: f64,
+    m01: f64,
+    tx: f64,
+    m10: f64,
+    m11: f64,
+    ty: f64,
+}
+
+impl Affine2D {
+    #[inline]
+    fn apply(self, p: DVec2) -> DVec2 {
+        DVec2::new(
+            self.m00 * p.x + self.m01 * p.y + self.tx,
+            self.m10 * p.x + self.m11 * p.y + self.ty,
+        )
+    }
+}
+
 /// Live interactive transform drag (or debounced scroll-wheel transform) over the current selection.
 pub struct TransformSession {
     pub handle: TransformHandle,
@@ -608,6 +629,8 @@ pub struct TransformSession {
     pub transform: Transform2D,
     pub preview: Vec<Stroke>,
     pub preview_images: Vec<CanvasImage>,
+    preview_dirty: bool,
+    chunk_matrices_scratch: Vec<Affine2D>,
     pub hidden_ids: HashSet<u64>,
 }
 
@@ -713,6 +736,8 @@ impl TransformSession {
             transform: Transform2D::identity(pivot),
             preview,
             preview_images,
+            preview_dirty: false,
+            chunk_matrices_scratch: Vec::new(),
             hidden_ids,
         })
     }
@@ -865,14 +890,14 @@ impl TransformSession {
             TransformHandle::Wheel | TransformHandle::Slider => {}
         }
 
-        self.rebuild_preview();
+        self.preview_dirty = true;
     }
 
     /// Sets the live rotation angle (used by the Ahmni-style selection bar Rotate slider).
     pub fn set_angle(&mut self, angle_rad: f64) {
         self.transform.angle = angle_rad;
         self.last_wheel_op = WheelOp::Rotate;
-        self.rebuild_preview();
+        self.preview_dirty = true;
     }
 
     /// Sets the live uniform scale factor (used by the selection bar Scale slider).
@@ -881,7 +906,7 @@ impl TransformSession {
         self.transform.scale = DVec2::splat(s);
         self.transform.scale_width = true;
         self.last_wheel_op = WheelOp::Scale;
-        self.rebuild_preview();
+        self.preview_dirty = true;
     }
 
     /// Sets horizontal or vertical mirror flip (per-chunk in `Local` mode, whole group otherwise).
@@ -892,7 +917,7 @@ impl TransformSession {
             DVec2::new(1.0, -1.0)
         };
         self.transform.scale_width = false;
-        self.rebuild_preview();
+        self.preview_dirty = true;
     }
 
     /// Scroll-wheel uniform scale around selection center (scales stroke widths cleanly).
@@ -901,65 +926,91 @@ impl TransformSession {
         self.transform.scale = DVec2::splat(next);
         self.transform.scale_width = true;
         self.last_wheel_op = WheelOp::Scale;
-        self.rebuild_preview();
+        self.preview_dirty = true;
     }
 
     /// `Shift + Scroll` rotation (or upright Orbit in Multi-Lasso Orbit mode).
     pub fn apply_wheel_rotate(&mut self, delta_rad: f64) {
         self.transform.angle += delta_rad;
         self.last_wheel_op = WheelOp::Rotate;
-        self.rebuild_preview();
+        self.preview_dirty = true;
     }
 
     /// `Alt + Scroll` multi-chunk Spread / Condense (moves chunks apart/closer without scaling handwriting).
     pub fn apply_wheel_spread(&mut self, factor: f64) {
         self.spread = (self.spread * factor).clamp(MIN_SPREAD, MAX_SPREAD);
         self.last_wheel_op = WheelOp::Spread;
-        self.rebuild_preview();
+        self.preview_dirty = true;
+    }
+
+    #[inline]
+    fn chunk_affine(&self, chunk_idx: usize, sin: f64, cos: f64) -> Affine2D {
+        let t = &self.transform;
+        let sx = t.scale.x;
+        let sy = t.scale.y;
+        if self.is_local_active() {
+            let c = self.chunk_centers[chunk_idx];
+            let c_new = c + (c - t.pivot) * (self.spread - 1.0) + t.translation;
+            let m00 = cos * sx;
+            let m01 = -sin * sy;
+            let m10 = sin * sx;
+            let m11 = cos * sy;
+            Affine2D {
+                m00,
+                m01,
+                tx: c_new.x - (m00 * c.x + m01 * c.y),
+                m10,
+                m11,
+                ty: c_new.y - (m10 * c.x + m11 * c.y),
+            }
+        } else if self.is_orbit_active() {
+            let c = self.chunk_centers[chunk_idx];
+            let d = (c - t.pivot) * (t.scale * self.spread);
+            let rot_d = DVec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
+            let c_new = t.pivot + rot_d + t.translation;
+            Affine2D {
+                m00: sx,
+                m01: 0.0,
+                tx: c_new.x - sx * c.x,
+                m10: 0.0,
+                m11: sy,
+                ty: c_new.y - sy * c.y,
+            }
+        } else {
+            let shift = if self.chunk_centers.len() >= 2 && (self.spread - 1.0).abs() > 1e-9 {
+                (self.chunk_centers[chunk_idx] - t.pivot) * (self.spread - 1.0)
+            } else {
+                DVec2::ZERO
+            };
+            let o = t.pivot - shift;
+            let dest = t.pivot + t.translation;
+            let m00 = cos * sx;
+            let m01 = -sin * sy;
+            let m10 = sin * sx;
+            let m11 = cos * sy;
+            Affine2D {
+                m00,
+                m01,
+                tx: dest.x - (m00 * o.x + m01 * o.y),
+                m10,
+                m11,
+                ty: dest.y - (m10 * o.x + m11 * o.y),
+            }
+        }
     }
 
     #[inline]
     fn apply_point_for_chunk(&self, chunk_idx: usize, p: DVec2) -> DVec2 {
-        let t = &self.transform;
-        if self.is_local_active() {
-            let c = self.chunk_centers[chunk_idx];
-            let c_new = c + (c - t.pivot) * (self.spread - 1.0) + t.translation;
-            let local = rotate_vec((p - c) * t.scale, t.angle);
-            c_new + local
-        } else if self.is_orbit_active() {
-            let c = self.chunk_centers[chunk_idx];
-            let d = (c - t.pivot) * (t.scale * self.spread);
-            let c_new = t.pivot + rotate_vec(d, t.angle) + t.translation;
-            let local = (p - c) * t.scale;
-            c_new + local
-        } else if self.chunk_centers.len() >= 2 && (self.spread - 1.0).abs() > 1e-9 {
-            let c = self.chunk_centers[chunk_idx];
-            let shift = (c - t.pivot) * (self.spread - 1.0);
-            t.apply_point(p + shift)
+        let (sin, cos) = if self.transform.angle.abs() < 1e-12 {
+            (0.0, 1.0)
         } else {
-            t.apply_point(p)
-        }
-    }
-
-    fn apply_stroke_for_chunk(&self, stroke: &Stroke, chunk_idx: usize) -> Stroke {
-        let width = if self.transform.scale_width {
-            (stroke.width * self.transform.scale.x.abs()).max(0.2)
-        } else {
-            stroke.width
+            self.transform.angle.sin_cos()
         };
-        let points: Vec<StrokePoint> = stroke
-            .points
-            .iter()
-            .map(|pt| StrokePoint {
-                pos: self.apply_point_for_chunk(chunk_idx, pt.pos),
-                pressure: pt.pressure,
-            })
-            .collect();
-        Stroke::new(stroke.id, stroke.kind, stroke.color, width, points)
+        self.chunk_affine(chunk_idx, sin, cos).apply(p)
     }
 
-    fn apply_image_for_chunk(&self, img: &CanvasImage, chunk_idx: usize) -> CanvasImage {
-        let new_center = self.apply_point_for_chunk(chunk_idx, img.center);
+    fn apply_image_for_chunk(&self, img: &CanvasImage, mat: Affine2D) -> CanvasImage {
+        let new_center = mat.apply(img.center);
         let (half_u, half_v) = if self.is_orbit_active() {
             (
                 img.half_u * self.transform.scale,
@@ -967,22 +1018,112 @@ impl TransformSession {
             )
         } else {
             (
-                self.transform.apply_vector(img.half_u),
-                self.transform.apply_vector(img.half_v),
+                DVec2::new(
+                    mat.m00 * img.half_u.x + mat.m01 * img.half_u.y,
+                    mat.m10 * img.half_u.x + mat.m11 * img.half_u.y,
+                ),
+                DVec2::new(
+                    mat.m00 * img.half_v.x + mat.m01 * img.half_v.y,
+                    mat.m10 * img.half_v.x + mat.m11 * img.half_v.y,
+                ),
             )
         };
         CanvasImage::new(img.id, img.data.clone(), new_center, half_u, half_v)
     }
 
-    fn rebuild_preview(&mut self) {
-        self.preview.clear();
-        for (s, ci) in &self.orig_strokes {
-            self.preview.push(self.apply_stroke_for_chunk(s, *ci));
+    /// Materializes `preview` and `preview_images` at most once per frame (and on `commit()`).
+    pub fn ensure_preview(&mut self) {
+        if !self.preview_dirty {
+            return;
         }
+        self.preview_dirty = false;
+        self.rebuild_preview();
+    }
+
+    fn rebuild_preview(&mut self) {
+        let (sin, cos) = if self.transform.angle.abs() < 1e-12 {
+            (0.0, 1.0)
+        } else {
+            self.transform.angle.sin_cos()
+        };
+        self.chunk_matrices_scratch.clear();
+        for ci in 0..self.chunk_centers.len() {
+            self.chunk_matrices_scratch
+                .push(self.chunk_affine(ci, sin, cos));
+        }
+
+        let scale_width = self.transform.scale_width;
+        let width_scale = self.transform.scale.x.abs();
+        let reuse_strokes = self.preview.len() == self.orig_strokes.len();
+        if !reuse_strokes {
+            self.preview.clear();
+            self.preview.reserve(self.orig_strokes.len());
+        }
+
+        for (i, (orig, ci)) in self.orig_strokes.iter().enumerate() {
+            let mat = self.chunk_matrices_scratch[*ci];
+            let width = if scale_width {
+                (orig.width * width_scale).max(0.2)
+            } else {
+                orig.width
+            };
+            let radius = width * 0.5;
+            if reuse_strokes {
+                let dst = &mut self.preview[i];
+                dst.width = width;
+                let mut bounds = Aabb::EMPTY;
+                if let Some(dst_pts) = Arc::get_mut(&mut dst.points)
+                    && dst_pts.len() == orig.points.len()
+                {
+                    for (dst_pt, src_pt) in dst_pts.iter_mut().zip(orig.points.iter()) {
+                        let pos = mat.apply(src_pt.pos);
+                        dst_pt.pos = pos;
+                        dst_pt.pressure = src_pt.pressure;
+                        bounds.include(pos);
+                    }
+                    dst.bounds = if bounds.is_empty() {
+                        Aabb::EMPTY
+                    } else {
+                        bounds.expand(radius)
+                    };
+                } else {
+                    let points: Vec<StrokePoint> = orig
+                        .points
+                        .iter()
+                        .map(|pt| {
+                            let pos = mat.apply(pt.pos);
+                            bounds.include(pos);
+                            StrokePoint {
+                                pos,
+                                pressure: pt.pressure,
+                            }
+                        })
+                        .collect();
+                    dst.points = points.into();
+                    dst.bounds = if bounds.is_empty() {
+                        Aabb::EMPTY
+                    } else {
+                        bounds.expand(radius)
+                    };
+                }
+            } else {
+                let points: Vec<StrokePoint> = orig
+                    .points
+                    .iter()
+                    .map(|pt| StrokePoint {
+                        pos: mat.apply(pt.pos),
+                        pressure: pt.pressure,
+                    })
+                    .collect();
+                self.preview
+                    .push(Stroke::new(orig.id, orig.kind, orig.color, width, points));
+            }
+        }
+
         self.preview_images.clear();
         for (img, ci) in &self.orig_images {
-            self.preview_images
-                .push(self.apply_image_for_chunk(img, *ci));
+            let mat = self.chunk_matrices_scratch[*ci];
+            self.preview_images.push(self.apply_image_for_chunk(img, mat));
         }
     }
 
@@ -1044,10 +1185,11 @@ impl TransformSession {
 
     /// Commits the transformed strokes and images to `doc` as a single undoable step.
     /// Returns `true` if any change was committed.
-    pub fn commit(self, doc: &mut Document) -> bool {
+    pub fn commit(mut self, doc: &mut Document) -> bool {
         if self.is_noop() {
             return false;
         }
+        self.ensure_preview();
         let stroke_ids: Vec<u64> = self.orig_strokes.iter().map(|(s, _)| s.id).collect();
         let image_ids: Vec<u64> = self.orig_images.iter().map(|(img, _)| img.id).collect();
         if image_ids.is_empty() {

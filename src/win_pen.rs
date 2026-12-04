@@ -40,6 +40,8 @@ pub struct PenEvent {
     pub pressure: f32,
     /// True if the pen's secondary (barrel) button is held.
     pub barrel: bool,
+    /// Hardware QPC delta in seconds from the previous pen packet (falls back to wall-clock if None).
+    pub dt_secs: Option<f64>,
 }
 
 #[cfg(not(windows))]
@@ -55,11 +57,13 @@ pub use imp::{install, prepare_dark_window};
 mod imp {
     use std::mem::MaybeUninit;
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BLACK_BRUSH, GetStockObject, InvalidateRect, ScreenToClient,
     };
+    use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
     use windows_sys::Win32::UI::Input::Pointer::{
         GetPointerDeviceRects, GetPointerInfo, GetPointerPenInfo, GetPointerPenInfoHistory,
         POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
@@ -83,10 +87,27 @@ mod imp {
     struct HookState {
         orig_proc: WNDPROC,
         proxy: EventLoopProxy<AppEvent>,
+        qpc_freq: f64,
+        last_pen_qpc: AtomicU64,
     }
 
     // Etch has a single main window; OnceLock gives lock-free reads inside WndProc.
     static HOOK: OnceLock<HookState> = OnceLock::new();
+
+    fn qpc_dt_secs(state: &HookState, perf_count: u64, reset: bool) -> Option<f64> {
+        if perf_count == 0 || state.qpc_freq <= 0.0 {
+            if reset {
+                state.last_pen_qpc.store(0, Ordering::Relaxed);
+            }
+            return None;
+        }
+        let prev = state.last_pen_qpc.swap(perf_count, Ordering::Relaxed);
+        if reset || prev == 0 || perf_count <= prev {
+            return None;
+        }
+        let dt = (perf_count - prev) as f64 / state.qpc_freq;
+        (dt.is_finite() && dt > 0.0 && dt < 0.5).then_some(dt)
+    }
 
     /// Sets the window class background brush to pure black (`BLACK_BRUSH`) so Windows
     /// never paints a white flash during startup reveal, maximize, or rapid resize.
@@ -116,10 +137,21 @@ mod imp {
         let hwnd = win32.hwnd.get() as HWND;
 
         unsafe {
+            let mut freq: i64 = 0;
+            let qpc_freq = if QueryPerformanceFrequency(&mut freq) != 0 && freq > 0 {
+                freq as f64
+            } else {
+                0.0
+            };
             let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, pen_wndproc as *const () as isize);
             if prev != 0 {
                 let orig_proc: WNDPROC = std::mem::transmute(prev);
-                let _ = HOOK.set(HookState { orig_proc, proxy });
+                let _ = HOOK.set(HookState {
+                    orig_proc,
+                    proxy,
+                    qpc_freq,
+                    last_pen_qpc: AtomicU64::new(0),
+                });
             }
         }
     }
@@ -184,7 +216,7 @@ mod imp {
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
-        proxy: &EventLoopProxy<AppEvent>,
+        state: &HookState,
     ) -> bool {
         let pointer_id = (wparam & 0xFFFF) as u32;
         let mut info = MaybeUninit::<POINTER_INFO>::uninit();
@@ -197,7 +229,7 @@ mod imp {
         }
         crate::raw_touchpad::notify_pen_activity();
 
-        // Try to pull the full coalesced 200-300Hz history for this frame.
+        // Try to pull the full coalesced 200-300Hz history for this frame in a single wakeup.
         let mut count: u32 = 0;
         let has_history =
             unsafe { GetPointerPenInfoHistory(pointer_id, &mut count, std::ptr::null_mut()) } != 0
@@ -215,26 +247,39 @@ mod imp {
                 && count > 0
             {
                 let entries = &history[..count as usize];
+                let mut batch = Vec::with_capacity(entries.len());
                 // History is returned newest-first; replay oldest-first.
                 for (idx, raw) in entries.iter().rev().enumerate() {
                     let pen = unsafe { raw.assume_init() };
                     let is_latest = idx + 1 == entries.len();
                     if let Some((x, y)) = pointer_to_client(hwnd, &pen.pointerInfo) {
                         let flags = pen.pointerInfo.pointerFlags;
+                        let phase = classify_phase(msg, flags, is_latest);
                         let pressure = if pen.pressure > 0 {
                             (pen.pressure as f32 / 1024.0).clamp(0.0, 1.0)
                         } else {
                             1.0
                         };
-                        let _ = proxy.send_event(AppEvent::Pen(PenEvent {
+                        let dt_secs = qpc_dt_secs(
+                            state,
+                            pen.pointerInfo.PerformanceCount,
+                            phase == PenPhase::Down,
+                        );
+                        batch.push(PenEvent {
                             id: pointer_id,
-                            phase: classify_phase(msg, flags, is_latest),
+                            phase,
                             x,
                             y,
                             pressure,
                             barrel: (flags & POINTER_FLAG_SECONDBUTTON) != 0,
-                        }));
+                            dt_secs,
+                        });
                     }
+                }
+                if batch.len() == 1 {
+                    let _ = state.proxy.send_event(AppEvent::Pen(batch[0]));
+                } else if !batch.is_empty() {
+                    let _ = state.proxy.send_event(AppEvent::PenBatch(batch));
                 }
                 return true;
             }
@@ -256,13 +301,16 @@ mod imp {
 
         if let Some((x, y)) = pointer_to_client(hwnd, &pinfo) {
             let flags = pinfo.pointerFlags;
-            let _ = proxy.send_event(AppEvent::Pen(PenEvent {
+            let phase = classify_phase(msg, flags, true);
+            let dt_secs = qpc_dt_secs(state, pinfo.PerformanceCount, phase == PenPhase::Down);
+            let _ = state.proxy.send_event(AppEvent::Pen(PenEvent {
                 id: pointer_id,
-                phase: classify_phase(msg, flags, true),
+                phase,
                 x,
                 y,
                 pressure,
                 barrel: (flags & POINTER_FLAG_SECONDBUTTON) != 0,
+                dt_secs,
             }));
         }
         true
@@ -290,9 +338,7 @@ mod imp {
         match msg {
             WM_INPUT => {
                 if crate::raw_touchpad::on_wm_input(lparam) {
-                    unsafe {
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
+                    let _ = state.proxy.send_event(AppEvent::TouchpadInput);
                 }
                 // Fall through so DefWindowProc cleans up WM_INPUT properly.
             }
@@ -300,7 +346,7 @@ mod imp {
                 crate::raw_touchpad::pin_cursor_if_touchpad_active();
             }
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
-                if handle_pen_message(hwnd, msg, wparam, &state.proxy) {
+                if handle_pen_message(hwnd, msg, wparam, state) {
                     return 0;
                 }
             }

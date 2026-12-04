@@ -63,6 +63,8 @@ type ActiveTool = ActiveToolKind;
 #[derive(Debug)]
 pub enum AppEvent {
     Pen(PenEvent),
+    PenBatch(Vec<PenEvent>),
+    TouchpadInput,
     SaveCompleted,
     GalleryScanCompleted,
 }
@@ -72,6 +74,46 @@ struct TelemetrySample {
     sampled_at: Option<Instant>,
     rss_bytes: u64,
     doc_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HoverSelectKey {
+    cursor_x: u64,
+    cursor_y: u64,
+    cam_x: u64,
+    cam_y: u64,
+    cam_zoom: u64,
+    scale_factor: u64,
+    doc_rev: u64,
+    tool: ActiveTool,
+    drag_action: DragAction,
+    pointer_over_ui: bool,
+}
+
+#[derive(Default)]
+struct HoverSelectCache {
+    key: Option<HoverSelectKey>,
+    result: Option<(Vec<u64>, bool, Aabb)>,
+}
+
+#[derive(Default)]
+struct SelectionGroupCache {
+    doc_rev: u64,
+    ids_hash: u64,
+    ids_len: usize,
+    chunk_count: usize,
+    valid: bool,
+    info: crate::document::SelectionGroupInfo,
+    chunk_is_single_group: Vec<bool>,
+}
+
+fn hash_u64_slice(ids: &[u64]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &id in ids {
+        h ^= id;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// Command-line options used for automated verification and stress testing.
@@ -528,6 +570,8 @@ pub struct EtchApp {
     eraser_width_pt: f32,
     eraser: Option<EraserSession>,
     empty_hidden: HashSet<u64>,
+    hover_select_cache: std::cell::RefCell<HoverSelectCache>,
+    selection_group_cache: std::cell::RefCell<SelectionGroupCache>,
 
     // Quick shapes & pasted images state (M3)
     shape_kind: ShapeKind,
@@ -550,6 +594,7 @@ pub struct EtchApp {
     canvas_bg: CanvasBg,
     natural_ink: bool,
     last_pen_pressure: f32,
+    last_pen_dt_secs: Option<f64>,
     should_close: bool,
     show_hints: bool,
     show_telemetry: bool,
@@ -678,6 +723,8 @@ impl EtchApp {
             eraser_width_pt: 18.0,
             eraser: None,
             empty_hidden: HashSet::new(),
+            hover_select_cache: std::cell::RefCell::new(HoverSelectCache::default()),
+            selection_group_cache: std::cell::RefCell::new(SelectionGroupCache::default()),
             shape_kind: ShapeKind::Box,
             shape_builder: None,
             hovered_file_drop: false,
@@ -696,6 +743,7 @@ impl EtchApp {
             canvas_bg: CanvasBg::PitchBlack,
             natural_ink: true,
             last_pen_pressure: 0.5,
+            last_pen_dt_secs: None,
             should_close: false,
             show_hints: false,
             show_telemetry: startup.show_telemetry,
@@ -939,8 +987,9 @@ impl EtchApp {
         )
     }
 
-    /// Returns the world-space object/group under the cursor in Basic Select mode (for cursor icon & hover outline).
-    fn hovered_select_unit(&self) -> Option<(Vec<u64>, bool)> {
+    /// Returns `(member_ids, is_grouped, world_bounds)` for the object/group under the cursor
+    /// in Basic Select mode, cached by full `(cursor, camera, scale, doc_rev, tool, drag, over_ui)`.
+    fn hovered_select_unit(&self) -> Option<(Vec<u64>, bool, Aabb)> {
         if self.tool != ActiveTool::Select
             || self.drag_action != DragAction::None
             || self.is_pan_active()
@@ -950,12 +999,80 @@ impl EtchApp {
             return None;
         }
         let cursor = self.cursor_pos?;
+        let key = HoverSelectKey {
+            cursor_x: cursor.x.to_bits(),
+            cursor_y: cursor.y.to_bits(),
+            cam_x: self.camera.center.x.to_bits(),
+            cam_y: self.camera.center.y.to_bits(),
+            cam_zoom: self.camera.zoom.to_bits(),
+            scale_factor: self.scale_factor.to_bits(),
+            doc_rev: self.doc.revision(),
+            tool: self.tool,
+            drag_action: self.drag_action,
+            pointer_over_ui: self.pointer_over_ui,
+        };
+        {
+            let cache = self.hover_select_cache.borrow();
+            if cache.key == Some(key) {
+                return cache.result.clone();
+            }
+        }
+
         let world = self.camera.screen_to_world(cursor);
         let hit_r = 10.0 * self.scale_factor / self.camera.zoom;
-        let id = select_at_point(&self.doc, world, hit_r)?;
-        let is_grouped = self.doc.outermost_group_of(id).is_some();
-        let unit = self.doc.expand_ids_with_groups(vec![id]);
-        Some((unit, is_grouped))
+        let result = select_at_point(&self.doc, world, hit_r).map(|id| {
+            let is_grouped = self.doc.outermost_group_of(id).is_some();
+            let unit = self.doc.expand_ids_with_groups(vec![id]);
+            let mut hb = Aabb::EMPTY;
+            for &uid in &unit {
+                if let Some(s) = self.doc.stroke(uid) {
+                    hb.include(s.bounds.min);
+                    hb.include(s.bounds.max);
+                } else if let Some(img) = self.doc.image(uid) {
+                    hb.include(img.bounds.min);
+                    hb.include(img.bounds.max);
+                }
+            }
+            (unit, is_grouped, hb)
+        });
+        let mut cache = self.hover_select_cache.borrow_mut();
+        cache.key = Some(key);
+        cache.result = result.clone();
+        result
+    }
+
+    fn cached_selection_group_summary(&self) -> (crate::document::SelectionGroupInfo, Vec<bool>) {
+        let doc_rev = self.doc.revision();
+        let ids_len = self.selection.ids.len();
+        let ids_hash = hash_u64_slice(&self.selection.ids);
+        let chunk_count = self.selection.chunks.len();
+        {
+            let cache = self.selection_group_cache.borrow();
+            if cache.valid
+                && cache.doc_rev == doc_rev
+                && cache.ids_len == ids_len
+                && cache.ids_hash == ids_hash
+                && cache.chunk_count == chunk_count
+            {
+                return (cache.info, cache.chunk_is_single_group.clone());
+            }
+        }
+        let info = self.doc.selection_group_info(&self.selection.ids);
+        let chunk_flags: Vec<bool> = self
+            .selection
+            .chunks
+            .iter()
+            .map(|c| self.doc.selection_group_info(&c.ids).is_single_group)
+            .collect();
+        let mut cache = self.selection_group_cache.borrow_mut();
+        cache.doc_rev = doc_rev;
+        cache.ids_len = ids_len;
+        cache.ids_hash = ids_hash;
+        cache.chunk_count = chunk_count;
+        cache.valid = true;
+        cache.info = info;
+        cache.chunk_is_single_group = chunk_flags.clone();
+        (info, chunk_flags)
     }
 
     /// True when our custom reticle replaces the OS cursor (pen, highlighter, eraser over canvas).
@@ -1445,7 +1562,11 @@ impl EtchApp {
                 let shift = self.modifiers.shift_key();
                 if let Some(builder) = &mut self.builder {
                     builder.set_straight(shift);
-                    builder.push_with_pressure(world, self.last_pen_pressure);
+                    builder.push_with_pressure_dt(
+                        world,
+                        self.last_pen_pressure,
+                        self.last_pen_dt_secs.take(),
+                    );
                 }
             }
             DragAction::Shape => {
@@ -3278,39 +3399,28 @@ impl EtchApp {
             }
         }
 
-        // 1b. Subtle hover highlight in Basic Select cursor over unselected objects/groups
+        // 1b. Subtle hover highlight in Basic Select cursor over unselected objects/groups (cached).
         if self.tool == ActiveTool::Select
             && self.drag_action == DragAction::None
             && self.hovered_transform_handle().is_none()
-            && let Some((hover_ids, is_grouped)) = self.hovered_select_unit()
+            && let Some((hover_ids, is_grouped, hb)) = self.hovered_select_unit()
         {
-            let already_selected = hover_ids
-                .iter()
-                .all(|id| self.selection.ids.binary_search(id).is_ok());
-            if !already_selected {
-                let mut hb = Aabb::EMPTY;
-                for &id in &hover_ids {
-                    if let Some(s) = self.doc.stroke(id) {
-                        hb.include(s.bounds.min);
-                        hb.include(s.bounds.max);
-                    } else if let Some(img) = self.doc.image(id) {
-                        hb.include(img.bounds.min);
-                        hb.include(img.bounds.max);
-                    }
-                }
-                if !hb.is_empty() {
-                    let (hmin, hmax) = padded_screen_rect(hb, &self.camera, self.scale_factor);
-                    let hrect = Rect::from_min_max(
-                        Pos2::new(hmin.x as f32 / sf, hmin.y as f32 / sf),
-                        Pos2::new(hmax.x as f32 / sf, hmax.y as f32 / sf),
-                    );
-                    let hcol = if is_grouped {
-                        Color32::from_rgba_unmultiplied(167, 139, 250, 155)
-                    } else {
-                        Color32::from_rgba_unmultiplied(148, 210, 252, 125)
-                    };
-                    painter.rect_stroke(hrect, 2.5, Stroke::new(1.1, hcol), egui::StrokeKind::Middle);
-                }
+            let already_selected = !hover_ids.is_empty()
+                && hover_ids
+                    .iter()
+                    .all(|id| self.selection.ids.binary_search(id).is_ok());
+            if !already_selected && !hb.is_empty() {
+                let (hmin, hmax) = padded_screen_rect(hb, &self.camera, self.scale_factor);
+                let hrect = Rect::from_min_max(
+                    Pos2::new(hmin.x as f32 / sf, hmin.y as f32 / sf),
+                    Pos2::new(hmax.x as f32 / sf, hmax.y as f32 / sf),
+                );
+                let hcol = if is_grouped {
+                    Color32::from_rgba_unmultiplied(167, 139, 250, 155)
+                } else {
+                    Color32::from_rgba_unmultiplied(148, 210, 252, 125)
+                };
+                painter.rect_stroke(hrect, 2.5, Stroke::new(1.1, hcol), egui::StrokeKind::Middle);
             }
         }
 
@@ -3505,7 +3615,7 @@ impl EtchApp {
         let mid_y = rect.center().y;
         let is_multi = self.selection.is_multi();
         let multi_ui = self.multi_lasso || is_multi;
-        let group_info = self.doc.selection_group_info(&self.selection.ids);
+        let (group_info, chunk_is_single_group) = self.cached_selection_group_summary();
         let group_violet = Color32::from_rgb(167, 139, 250);
         let box_accent = if group_info.is_single_group {
             group_violet
@@ -3521,11 +3631,11 @@ impl EtchApp {
                 } else {
                     14
                 };
-                for chunk in &self.selection.chunks {
+                for (ci, chunk) in self.selection.chunks.iter().enumerate() {
                     if chunk.bounds.is_empty() {
                         continue;
                     }
-                    let chunk_grouped = self.doc.selection_group_info(&chunk.ids).is_single_group;
+                    let chunk_grouped = chunk_is_single_group.get(ci).copied().unwrap_or(false);
                     let chunk_col = if chunk_grouped { group_violet } else { cyan };
                     let chunk_fill = if chunk_grouped {
                         Color32::from_rgba_unmultiplied(167, 139, 250, chunk_fill_alpha)
@@ -4435,6 +4545,9 @@ impl EtchApp {
             .as_ref()
             .map(|b| b.preview())
             .or_else(|| self.shape_builder.as_ref().map(|b| b.preview()));
+        if let Some(t) = &mut self.transform {
+            t.ensure_preview();
+        }
         if let Some(e) = &mut self.eraser {
             e.ensure_preview();
         }
@@ -4634,24 +4747,48 @@ impl EtchApp {
     }
 }
 
-impl ApplicationHandler<AppEvent> for EtchApp {
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
-        let event = match event {
-            AppEvent::SaveCompleted => {
-                self.tick_autosave();
-                return;
-            }
-            AppEvent::GalleryScanCompleted => {
-                if self.gallery.poll_async_refresh() && self.view == AppView::Gallery {
-                    self.request_redraw();
+impl EtchApp {
+    /// Pumps queued Raw HID touchpad snapshots and applies any pan/zoom/tap actions.
+    /// Returns `true` if the camera moved, an action fired, or inertia is animating.
+    fn pump_raw_touchpad(&mut self) -> bool {
+        if !self.canvas_accepts_touchpad_gestures() {
+            self.reset_touchpad_gestures();
+            return false;
+        }
+        let allow_zoom = !self.zoom_locked;
+        let anchor = self.cursor_pos.unwrap_or(self.camera.viewport * 0.5);
+        let mut moved = false;
+        let mut tp_actions = Vec::new();
+        let mut animating = false;
+        if let Some(raw_tp) = &mut self.raw_touchpad {
+            let upd = raw_tp.update(&mut self.camera, anchor, self.scale_factor, allow_zoom);
+            moved = upd.moved;
+            tp_actions = upd.actions;
+            animating = raw_tp.is_animating();
+        }
+        let had_actions = !tp_actions.is_empty();
+        for action in tp_actions {
+            match action {
+                TouchpadAction::Undo => {
+                    if self.undo_checked() {
+                        self.set_toast("Undo");
+                    }
                 }
-                return;
+                TouchpadAction::Redo => {
+                    if self.redo_checked() {
+                        self.set_toast("Redo");
+                    }
+                }
             }
-            AppEvent::Pen(event) => event,
-        };
+        }
+        moved || had_actions || animating
+    }
+
+    fn handle_pen_event(&mut self, event: PenEvent) {
         if !self.can_draw() {
             return;
         }
+        self.last_pen_dt_secs = event.dt_secs;
         let current = DVec2::new(event.x, event.y);
         let pos_pt = Pos2::new(
             (event.x / self.scale_factor) as f32,
@@ -4814,6 +4951,34 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                     self.end_primary_action(Some(current), event.phase == PenPhase::Cancel);
                     self.update_cursor_icon();
                     self.request_redraw();
+                }
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<AppEvent> for EtchApp {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::SaveCompleted => {
+                self.tick_autosave();
+            }
+            AppEvent::GalleryScanCompleted => {
+                if self.gallery.poll_async_refresh() && self.view == AppView::Gallery {
+                    self.request_redraw();
+                }
+            }
+            AppEvent::TouchpadInput => {
+                if self.pump_raw_touchpad() && self.can_draw() {
+                    self.request_redraw();
+                }
+            }
+            AppEvent::Pen(e) => {
+                self.handle_pen_event(e);
+            }
+            AppEvent::PenBatch(batch) => {
+                for e in batch {
+                    self.handle_pen_event(e);
                 }
             }
         }
@@ -5830,6 +5995,20 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                     return;
                 }
 
+                let prev_hover_handle = if self.drag_action == DragAction::None {
+                    self.hovered_transform_handle()
+                } else {
+                    None
+                };
+                let prev_hover_unit_head = if self.drag_action == DragAction::None
+                    && self.tool == ActiveTool::Select
+                {
+                    self.hovered_select_unit()
+                        .and_then(|(ids, _, _)| ids.first().copied())
+                } else {
+                    None
+                };
+
                 self.cursor_pos = Some(current);
                 self.last_cursor_pos = Some(current);
                 self.update_wheel_popup_hover(current);
@@ -5858,12 +6037,23 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                     }
                 }
 
+                let hover_changed = self.drag_action == DragAction::None
+                    && (self.hovered_transform_handle() != prev_hover_handle
+                        || (self.tool == ActiveTool::Select
+                            && self
+                                .hovered_select_unit()
+                                .and_then(|(ids, _, _)| ids.first().copied())
+                                != prev_hover_unit_head));
+                let draws_canvas_reticle = !self.pointer_over_ui
+                    && (self.reticle_hides_os_cursor()
+                        || matches!(self.tool, ActiveTool::Shape | ActiveTool::Lasso));
                 let cursor_triggers_canvas_visuals = entered
                     || self.drag_action != DragAction::None
                     || self.space_held
                     || self.show_hints
                     || self.ui.wheel_popup.is_some()
-                    || !self.pointer_over_ui
+                    || draws_canvas_reticle
+                    || hover_changed
                     || self.is_pan_active()
                     || self.is_zoom_drag_modifier_active();
                 if cursor_triggers_canvas_visuals {
@@ -6062,11 +6252,32 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                 self.request_redraw();
             }
         }
+        let tp_expiry = if self.canvas_accepts_touchpad_gestures() {
+            let dl = self
+                .raw_touchpad
+                .as_ref()
+                .and_then(|rt| rt.next_expiry_deadline());
+            if let Some(d) = dl
+                && Instant::now() >= d
+            {
+                if self.pump_raw_touchpad() && self.can_draw() {
+                    self.request_redraw();
+                }
+                self.raw_touchpad
+                    .as_ref()
+                    .and_then(|rt| rt.next_expiry_deadline())
+            } else {
+                dl
+            }
+        } else {
+            None
+        };
         let next_deadline = [
             self.tick_autosave(),
             self.wheel_transform_deadline,
             self.repaint_deadline,
             self.deferred_frame_deadline,
+            tp_expiry,
         ]
         .into_iter()
         .flatten()

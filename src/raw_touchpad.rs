@@ -292,6 +292,26 @@ impl TwoFingerTracker {
         self.inertia_active
     }
 
+    /// Earliest deadline by which stationary/unterminated contacts should be expired without
+    /// busy-rendering every frame while fingers rest on the pad.
+    pub fn next_expiry_deadline(&self) -> Option<Instant> {
+        let two = if self.prev_contacts.is_some() {
+            self.last_two_finger_time
+                .map(|t| t + Self::GESTURE_GAP_LIMIT)
+        } else {
+            None
+        };
+        let single = if self.prev_single.is_some() {
+            self.last_single_time.map(|t| t + Self::GESTURE_GAP_LIMIT)
+        } else {
+            None
+        };
+        match (two, single) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     fn compute_release_velocity(&self, now: Instant, scale_factor: f64) -> DVec2 {
         if self.recent_samples.is_empty() {
             return DVec2::ZERO;
@@ -714,6 +734,10 @@ mod imp {
         }
         pub fn is_animating(&self) -> bool {
             self.tracker.is_animating()
+        }
+
+        pub fn next_expiry_deadline(&self) -> Option<Instant> {
+            self.tracker.next_expiry_deadline()
         }
         pub fn stop_inertia(&mut self) {
             self.tracker.stop_inertia();
@@ -1271,6 +1295,7 @@ mod imp {
 
     pub struct RawTouchpad {
         tracker: TwoFingerTracker,
+        drain_scratch: Vec<(Instant, Vec<TouchContact>)>,
     }
 
     impl RawTouchpad {
@@ -1296,6 +1321,7 @@ mod imp {
 
             Self {
                 tracker: TwoFingerTracker::new(),
+                drain_scratch: Vec::new(),
             }
         }
 
@@ -1316,19 +1342,15 @@ mod imp {
             scale_factor: f64,
             allow_zoom: bool,
         ) -> TouchpadUpdate {
-            let snapshots: Vec<(Instant, Vec<TouchContact>)> = if let Ok(mut guard) = DECODER.lock()
+            self.drain_scratch.clear();
+            if let Ok(mut guard) = DECODER.lock()
+                && let Some(decoder) = guard.as_mut()
             {
-                if let Some(decoder) = guard.as_mut() {
-                    std::mem::take(&mut decoder.queue)
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
+                std::mem::swap(&mut decoder.queue, &mut self.drain_scratch);
+            }
 
             let mut out = TouchpadUpdate::default();
-            for (ts, contacts) in snapshots {
+            for (ts, contacts) in self.drain_scratch.drain(..) {
                 let delta = self.tracker.push_snapshot(&contacts, scale_factor, ts);
                 if let Some(action) = delta.action {
                     out.actions.push(action);
@@ -1351,6 +1373,10 @@ mod imp {
 
         pub fn is_animating(&self) -> bool {
             self.tracker.is_animating()
+        }
+
+        pub fn next_expiry_deadline(&self) -> Option<Instant> {
+            self.tracker.next_expiry_deadline()
         }
 
         pub fn stop_inertia(&mut self) {
