@@ -1213,6 +1213,97 @@ impl Renderer {
         Ok(())
     }
 
+    /// UI-only presentation path (e.g. `AppView::Gallery`), skipping canvas sync, culling,
+    /// grid, images, highlighter, and stroke passes beneath opaque panels.
+    pub fn render_ui_only(
+        &mut self,
+        scale_factor: f64,
+        clear_rgb: [f64; 3],
+        egui_ctx: &egui::Context,
+        mut full_output: egui::FullOutput,
+    ) -> Result<(), wgpu::CurrentSurfaceTexture> {
+        let textures_to_free = self.apply_egui_textures(&mut full_output);
+        let free_all = |r: &mut Self| {
+            for id in &textures_to_free {
+                r.egui_renderer.free_texture(id);
+            }
+        };
+
+        if self.size.0 == 0 || self.size.1 == 0 {
+            free_all(self);
+            return Ok(());
+        }
+
+        let output = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            other => {
+                free_all(self);
+                return Err(other);
+            }
+        };
+
+        let view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let (w, h) = (self.config.width, self.config.height);
+        let screen_descriptor = ScreenDescriptor {
+            size_in_pixels: [w, h],
+            pixels_per_point: scale_factor as f32,
+        };
+        let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("etch_ui_only_encoder"),
+            });
+        let egui_cmd_buffers = self.egui_renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen_descriptor,
+        );
+
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("etch_ui_only_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: clear_rgb[0],
+                            g: clear_rgb[1],
+                            b: clear_rgb[2],
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut pass = pass.forget_lifetime();
+            self.egui_renderer
+                .render(&mut pass, &paint_jobs, &screen_descriptor);
+        }
+
+        self.queue.submit(
+            egui_cmd_buffers
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
+        self.queue.present(output);
+
+        free_all(self);
+        Ok(())
+    }
+
     /// Renders one HUD-free frame to a reused offscreen target and waits for GPU completion,
     /// measuring pure CPU+GPU frame time without VSync or swapchain overhead.
     #[allow(dead_code)]

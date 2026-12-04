@@ -114,9 +114,33 @@ pub struct InkBuffer {
     capacity: usize,
     max_points: usize,
     bind_group: wgpu::BindGroup,
-    dirty: Option<Range<usize>>,
+    dirty_ranges: Vec<Range<usize>>,
     realloc: bool,
     warned_full: bool,
+}
+
+const DIRTY_COALESCE_GAP: usize = 256;
+
+fn coalesce_dirty_ranges(ranges: &mut Vec<Range<usize>>, max_len: usize) {
+    ranges.retain_mut(|r| {
+        r.end = r.end.min(max_len);
+        r.start < r.end
+    });
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let next = ranges[read].clone();
+        if next.start <= ranges[write].end.saturating_add(DIRTY_COALESCE_GAP) {
+            ranges[write].end = ranges[write].end.max(next.end);
+        } else {
+            write += 1;
+            ranges[write] = next;
+        }
+    }
+    ranges.truncate(write + 1);
 }
 
 impl InkBuffer {
@@ -137,7 +161,7 @@ impl InkBuffer {
             capacity,
             max_points: (max_binding_bytes / POINT_SIZE) as usize,
             bind_group,
-            dirty: None,
+            dirty_ranges: Vec::new(),
             realloc: false,
             warned_full: false,
         }
@@ -192,7 +216,7 @@ impl InkBuffer {
         self.cpu.clear();
         self.ranges.clear();
         self.dead_points = 0;
-        self.dirty = None;
+        self.dirty_ranges.clear();
     }
 
     pub fn reset_and_shrink(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) {
@@ -210,10 +234,18 @@ impl InkBuffer {
     }
 
     fn mark_dirty(&mut self, r: Range<usize>) {
-        self.dirty = Some(match self.dirty.take() {
-            Some(d) => d.start.min(r.start)..d.end.max(r.end),
-            None => r,
-        });
+        if r.is_empty() {
+            return;
+        }
+        if let Some(last) = self.dirty_ranges.last_mut()
+            && r.start <= last.end.saturating_add(DIRTY_COALESCE_GAP)
+            && last.start <= r.end.saturating_add(DIRTY_COALESCE_GAP)
+        {
+            last.start = last.start.min(r.start);
+            last.end = last.end.max(r.end);
+            return;
+        }
+        self.dirty_ranges.push(r);
     }
 
     pub fn push_stroke(&mut self, stroke: &Stroke, origin: DVec2) {
@@ -293,7 +325,10 @@ impl InkBuffer {
         }
         self.cpu = cpu;
         self.dead_points = 0;
-        self.dirty = Some(0..self.cpu.len());
+        self.dirty_ranges.clear();
+        if !self.cpu.is_empty() {
+            self.dirty_ranges.push(0..self.cpu.len());
+        }
     }
 
     /// Uploads pending changes to the GPU (growing the buffer when needed).
@@ -311,18 +346,19 @@ impl InkBuffer {
             self.bind_group = bind_group;
             self.capacity = cap;
             self.realloc = false;
-            self.dirty = Some(0..self.cpu.len());
+            self.dirty_ranges.clear();
+            if !self.cpu.is_empty() {
+                self.dirty_ranges.push(0..self.cpu.len());
+            }
         }
 
-        if let Some(r) = self.dirty.take()
-            && !r.is_empty()
-        {
-            let end = r.end.min(self.cpu.len());
-            if r.start < end {
+        if !self.dirty_ranges.is_empty() {
+            coalesce_dirty_ranges(&mut self.dirty_ranges, self.cpu.len());
+            for r in self.dirty_ranges.drain(..) {
                 queue.write_buffer(
                     &self.buffer,
                     r.start as u64 * POINT_SIZE,
-                    bytemuck::cast_slice(&self.cpu[r.start..end]),
+                    bytemuck::cast_slice(&self.cpu[r.start..r.end]),
                 );
             }
         }
@@ -376,5 +412,12 @@ mod tests {
         let mut adj = vec![2..3, 0..1];
         merge_ranges_with_gap(&mut adj, 1, &mut out);
         assert_eq!(out, vec![0..3]);
+    }
+
+    #[test]
+    fn coalesce_dirty_ranges_keeps_distant_intervals_separate() {
+        let mut ranges = vec![50_000..50_040, 0..20, 100..150, 50_100..50_200, 100_000..100_500];
+        coalesce_dirty_ranges(&mut ranges, 60_000);
+        assert_eq!(ranges, vec![0..150, 50_000..50_200]);
     }
 }

@@ -2,7 +2,8 @@
 //! closed-shape "lite container" selection, and 2D transform box (move, uniform resize,
 //! stretch, rigid/orbit rotate, spread/condense, and scroll-wheel transforms).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use glam::DVec2;
 
@@ -139,10 +140,13 @@ impl LassoDrag {
     }
 }
 
+/// Maximum incremental selection undo steps retained in memory.
+const SELECTION_HISTORY_LIMIT: usize = 100;
+
 /// One independently tracked chunk in a Multi-Lasso selection.
 #[derive(Debug, Clone)]
 pub struct SelectionChunk {
-    pub ids: Vec<u64>,
+    pub ids: Arc<Vec<u64>>,
     pub bounds: Aabb,
 }
 
@@ -160,10 +164,10 @@ pub struct Selection {
     pub bounds: Aabb,
     /// Individual chunks (1 chunk for single-lasso; N chunks for Multi-Lasso).
     pub chunks: Vec<SelectionChunk>,
-    /// Incremental selection undo snapshots (each snapshot is `Vec<chunk_ids>`).
-    undo_stack: Vec<Vec<Vec<u64>>>,
+    /// Incremental selection undo snapshots (shared immutable chunk ID lists).
+    undo_stack: VecDeque<Vec<Arc<Vec<u64>>>>,
     /// Incremental selection redo snapshots.
-    redo_stack: Vec<Vec<Vec<u64>>>,
+    redo_stack: Vec<Vec<Arc<Vec<u64>>>>,
 }
 
 impl Default for Selection {
@@ -172,7 +176,7 @@ impl Default for Selection {
             ids: Vec::new(),
             bounds: Aabb::EMPTY,
             chunks: Vec::new(),
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
         }
     }
@@ -209,21 +213,24 @@ impl Selection {
         self.redo_stack.clear();
     }
 
-    fn snapshot_chunks(&self) -> Vec<Vec<u64>> {
-        self.chunks.iter().map(|c| c.ids.clone()).collect()
+    fn snapshot_chunks(&self) -> Vec<Arc<Vec<u64>>> {
+        self.chunks.iter().map(|c| Arc::clone(&c.ids)).collect()
     }
 
-    fn restore_snapshot(&mut self, snap: Vec<Vec<u64>>, doc: &Document) {
+    fn push_undo_snapshot(&mut self, snap: Vec<Arc<Vec<u64>>>) {
+        if self.undo_stack.len() >= SELECTION_HISTORY_LIMIT {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(snap);
+    }
+
+    fn restore_snapshot(&mut self, snap: Vec<Arc<Vec<u64>>>, doc: &Document) {
         self.chunks = snap
             .into_iter()
             .filter(|ids| !ids.is_empty())
-            .map(|mut ids| {
-                ids.sort_unstable();
-                ids.dedup();
-                SelectionChunk {
-                    ids,
-                    bounds: Aabb::EMPTY,
-                }
+            .map(|ids| SelectionChunk {
+                ids,
+                bounds: Aabb::EMPTY,
             })
             .collect();
         self.sync_with_doc(doc);
@@ -243,7 +250,8 @@ impl Selection {
         if self.chunks.is_empty() {
             return;
         }
-        self.undo_stack.push(self.snapshot_chunks());
+        let snap = self.snapshot_chunks();
+        self.push_undo_snapshot(snap);
         self.redo_stack.clear();
         self.ids.clear();
         self.bounds = Aabb::EMPTY;
@@ -259,7 +267,7 @@ impl Selection {
         self.chunks.clear();
         if !ids.is_empty() {
             self.chunks.push(SelectionChunk {
-                ids,
+                ids: Arc::new(ids),
                 bounds: Aabb::EMPTY,
             });
         }
@@ -283,11 +291,13 @@ impl Selection {
         if fresh.is_empty() {
             return;
         }
-        self.undo_stack.push(self.snapshot_chunks());
+        let snap = self.snapshot_chunks();
+        self.push_undo_snapshot(snap);
         self.redo_stack.clear();
-        self.chunks[0].ids.extend(fresh);
-        self.chunks[0].ids.sort_unstable();
-        self.chunks[0].ids.dedup();
+        let ids = Arc::make_mut(&mut self.chunks[0].ids);
+        ids.extend(fresh);
+        ids.sort_unstable();
+        ids.dedup();
         self.sync_with_doc(doc);
     }
 
@@ -305,10 +315,11 @@ impl Selection {
         if fresh.is_empty() {
             return false;
         }
-        self.undo_stack.push(self.snapshot_chunks());
+        let snap = self.snapshot_chunks();
+        self.push_undo_snapshot(snap);
         self.redo_stack.clear();
         self.chunks.push(SelectionChunk {
-            ids: fresh,
+            ids: Arc::new(fresh),
             bounds: Aabb::EMPTY,
         });
         self.sync_with_doc(doc);
@@ -345,18 +356,20 @@ impl Selection {
             return false;
         }
 
-        self.undo_stack.push(self.snapshot_chunks());
+        let snap = self.snapshot_chunks();
+        self.push_undo_snapshot(snap);
         self.redo_stack.clear();
 
         // Remove any of these IDs from other chunks so each item belongs to exactly one chunk.
         for (i, chunk) in self.chunks.iter_mut().enumerate() {
-            if i != idx {
-                chunk.ids.retain(|id| !content_set.contains(id));
+            if i != idx && chunk.ids.iter().any(|id| content_set.contains(id)) {
+                Arc::make_mut(&mut chunk.ids).retain(|id| !content_set.contains(id));
             }
         }
-        self.chunks[idx].ids.extend(contents);
-        self.chunks[idx].ids.sort_unstable();
-        self.chunks[idx].ids.dedup();
+        let target_ids = Arc::make_mut(&mut self.chunks[idx].ids);
+        target_ids.extend(contents);
+        target_ids.sort_unstable();
+        target_ids.dedup();
         self.sync_with_doc(doc);
         true
     }
@@ -371,10 +384,13 @@ impl Selection {
         if !self.ids.iter().any(|id| remove_set.contains(id)) {
             return false;
         }
-        self.undo_stack.push(self.snapshot_chunks());
+        let snap = self.snapshot_chunks();
+        self.push_undo_snapshot(snap);
         self.redo_stack.clear();
         for chunk in &mut self.chunks {
-            chunk.ids.retain(|id| !remove_set.contains(id));
+            if chunk.ids.iter().any(|id| remove_set.contains(id)) {
+                Arc::make_mut(&mut chunk.ids).retain(|id| !remove_set.contains(id));
+            }
         }
         self.sync_with_doc(doc);
         true
@@ -382,7 +398,7 @@ impl Selection {
 
     /// Undoes the last additive/subtractive selection step without touching `Document` history.
     pub fn undo_step(&mut self, doc: &Document) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
         self.redo_stack.push(self.snapshot_chunks());
@@ -395,7 +411,8 @@ impl Selection {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(self.snapshot_chunks());
+        let snap = self.snapshot_chunks();
+        self.push_undo_snapshot(snap);
         self.restore_snapshot(next, doc);
         true
     }
@@ -404,7 +421,16 @@ impl Selection {
     pub fn set_chunks(&mut self, chunks: Vec<Vec<u64>>, doc: &Document) {
         self.undo_stack.clear();
         self.redo_stack.clear();
-        self.restore_snapshot(chunks, doc);
+        let snap = chunks
+            .into_iter()
+            .filter(|ids| !ids.is_empty())
+            .map(|mut ids| {
+                ids.sort_unstable();
+                ids.dedup();
+                Arc::new(ids)
+            })
+            .collect();
+        self.restore_snapshot(snap, doc);
     }
 
     /// Expands any partially selected outermost groups after a document undo/redo so a
@@ -416,11 +442,12 @@ impl Selection {
         }
         let mut claimed: HashSet<u64> = HashSet::new();
         for chunk in &mut self.chunks {
-            let expanded = doc.expand_ids_with_groups(std::mem::take(&mut chunk.ids));
-            chunk.ids = expanded
+            let expanded = doc.expand_ids_with_groups((*chunk.ids).clone());
+            let filtered: Vec<u64> = expanded
                 .into_iter()
                 .filter(|id| claimed.insert(*id))
                 .collect();
+            chunk.ids = Arc::new(filtered);
         }
         self.sync_with_doc(doc);
     }
@@ -431,13 +458,23 @@ impl Selection {
         let mut total_bounds = Aabb::EMPTY;
 
         for chunk in &mut self.chunks {
-            chunk
+            let needs_prune = chunk
                 .ids
-                .retain(|id| doc.stroke(*id).is_some() || doc.image(*id).is_some());
-            chunk.ids.sort_unstable();
-            chunk.ids.dedup();
+                .iter()
+                .any(|id| doc.stroke(*id).is_none() && doc.image(*id).is_none());
+            let needs_sort = chunk.ids.windows(2).any(|w| w[0] >= w[1]);
+            if needs_prune || needs_sort {
+                let ids = Arc::make_mut(&mut chunk.ids);
+                if needs_prune {
+                    ids.retain(|id| doc.stroke(*id).is_some() || doc.image(*id).is_some());
+                }
+                if needs_sort {
+                    ids.sort_unstable();
+                    ids.dedup();
+                }
+            }
             let mut cb = Aabb::EMPTY;
-            for &id in &chunk.ids {
+            for &id in chunk.ids.iter() {
                 if let Some(s) = doc.stroke(id) {
                     cb.include(s.bounds.min);
                     cb.include(s.bounds.max);
@@ -609,7 +646,7 @@ impl TransformSession {
             for (ci, chunk) in selection.chunks.iter().enumerate() {
                 orig_chunk_bounds.push(chunk.bounds);
                 chunk_centers.push(chunk.center());
-                for &id in &chunk.ids {
+                for &id in chunk.ids.iter() {
                     id_to_chunk.entry(id).or_insert(ci);
                 }
             }
@@ -1319,7 +1356,7 @@ pub fn duplicate_selection_chunks(
 
     for chunk in &selection.chunks {
         let mut chunk_new_ids = Vec::with_capacity(chunk.ids.len());
-        for &id in &chunk.ids {
+        for &id in chunk.ids.iter() {
             if let Some(stroke) = doc.stroke(id).cloned() {
                 let new_id = doc.alloc_id();
                 let points: Vec<StrokePoint> = stroke
@@ -1401,26 +1438,211 @@ pub fn select_by_freeform(doc: &Document, poly: &[DVec2]) -> Vec<u64> {
     select_by_freeform_mode(doc, poly, LassoHitMode::Partial)
 }
 
+struct PolyEdge {
+    a: DVec2,
+    b: DVec2,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+/// Exact horizontal y-strip index over a freeform lasso polygon's edges.
+/// Gives bit-for-bit identical ray-casting and segment-intersection results to the brute-force
+/// O(E) scan while cutting per-point / per-segment work to O(E / buckets).
+struct LassoPolygon<'a> {
+    poly: &'a [DVec2],
+    bounds: Aabb,
+    edges: Vec<PolyEdge>,
+    buckets: Vec<Vec<usize>>,
+    inv_strip_h: f64,
+}
+
+impl<'a> LassoPolygon<'a> {
+    fn new(poly: &'a [DVec2]) -> Self {
+        let mut bounds = Aabb::EMPTY;
+        for &p in poly {
+            bounds.include(p);
+        }
+        let n = poly.len();
+        let mut edges = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            edges.push(PolyEdge {
+                a,
+                b,
+                min_x: a.x.min(b.x),
+                max_x: a.x.max(b.x),
+                min_y: a.y.min(b.y),
+                max_y: a.y.max(b.y),
+            });
+        }
+        let height = bounds.max.y - bounds.min.y;
+        let num_buckets = if height > 1e-9 {
+            (n / 4).clamp(1, 64)
+        } else {
+            1
+        };
+        let inv_strip_h = if num_buckets > 1 {
+            num_buckets as f64 / height
+        } else {
+            0.0
+        };
+        let mut buckets = vec![Vec::new(); num_buckets];
+        let max_b = num_buckets - 1;
+        for (idx, e) in edges.iter().enumerate() {
+            let b0 = (((e.min_y - bounds.min.y) * inv_strip_h).floor() as isize).clamp(0, max_b as isize) as usize;
+            let b1 = (((e.max_y - bounds.min.y) * inv_strip_h).floor() as isize).clamp(0, max_b as isize) as usize;
+            for bucket in &mut buckets[b0..=b1] {
+                bucket.push(idx);
+            }
+        }
+        Self {
+            poly,
+            bounds,
+            edges,
+            buckets,
+            inv_strip_h,
+        }
+    }
+
+    #[inline]
+    fn bucket_for_y(&self, y: f64) -> usize {
+        if self.buckets.len() == 1 {
+            return 0;
+        }
+        (((y - self.bounds.min.y) * self.inv_strip_h).floor() as isize)
+            .clamp(0, (self.buckets.len() - 1) as isize) as usize
+    }
+
+    #[inline]
+    fn contains_point(&self, p: DVec2) -> bool {
+        if p.x < self.bounds.min.x
+            || p.x > self.bounds.max.x
+            || p.y < self.bounds.min.y
+            || p.y > self.bounds.max.y
+        {
+            return false;
+        }
+        let mut inside = false;
+        for &ei in &self.buckets[self.bucket_for_y(p.y)] {
+            let e = &self.edges[ei];
+            if (e.a.y > p.y) != (e.b.y > p.y) {
+                let x_cross = e.a.x + (p.y - e.a.y) * (e.b.x - e.a.x) / (e.b.y - e.a.y);
+                if p.x < x_cross {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+
+    #[inline]
+    fn intersects_segment(&self, a1: DVec2, a2: DVec2) -> bool {
+        let min_x = a1.x.min(a2.x);
+        let max_x = a1.x.max(a2.x);
+        let min_y = a1.y.min(a2.y);
+        let max_y = a1.y.max(a2.y);
+        if max_x < self.bounds.min.x
+            || min_x > self.bounds.max.x
+            || max_y < self.bounds.min.y
+            || min_y > self.bounds.max.y
+        {
+            return false;
+        }
+        let b0 = self.bucket_for_y(min_y);
+        let b1 = self.bucket_for_y(max_y);
+        for bucket in &self.buckets[b0..=b1] {
+            for &ei in bucket {
+                let e = &self.edges[ei];
+                if e.max_x >= min_x
+                    && e.min_x <= max_x
+                    && e.max_y >= min_y
+                    && e.min_y <= max_y
+                    && segments_intersect(a1, a2, e.a, e.b)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn hits_stroke(&self, stroke: &Stroke, mode: LassoHitMode) -> bool {
+        if self.poly.len() < 3 || stroke.points.is_empty() {
+            return false;
+        }
+        if mode == LassoHitMode::Full {
+            if !stroke.points.iter().all(|pt| self.contains_point(pt.pos)) {
+                return false;
+            }
+            for seg in stroke.points.windows(2) {
+                if self.intersects_segment(seg[0].pos, seg[1].pos) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if stroke.points.iter().any(|pt| self.contains_point(pt.pos)) {
+            return true;
+        }
+        for seg in stroke.points.windows(2) {
+            if self.intersects_segment(seg[0].pos, seg[1].pos) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn hits_image(&self, img: &CanvasImage, mode: LassoHitMode) -> bool {
+        if self.poly.len() < 3 {
+            return false;
+        }
+        let corners = img.corners();
+        if mode == LassoHitMode::Full {
+            if !corners.iter().all(|&c| self.contains_point(c)) {
+                return false;
+            }
+            for i in 0..4 {
+                if self.intersects_segment(corners[i], corners[(i + 1) % 4]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if corners.iter().any(|&c| self.contains_point(c)) {
+            return true;
+        }
+        if self.poly.iter().any(|&p| img.contains_point(p)) {
+            return true;
+        }
+        for i in 0..4 {
+            if self.intersects_segment(corners[i], corners[(i + 1) % 4]) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub fn select_by_freeform_mode(doc: &Document, poly: &[DVec2], mode: LassoHitMode) -> Vec<u64> {
     if poly.len() < 3 {
         return Vec::new();
     }
-    let mut bounds = Aabb::EMPTY;
-    for &p in poly {
-        bounds.include(p);
-    }
+    let indexed = LassoPolygon::new(poly);
     let mut candidates = Vec::new();
-    doc.query_visible(bounds, &mut candidates);
+    doc.query_visible(indexed.bounds, &mut candidates);
     candidates.retain(|&id| {
         doc.stroke(id)
-            .is_some_and(|s| stroke_hits_polygon_mode(s, poly, mode))
+            .is_some_and(|s| indexed.hits_stroke(s, mode))
     });
 
     let mut img_candidates = Vec::new();
-    doc.query_visible_images(bounds, &mut img_candidates);
+    doc.query_visible_images(indexed.bounds, &mut img_candidates);
     img_candidates.retain(|&id| {
         doc.image(id)
-            .is_some_and(|img| image_hits_polygon_mode(img, poly, mode))
+            .is_some_and(|img| indexed.hits_image(img, mode))
     });
 
     candidates.extend(img_candidates);

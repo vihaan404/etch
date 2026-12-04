@@ -26,13 +26,26 @@ pub struct EraserSession {
     /// Original document stroke IDs hidden from normal rendering because they have been
     /// erased or sliced during this drag.
     pub hidden_ids: HashSet<u64>,
-    /// For `EraserMode::Slice`: original stroke ID → current surviving fragments.
-    sliced: HashMap<u64, Vec<Stroke>>,
+    /// For `EraserMode::Slice`: original stroke ID → `(aggregate expanded AABB, surviving fragments)`.
+    sliced: HashMap<u64, (Aabb, Vec<Stroke>)>,
     /// Flattened live preview of all surviving fragments (rendered in place of `hidden_ids`).
     pub preview: Vec<Stroke>,
+    preview_dirty: bool,
     /// Recent world-space points along the active eraser swipe (for subtle visual trail).
     pub trail: Vec<DVec2>,
     candidates: Vec<u64>,
+}
+
+fn aggregate_fragment_bounds(fragments: &[Stroke]) -> Aabb {
+    let mut agg = Aabb::EMPTY;
+    for frag in fragments {
+        let b = frag.bounds.expand(frag.width * 0.5);
+        if !b.is_empty() {
+            agg.include(b.min);
+            agg.include(b.max);
+        }
+    }
+    agg
 }
 
 const MAX_TRAIL_POINTS: usize = 20;
@@ -46,6 +59,7 @@ impl EraserSession {
             hidden_ids: HashSet::new(),
             sliced: HashMap::new(),
             preview: Vec::new(),
+            preview_dirty: false,
             trail: vec![start_world],
             candidates: Vec::new(),
         };
@@ -91,31 +105,29 @@ impl EraserSession {
             EraserMode::Slice => {
                 let mut changed = false;
 
-                // 1. Slice any already-tracked fragments whose bounds intersect the current sweep.
-                for fragments in self.sliced.values_mut() {
-                    if fragments.is_empty() {
+                // 1. Slice any already-tracked fragments whose aggregate bounds intersect the sweep.
+                for (agg_bounds, fragments) in self.sliced.values_mut() {
+                    if fragments.is_empty() || !agg_bounds.intersects(query) {
                         continue;
                     }
-                    if !fragments
-                        .iter()
-                        .any(|frag| frag.bounds.expand(frag.width * 0.5).intersects(query))
-                    {
-                        continue;
-                    }
-                    let mut next = Vec::with_capacity(fragments.len());
-                    let mut any_hit = false;
-                    for frag in fragments.iter() {
+                    let mut next: Option<Vec<Stroke>> = None;
+                    for (idx, frag) in fragments.iter().enumerate() {
                         if frag.bounds.expand(frag.width * 0.5).intersects(query)
                             && let Some(cut) = slice_stroke(frag, e0, e1, self.radius)
                         {
-                            any_hit = true;
-                            next.extend(cut);
-                        } else {
-                            next.push(frag.clone());
+                            let out = next.get_or_insert_with(|| {
+                                let mut v = Vec::with_capacity(fragments.len() + 1);
+                                v.extend(fragments[..idx].iter().cloned());
+                                v
+                            });
+                            out.extend(cut);
+                        } else if let Some(out) = next.as_mut() {
+                            out.push(frag.clone());
                         }
                     }
-                    if any_hit {
-                        *fragments = next;
+                    if let Some(updated) = next {
+                        *agg_bounds = aggregate_fragment_bounds(&updated);
+                        *fragments = updated;
                         changed = true;
                     }
                 }
@@ -129,24 +141,30 @@ impl EraserSession {
                         && let Some(cut) = slice_stroke(stroke, e0, e1, self.radius)
                     {
                         self.hidden_ids.insert(id);
-                        self.sliced.insert(id, cut);
+                        let agg = aggregate_fragment_bounds(&cut);
+                        self.sliced.insert(id, (agg, cut));
                         changed = true;
                     }
                 }
 
                 if changed {
-                    self.rebuild_preview();
+                    self.preview_dirty = true;
                 }
             }
         }
     }
 
-    fn rebuild_preview(&mut self) {
+    /// Materializes the flattened slice preview at most once per rendered frame.
+    pub fn ensure_preview(&mut self) {
+        if !self.preview_dirty {
+            return;
+        }
+        self.preview_dirty = false;
         self.preview.clear();
         let mut keys: Vec<u64> = self.sliced.keys().copied().collect();
         keys.sort_unstable();
         for id in keys {
-            if let Some(frags) = self.sliced.get(&id) {
+            if let Some((_, frags)) = self.sliced.get(&id) {
                 self.preview.extend(frags.iter().cloned());
             }
         }
@@ -170,7 +188,7 @@ impl EraserSession {
                 let mut inherited_groups = Vec::new();
                 for id in &removed {
                     let parent_chain = doc.element_groups(*id).to_vec();
-                    if let Some(frags) = self.sliced.get(id) {
+                    if let Some((_, frags)) = self.sliced.get(id) {
                         for f in frags {
                             let new_id = doc.alloc_id();
                             if !parent_chain.is_empty() {
@@ -225,16 +243,30 @@ pub fn slice_stroke(stroke: &Stroke, e0: DVec2, e1: DVec2, radius: f64) -> Optio
             }
         }
         pts => {
-            let mut hit_any = false;
-            let mut pieces: Vec<Vec<StrokePoint>> = Vec::new();
-            let mut current: Vec<StrokePoint> = Vec::new();
+            // Fast zero-allocation miss scan: most spatial candidates don't intersect the capsule.
+            let Some((first_hit, first_interval)) = pts.windows(2).enumerate().find_map(|(i, seg)| {
+                segment_capsule_intersection(seg[0].pos, seg[1].pos, e0, e1, eff_r)
+                    .map(|interval| (i, interval))
+            }) else {
+                return None;
+            };
 
-            for seg in pts.windows(2) {
+            let mut pieces: Vec<Vec<StrokePoint>> = Vec::new();
+            let mut current: Vec<StrokePoint> = if first_hit > 0 {
+                pts[..=first_hit].to_vec()
+            } else {
+                Vec::new()
+            };
+
+            for (i, seg) in pts.windows(2).enumerate().skip(first_hit) {
                 let p0 = seg[0];
                 let p1 = seg[1];
-                let Some((t0, t1)) =
+                let interval = if i == first_hit {
+                    Some(first_interval)
+                } else {
                     segment_capsule_intersection(p0.pos, p1.pos, e0, e1, eff_r)
-                else {
+                };
+                let Some((t0, t1)) = interval else {
                     // Segment completely outside eraser.
                     if current.is_empty() {
                         current.push(p0);
@@ -243,7 +275,6 @@ pub fn slice_stroke(stroke: &Stroke, e0: DVec2, e1: DVec2, radius: f64) -> Optio
                     continue;
                 };
 
-                hit_any = true;
                 let eps = 1e-6;
 
                 // Surviving prefix [0, t0]
@@ -275,10 +306,6 @@ pub fn slice_stroke(stroke: &Stroke, e0: DVec2, e1: DVec2, radius: f64) -> Optio
 
             if !current.is_empty() {
                 pieces.push(current);
-            }
-
-            if !hit_any {
-                return None;
             }
 
             // Drop degenerate sub-fragments that are tiny leftover dust.
@@ -456,6 +483,7 @@ mod tests {
         // Slice across the middle → 2 strokes in 1 undo step.
         let mut slice = EraserSession::begin(EraserMode::Slice, 10.0, DVec2::new(50.0, -20.0), &doc);
         slice.step(DVec2::new(50.0, 20.0), &doc);
+        slice.ensure_preview();
         assert_eq!(slice.preview.len(), 2);
         assert!(slice.commit(&mut doc));
         assert_eq!(doc.len(), 2);

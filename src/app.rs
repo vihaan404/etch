@@ -64,6 +64,7 @@ type ActiveTool = ActiveToolKind;
 pub enum AppEvent {
     Pen(PenEvent),
     SaveCompleted,
+    GalleryScanCompleted,
 }
 
 #[derive(Default)]
@@ -2408,6 +2409,13 @@ impl EtchApp {
         Ok(())
     }
 
+    fn refresh_gallery_async(&mut self) {
+        let proxy = self.pen_proxy.clone();
+        self.gallery.refresh_async(move || {
+            let _ = proxy.send_event(AppEvent::GalleryScanCompleted);
+        });
+    }
+
     fn enter_gallery(&mut self) {
         self.commit_wheel_transform_if_any();
         self.end_primary_action(None, true);
@@ -2415,7 +2423,7 @@ impl EtchApp {
         self.ui.color_picker_open = false;
         self.export_modal = None;
         let _ = self.flush_if_dirty_or_in_flight();
-        self.gallery.refresh();
+        self.refresh_gallery_async();
         self.view = AppView::Gallery;
         self.update_window_title();
         self.update_cursor_icon();
@@ -2538,13 +2546,13 @@ impl EtchApp {
         match action {
             GalleryAction::SelectFolder(folder) => {
                 self.gallery.selected_folder = Some(folder);
-                self.gallery.refresh();
+                self.refresh_gallery_async();
                 self.persist_library_state();
             }
             GalleryAction::CreateFolder(name) => match create_folder(&self.library_root, &name) {
                 Ok(path) => {
                     self.gallery.selected_folder = Some(path);
-                    self.gallery.refresh();
+                    self.refresh_gallery_async();
                     self.persist_library_state();
                 }
                 Err(err) => self.set_toast(err),
@@ -2559,7 +2567,7 @@ impl EtchApp {
                     {
                         self.active_canvas_path = Some(new_path.join(rel));
                     }
-                    self.gallery.refresh();
+                    self.refresh_gallery_async();
                     self.persist_library_state();
                 }
                 Err(err) => self.set_toast(err),
@@ -2571,7 +2579,7 @@ impl EtchApp {
                     {
                         self.active_canvas_path = None;
                     }
-                    self.gallery.refresh();
+                    self.refresh_gallery_async();
                     self.persist_library_state();
                 }
                 Err(err) => self.set_toast(err),
@@ -2601,13 +2609,13 @@ impl EtchApp {
                         self.active_canvas_path = Some(new_path);
                     }
                     self.gallery.invalidate_thumb(&old);
-                    self.gallery.refresh();
+                    self.refresh_gallery_async();
                     self.persist_library_state();
                 }
                 Err(err) => self.set_toast(err),
             },
             GalleryAction::DuplicateCanvas(path) => match duplicate_canvas(&path) {
-                Ok(_) => self.gallery.refresh(),
+                Ok(_) => self.refresh_gallery_async(),
                 Err(err) => self.set_toast(err),
             },
             GalleryAction::MoveCanvas(old, dest_folder) => match move_canvas(&old, &dest_folder) {
@@ -2616,7 +2624,7 @@ impl EtchApp {
                         self.active_canvas_path = Some(new_path);
                     }
                     self.gallery.invalidate_thumb(&old);
-                    self.gallery.refresh();
+                    self.refresh_gallery_async();
                     self.persist_library_state();
                 }
                 Err(err) => self.set_toast(err),
@@ -2627,7 +2635,7 @@ impl EtchApp {
                         self.active_canvas_path = None;
                     }
                     self.gallery.invalidate_thumb(&path);
-                    self.gallery.refresh();
+                    self.refresh_gallery_async();
                     self.persist_library_state();
                 }
                 Err(err) => self.set_toast(err),
@@ -2838,7 +2846,10 @@ impl EtchApp {
                 self.telemetry_sample = TelemetrySample {
                     sampled_at: Some(now),
                     rss_bytes: process_working_set_bytes(),
-                    doc_bytes: self.doc.estimated_ram_bytes(),
+                    doc_bytes: self
+                        .doc
+                        .estimated_ram_bytes()
+                        .saturating_add(self.doc.estimated_history_ram_bytes()),
                 };
             }
             let rss_mb = self.telemetry_sample.rss_bytes as f64 / (1024.0 * 1024.0);
@@ -4389,6 +4400,32 @@ impl EtchApp {
         }
 
         let Some(renderer) = &mut self.renderer else { return };
+        if self.view == AppView::Gallery && png_path.is_none() {
+            match renderer.render_ui_only(
+                self.scale_factor,
+                [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0],
+                &self.egui_ctx,
+                full_output,
+            ) {
+                Ok(()) => {
+                    self.surface_recovery_retries = 0;
+                }
+                Err(wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated) => {
+                    if let Some(window) = &self.window {
+                        let s = window.inner_size();
+                        renderer.resize(s.width, s.height);
+                    }
+                    if self.surface_recovery_retries < 3 && self.can_draw() {
+                        self.surface_recovery_retries += 1;
+                        self.request_redraw();
+                    }
+                }
+                Err(wgpu::CurrentSurfaceTexture::Timeout) => {}
+                Err(wgpu::CurrentSurfaceTexture::Occluded) => {}
+                Err(err) => eprintln!("surface error: {err:?}"),
+            }
+            return;
+        }
         if self.view == AppView::Canvas {
             renderer.sync_document(&mut self.doc, &self.camera);
         }
@@ -4398,6 +4435,9 @@ impl EtchApp {
             .as_ref()
             .map(|b| b.preview())
             .or_else(|| self.shape_builder.as_ref().map(|b| b.preview()));
+        if let Some(e) = &mut self.eraser {
+            e.ensure_preview();
+        }
         let (hidden_ids, preview_strokes, preview_images): (
             &HashSet<u64>,
             &[InkStroke],
@@ -4599,6 +4639,12 @@ impl ApplicationHandler<AppEvent> for EtchApp {
         let event = match event {
             AppEvent::SaveCompleted => {
                 self.tick_autosave();
+                return;
+            }
+            AppEvent::GalleryScanCompleted => {
+                if self.gallery.poll_async_refresh() && self.view == AppView::Gallery {
+                    self.request_redraw();
+                }
                 return;
             }
             AppEvent::Pen(event) => event,

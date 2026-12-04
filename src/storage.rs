@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -154,6 +154,7 @@ pub struct EtchSnapshot {
     pub images: Vec<CanvasImage>,
     pub element_groups: BTreeMap<u64, Vec<u64>>,
     pub meta: EtchMetadata,
+    pub doc_revision: u64,
 }
 
 impl EtchSnapshot {
@@ -183,6 +184,7 @@ impl EtchSnapshot {
             images,
             element_groups,
             meta,
+            doc_revision: doc.revision(),
         }
     }
 }
@@ -1151,8 +1153,23 @@ fn save_etch_atomic_with_limits(
     snapshot: &EtchSnapshot,
     limits: EtchLimits,
 ) -> Result<(), String> {
+    save_etch_atomic_with_thumb(path, snapshot, limits, None)
+}
+
+fn save_etch_atomic_with_thumb(
+    path: &Path,
+    snapshot: &EtchSnapshot,
+    limits: EtchLimits,
+    precomputed_thumb: Option<&[u8]>,
+) -> Result<(), String> {
     let meta_bytes = encode_meta(&snapshot.meta);
-    let thumb_png = render_thumbnail_png(snapshot, THUMB_WIDTH, THUMB_HEIGHT)?;
+    let owned_thumb;
+    let thumb_png: &[u8] = if let Some(cached) = precomputed_thumb {
+        cached
+    } else {
+        owned_thumb = render_thumbnail_png(snapshot, THUMB_WIDTH, THUMB_HEIGHT)?;
+        &owned_thumb
+    };
     let (asset_map, unique_assets) = collect_unique_assets(snapshot);
     warm_png_caches_parallel(&unique_assets)?;
     validate_snapshot_for_write(
@@ -1286,6 +1303,7 @@ fn read_etch_summary_raw(read_from: &Path, logical_path: &Path) -> Result<EtchSu
             images: loaded.doc.images().cloned().collect(),
             element_groups: loaded.doc.all_element_groups().clone(),
             meta: loaded.meta,
+            doc_revision: loaded.doc.revision(),
         };
         if let Ok(fresh_thumb) = render_thumbnail_png(&snap, THUMB_WIDTH, THUMB_HEIGHT) {
             thumb_png = fresh_thumb;
@@ -2004,17 +2022,14 @@ fn rasterize_stroke_thumb(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Background Auto-Save Worker (non-blocking, atomic, coalescing)
+// Background Auto-Save Worker (non-blocking, atomic, bounded latest-wins)
 // ─────────────────────────────────────────────────────────────────────────────
 
-enum WorkerMsg {
-    Save {
-        path: PathBuf,
-        snapshot: EtchSnapshot,
-        revision: u64,
-    },
-    Flush(Sender<()>),
-    Shutdown,
+struct AutoSaveQueue {
+    /// Latest-wins pending snapshot per canvas path (prevents unbounded snapshot pileup).
+    pending: BTreeMap<PathBuf, (EtchSnapshot, u64)>,
+    in_flight: bool,
+    shutdown: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2026,110 +2041,126 @@ pub struct SaveOutcome {
 }
 
 pub struct AutoSaveWorker {
-    tx: Sender<WorkerMsg>,
+    queue: Arc<(Mutex<AutoSaveQueue>, Condvar)>,
     rx: Receiver<SaveOutcome>,
     handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ThumbCacheKey {
+    doc_revision: u64,
+    canvas_bg: CanvasBg,
+    grid_enabled: bool,
 }
 
 impl AutoSaveWorker {
     /// Notifies the event loop after publishing each success or failure, so it can sleep between saves.
     pub fn spawn(on_result: impl Fn() + Send + 'static) -> Self {
-        let (tx, job_rx) = mpsc::channel::<WorkerMsg>();
+        let queue = Arc::new((
+            Mutex::new(AutoSaveQueue {
+                pending: BTreeMap::new(),
+                in_flight: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_queue = Arc::clone(&queue);
         let (out_tx, rx) = mpsc::channel::<SaveOutcome>();
 
         let handle = thread::Builder::new()
             .name("etch-autosave".to_owned())
             .spawn(move || {
-                while let Ok(msg) = job_rx.recv() {
-                    match msg {
-                        WorkerMsg::Save {
-                            mut path,
-                            mut snapshot,
-                            mut revision,
-                        } => {
-                            // Coalesce burst saves for the same path if newer ones are queued.
-                            let mut pending_flush: Option<Sender<()>> = None;
-                            let mut shutdown = false;
-                            while let Ok(next) = job_rx.try_recv() {
-                                match next {
-                                    WorkerMsg::Save {
-                                        path: p2,
-                                        snapshot: s2,
-                                        revision: r2,
-                                    } if p2 == path => {
-                                        path = p2;
-                                        snapshot = s2;
-                                        revision = r2;
-                                    }
-                                    WorkerMsg::Save {
-                                        path: p2,
-                                        snapshot: s2,
-                                        revision: r2,
-                                    } => {
-                                        let result = save_etch_atomic(&path, &snapshot);
-                                        let _ = out_tx.send(SaveOutcome {
-                                            path,
-                                            revision,
-                                            result,
-                                        });
-                                        on_result();
-                                        path = p2;
-                                        snapshot = s2;
-                                        revision = r2;
-                                    }
-                                    WorkerMsg::Flush(ack) => {
-                                        pending_flush = Some(ack);
-                                    }
-                                    WorkerMsg::Shutdown => {
-                                        shutdown = true;
-                                        break;
-                                    }
-                                }
-                            }
+                // Cache the rendered 640x400 thumbnail PNG per canvas path so camera-only or
+                // repeated saves at the same visual revision skip CPU rasterization.
+                let mut thumb_cache: HashMap<PathBuf, (ThumbCacheKey, Vec<u8>)> = HashMap::new();
 
-                            let result = save_etch_atomic(&path, &snapshot);
-                            let _ = out_tx.send(SaveOutcome {
-                                path,
-                                revision,
-                                result,
-                            });
-                            on_result();
-                            if let Some(ack) = pending_flush {
-                                let _ = ack.send(());
+                loop {
+                    let job = {
+                        let (lock, cvar) = &*worker_queue;
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some((path, (snapshot, revision))) = q.pending.pop_first() {
+                                q.in_flight = true;
+                                break Some((path, snapshot, revision));
                             }
-                            if shutdown {
-                                break;
+                            if q.shutdown {
+                                break None;
                             }
+                            q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
-                        WorkerMsg::Flush(ack) => {
-                            let _ = ack.send(());
+                    };
+
+                    let Some((path, snapshot, revision)) = job else {
+                        break;
+                    };
+
+                    let key = ThumbCacheKey {
+                        doc_revision: snapshot.doc_revision,
+                        canvas_bg: snapshot.meta.canvas_bg,
+                        grid_enabled: snapshot.meta.grid_enabled,
+                    };
+                    let cached_thumb = thumb_cache
+                        .get(&path)
+                        .and_then(|(k, bytes)| (*k == key).then_some(bytes.as_slice()));
+
+                    let result = if let Some(thumb) = cached_thumb {
+                        save_etch_atomic_with_thumb(&path, &snapshot, EtchLimits::DEFAULT, Some(thumb))
+                    } else {
+                        match render_thumbnail_png(&snapshot, THUMB_WIDTH, THUMB_HEIGHT) {
+                            Ok(fresh_thumb) => {
+                                let res = save_etch_atomic_with_thumb(
+                                    &path,
+                                    &snapshot,
+                                    EtchLimits::DEFAULT,
+                                    Some(&fresh_thumb),
+                                );
+                                if res.is_ok() {
+                                    if thumb_cache.len() >= 16 && !thumb_cache.contains_key(&path) {
+                                        thumb_cache.clear();
+                                    }
+                                    thumb_cache.insert(path.clone(), (key, fresh_thumb));
+                                }
+                                res
+                            }
+                            Err(err) => Err(err),
                         }
-                        WorkerMsg::Shutdown => break,
-                    }
+                    };
+
+                    let _ = out_tx.send(SaveOutcome {
+                        path,
+                        revision,
+                        result,
+                    });
+                    on_result();
+
+                    let (lock, cvar) = &*worker_queue;
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    q.in_flight = false;
+                    cvar.notify_all();
                 }
             })
             .expect("failed to spawn etch autosave thread");
 
         Self {
-            tx,
+            queue,
             rx,
             handle: Some(handle),
         }
     }
 
     pub fn enqueue(&self, path: PathBuf, snapshot: EtchSnapshot, revision: u64) {
-        let _ = self.tx.send(WorkerMsg::Save {
-            path,
-            snapshot,
-            revision,
-        });
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.pending.insert(path, (snapshot, revision));
+        cvar.notify_all();
     }
 
     /// Blocks until all previously enqueued saves have been synced to disk (used on close / switch).
     pub fn flush_blocking(&self) {
-        let (ack_tx, ack_rx) = mpsc::channel();
-        if self.tx.send(WorkerMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv();
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !q.pending.is_empty() || q.in_flight {
+            q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -2145,7 +2176,12 @@ impl AutoSaveWorker {
 
 impl Drop for AutoSaveWorker {
     fn drop(&mut self) {
-        let _ = self.tx.send(WorkerMsg::Shutdown);
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.shutdown = true;
+            cvar.notify_all();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -2379,6 +2415,7 @@ pub fn create_new_canvas(folder: &Path, base_name: &str, bg: CanvasBg) -> Result
         images: Vec::new(),
         element_groups: BTreeMap::new(),
         meta,
+        doc_revision: 0,
     };
     save_etch_atomic(&path, &snap)?;
     Ok(path)

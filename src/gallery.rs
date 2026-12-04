@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 use egui::{
     Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle,
@@ -58,10 +60,22 @@ enum GalleryModal {
     DeleteCanvas { path: PathBuf, name: String },
 }
 
+const MAX_THUMBS_PER_FRAME: usize = 4;
+const MAX_FOLDER_THUMBS_PER_FRAME: usize = 4;
+const MAX_RESIDENT_THUMBS: usize = 96;
+
 struct CachedThumb {
     modified_secs: u64,
     thumb_len: usize,
+    last_used_frame: u64,
     handle: TextureHandle,
+}
+
+struct AsyncScanResult {
+    generation: u64,
+    folders: Vec<FolderEntry>,
+    selected: Option<PathBuf>,
+    canvases: Vec<EtchSummary>,
 }
 
 pub struct GalleryState {
@@ -74,6 +88,9 @@ pub struct GalleryState {
     modal: Option<GalleryModal>,
     thumbs: HashMap<PathBuf, CachedThumb>,
     folder_thumbs: HashMap<PathBuf, TextureHandle>,
+    frame_seq: u64,
+    scan_generation: u64,
+    scan_rx: Option<Receiver<AsyncScanResult>>,
 }
 
 impl GalleryState {
@@ -88,6 +105,9 @@ impl GalleryState {
             modal: None,
             thumbs: HashMap::new(),
             folder_thumbs: HashMap::new(),
+            frame_seq: 0,
+            scan_generation: 0,
+            scan_rx: None,
         }
     }
 
@@ -99,9 +119,10 @@ impl GalleryState {
         self.modal = None;
     }
 
-    /// Re-scans folders and canvases on disk without blocking on unchanged thumbnails.
-    /// Scans each folder only once (reusing the selected folder's summaries).
+    /// Re-scans folders and canvases synchronously on disk (used during startup/CLI init).
     pub fn refresh(&mut self) {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        self.scan_rx = None;
         let (folders, selected, canvases) = crate::storage::list_folders_with_selected(
             &self.library_root,
             self.selected_folder.as_deref(),
@@ -110,29 +131,111 @@ impl GalleryState {
         self.folders = folders;
         self.selected_folder = selected;
         self.canvases = canvases;
-        // Clear folder preview texture cache on refresh so updated thumbs appear.
         self.folder_thumbs.clear();
+    }
+
+    /// Re-scans folders and canvases off-thread so Gallery entry / folder switches stay instant.
+    pub fn refresh_async(&mut self, on_done: impl Fn() + Send + 'static) {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let generation = self.scan_generation;
+        let root = self.library_root.clone();
+        let selected = self.selected_folder.clone();
+        let sort_mode = self.sort_mode;
+        let (tx, rx) = mpsc::channel();
+        self.scan_rx = Some(rx);
+
+        let _ = thread::Builder::new()
+            .name("etch-gallery-scan".to_owned())
+            .spawn(move || {
+                let (folders, selected, canvases) = crate::storage::list_folders_with_selected(
+                    &root,
+                    selected.as_deref(),
+                    sort_mode,
+                );
+                let _ = tx.send(AsyncScanResult {
+                    generation,
+                    folders,
+                    selected,
+                    canvases,
+                });
+                on_done();
+            });
+    }
+
+    /// Applies any completed background scan whose generation matches the latest request.
+    pub fn poll_async_refresh(&mut self) -> bool {
+        let Some(rx) = &self.scan_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.scan_rx = None;
+                if res.generation == self.scan_generation {
+                    self.folders = res.folders;
+                    self.selected_folder = res.selected;
+                    self.canvases = res.canvases;
+                    self.folder_thumbs.clear();
+                    return true;
+                }
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.scan_rx = None;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
     }
 
     pub fn invalidate_thumb(&mut self, path: &Path) {
         self.thumbs.remove(path);
     }
+
+    fn evict_stale_thumbs(&mut self) {
+        if self.thumbs.len() <= MAX_RESIDENT_THUMBS {
+            return;
+        }
+        let current = self.frame_seq;
+        let mut evictable: Vec<(u64, PathBuf)> = self
+            .thumbs
+            .iter()
+            .filter(|(_, c)| c.last_used_frame < current)
+            .map(|(p, c)| (c.last_used_frame, p.clone()))
+            .collect();
+        if evictable.is_empty() {
+            return;
+        }
+        evictable.sort_unstable_by_key(|(f, _)| *f);
+        let to_drop = self.thumbs.len().saturating_sub(MAX_RESIDENT_THUMBS);
+        for (_, path) in evictable.into_iter().take(to_drop) {
+            self.thumbs.remove(&path);
+        }
+    }
 }
 
-fn get_or_upload_thumb(
+fn get_or_upload_thumb_budgeted(
     thumbs: &mut HashMap<PathBuf, CachedThumb>,
     ctx: &egui::Context,
     summary: &EtchSummary,
+    frame_seq: u64,
+    decode_budget: &mut usize,
+    needs_more_frames: &mut bool,
 ) -> Option<TextureHandle> {
-    if let Some(cached) = thumbs.get(&summary.path)
+    if let Some(cached) = thumbs.get_mut(&summary.path)
         && cached.modified_secs == summary.meta.modified_secs
         && cached.thumb_len == summary.thumb_png.len()
     {
+        cached.last_used_frame = frame_seq;
         return Some(cached.handle.clone());
     }
     if summary.thumb_png.is_empty() {
         return None;
     }
+    if *decode_budget == 0 {
+        *needs_more_frames = true;
+        return None;
+    }
+    *decode_budget -= 1;
     let img = image::load_from_memory_with_format(&summary.thumb_png, image::ImageFormat::Png)
         .ok()?;
     let rgba = img.to_rgba8();
@@ -148,21 +251,29 @@ fn get_or_upload_thumb(
         CachedThumb {
             modified_secs: summary.meta.modified_secs,
             thumb_len: summary.thumb_png.len(),
+            last_used_frame: frame_seq,
             handle: handle.clone(),
         },
     );
     Some(handle)
 }
 
-fn get_or_upload_folder_thumb(
+fn get_or_upload_folder_thumb_budgeted(
     folder_thumbs: &mut HashMap<PathBuf, TextureHandle>,
     ctx: &egui::Context,
     folder: &FolderEntry,
+    decode_budget: &mut usize,
+    needs_more_frames: &mut bool,
 ) -> Option<TextureHandle> {
     if let Some(h) = folder_thumbs.get(&folder.path) {
         return Some(h.clone());
     }
     let bytes = folder.preview_thumb_png.as_deref()?;
+    if *decode_budget == 0 {
+        *needs_more_frames = true;
+        return None;
+    }
+    *decode_budget -= 1;
     let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -181,19 +292,26 @@ pub fn show_gallery(
     state: &mut GalleryState,
     active_canvas_path: Option<&Path>,
 ) -> Option<GalleryAction> {
+    state.poll_async_refresh();
+    state.frame_seq = state.frame_seq.wrapping_add(1);
+    let frame_seq = state.frame_seq;
     let ctx = ui.ctx().clone();
     let mut action: Option<GalleryAction> = None;
+    let mut needs_more_frames = false;
+    let mut folder_budget = MAX_FOLDER_THUMBS_PER_FRAME;
 
-    // Pre-upload thumbnails by borrowing summaries & folders directly (zero per-frame cloning).
-    let card_textures: Vec<Option<TextureHandle>> = state
-        .canvases
-        .iter()
-        .map(|summary| get_or_upload_thumb(&mut state.thumbs, &ctx, summary))
-        .collect();
     let folder_textures: Vec<Option<TextureHandle>> = state
         .folders
         .iter()
-        .map(|folder| get_or_upload_folder_thumb(&mut state.folder_thumbs, &ctx, folder))
+        .map(|folder| {
+            get_or_upload_folder_thumb_budgeted(
+                &mut state.folder_thumbs,
+                &ctx,
+                folder,
+                &mut folder_budget,
+                &mut needs_more_frames,
+            )
+        })
         .collect();
 
     // ── Left Sidebar: Real Local Folders ─────────────────────────────────────
@@ -531,28 +649,49 @@ pub fn show_gallery(
                     );
                 });
             } else {
-                // Responsive thumbnail grid
+                // Virtualized responsive thumbnail grid: only lays out & decodes visible rows.
                 let avail_w = ui.available_width();
                 let gap = 16.0f32;
+                let row_gap = 18.0f32;
                 let cols = ((avail_w + gap) / 236.0).floor().max(2.0) as usize;
                 let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
                 let thumb_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+                let card_h = thumb_h + 44.0;
+                let card_rows = visible_indices.len().div_ceil(cols);
+                let total_rows = card_rows + 1; // +1 bottom breathing-room row for `+ New Drawing` pill
+                let mut thumb_budget = MAX_THUMBS_PER_FRAME;
 
                 egui::ScrollArea::vertical()
                     .id_salt("etch_gallery_grid_scroll")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for row_chunk in visible_indices.chunks(cols) {
+                    .show_rows(ui, card_h, total_rows, |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = row_gap;
+                        for row_idx in row_range.clone() {
+                            if row_idx >= card_rows {
+                                ui.allocate_space(Vec2::new(1.0, card_h.min(64.0)));
+                                continue;
+                            }
+                            let start = row_idx * cols;
+                            let end = (start + cols).min(visible_indices.len());
+                            let row_chunk = &visible_indices[start..end];
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
                                 for &idx in row_chunk {
                                     let summary = &state.canvases[idx];
+                                    let tex = get_or_upload_thumb_budgeted(
+                                        &mut state.thumbs,
+                                        &ctx,
+                                        summary,
+                                        frame_seq,
+                                        &mut thumb_budget,
+                                        &mut needs_more_frames,
+                                    );
                                     let is_open = active_canvas_path
                                         .is_some_and(|p| p == summary.path.as_path());
                                     if let Some(card_act) = draw_canvas_card(
                                         ui,
                                         summary,
-                                        card_textures[idx].as_ref(),
+                                        tex.as_ref(),
                                         card_w,
                                         thumb_h,
                                         is_open,
@@ -563,11 +702,32 @@ pub fn show_gallery(
                                     }
                                 }
                             });
-                            ui.add_space(18.0);
                         }
-                        // Bottom breathing room for floating `+ New Drawing` pill
-                        ui.add_space(64.0);
+                        // Prefetch 1 row below viewport if decode budget remains.
+                        if thumb_budget > 0 && row_range.end < card_rows {
+                            let start = row_range.end * cols;
+                            let end = (start + cols).min(visible_indices.len());
+                            for &idx in &visible_indices[start..end] {
+                                if thumb_budget == 0 {
+                                    break;
+                                }
+                                let summary = &state.canvases[idx];
+                                let mut dummy = false;
+                                let _ = get_or_upload_thumb_budgeted(
+                                    &mut state.thumbs,
+                                    &ctx,
+                                    summary,
+                                    frame_seq,
+                                    &mut thumb_budget,
+                                    &mut dummy,
+                                );
+                            }
+                        }
                     });
+                state.evict_stale_thumbs();
+            }
+            if needs_more_frames {
+                ctx.request_repaint();
             }
         });
 

@@ -1,6 +1,6 @@
 //! Canvas document: stroke storage, `rstar` R-tree spatial index, and command-pattern undo/redo.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use glam::DVec2;
 use rstar::{AABB, RTree, RTreeObject};
@@ -10,6 +10,12 @@ use crate::ink::{Aabb, InkKind, Stroke};
 
 /// Maximum number of undo steps kept in history.
 const HISTORY_LIMIT: usize = 1000;
+/// Minimum undo steps always retained regardless of byte budget so a single large op is never evicted.
+const MIN_UNDO_STEPS: usize = 8;
+/// Soft RAM budget for undo history (256 MiB).
+const HISTORY_RAM_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+/// Threshold above which batch stroke R-tree mutations use `RTree::bulk_load`.
+const RTREE_BULK_REBUILD_THRESHOLD: usize = 2048;
 /// Maximum nesting depth of groups on any single element (matches `.etch` v3 format cap).
 pub const MAX_GROUP_CHAIN_LEN: usize = 256;
 /// Maximum total element-to-group references across a document (matches `.etch` v3 format cap).
@@ -118,6 +124,60 @@ enum Op {
     Groups(GroupDelta),
 }
 
+impl Op {
+    fn estimated_ram_bytes(&self) -> usize {
+        let group_bytes = |g: &GroupDelta| -> usize {
+            g.entries
+                .iter()
+                .map(|(_, chain)| {
+                    std::mem::size_of::<(u64, Vec<u64>)>()
+                        + chain.len() * std::mem::size_of::<u64>()
+                })
+                .sum()
+        };
+        let strokes_bytes = |strokes: &[Stroke]| -> usize {
+            strokes.len() * std::mem::size_of::<Stroke>()
+                + strokes
+                    .iter()
+                    .map(|s| s.points.len() * std::mem::size_of::<crate::ink::StrokePoint>())
+                    .sum::<usize>()
+        };
+        let images_bytes = |images: &[CanvasImage]| -> usize {
+            let mut seen = HashSet::new();
+            let mut assets = 0usize;
+            for img in images {
+                if seen.insert(img.data.asset_id) {
+                    assets += std::mem::size_of::<crate::images::ImageData>()
+                        + img.data.estimated_ram_bytes();
+                }
+            }
+            images.len() * std::mem::size_of::<CanvasImage>() + assets
+        };
+        match self {
+            Op::Remove { ids, groups } => ids.len() * std::mem::size_of::<u64>() + group_bytes(groups),
+            Op::Insert { strokes, groups } => strokes_bytes(strokes) + group_bytes(groups),
+            Op::Replace {
+                remove,
+                insert,
+                groups,
+            } => remove.len() * std::mem::size_of::<u64>() + strokes_bytes(insert) + group_bytes(groups),
+            Op::MixedReplace {
+                remove_strokes,
+                insert_strokes,
+                remove_images,
+                insert_images,
+                groups,
+            } => {
+                (remove_strokes.len() + remove_images.len()) * std::mem::size_of::<u64>()
+                    + strokes_bytes(insert_strokes)
+                    + images_bytes(insert_images)
+                    + group_bytes(groups)
+            }
+            Op::Groups(groups) => group_bytes(groups),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Document {
     strokes: BTreeMap<u64, Stroke>,
@@ -133,7 +193,8 @@ pub struct Document {
     next_group_id: u64,
     revision: u64,
     changes: Vec<DocChange>,
-    undo_stack: Vec<Op>,
+    undo_stack: VecDeque<Op>,
+    undo_ram_bytes: usize,
     redo_stack: Vec<Op>,
 }
 
@@ -824,9 +885,10 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(op) = self.undo_stack.pop() else {
+        let Some(op) = self.undo_stack.pop_back() else {
             return false;
         };
+        self.undo_ram_bytes = self.undo_ram_bytes.saturating_sub(op.estimated_ram_bytes());
         let inverse = self.apply(op);
         self.redo_stack.push(inverse);
         true
@@ -842,10 +904,20 @@ impl Document {
     }
 
     fn push_undo(&mut self, op: Op) {
-        if self.undo_stack.len() >= HISTORY_LIMIT {
-            self.undo_stack.remove(0);
+        self.undo_ram_bytes = self.undo_ram_bytes.saturating_add(op.estimated_ram_bytes());
+        self.undo_stack.push_back(op);
+        while self.undo_stack.len() > HISTORY_LIMIT
+            || (self.undo_stack.len() > MIN_UNDO_STEPS
+                && self.undo_ram_bytes > HISTORY_RAM_BUDGET_BYTES)
+        {
+            if let Some(evicted) = self.undo_stack.pop_front() {
+                self.undo_ram_bytes = self
+                    .undo_ram_bytes
+                    .saturating_sub(evicted.estimated_ram_bytes());
+            } else {
+                break;
+            }
         }
-        self.undo_stack.push(op);
     }
 
     fn apply(&mut self, op: Op) -> Op {
@@ -1107,13 +1179,25 @@ impl Document {
     }
 
     fn remove_ids(&mut self, ids: Vec<u64>) -> Vec<Stroke> {
+        let bulk_rebuild = ids.len() >= RTREE_BULK_REBUILD_THRESHOLD
+            || (self.rtree.size() > 256 && ids.len().saturating_mul(4) >= self.rtree.size());
         let mut removed = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(stroke) = self.strokes.remove(&id) {
-                self.rtree.remove(&SpatialEntry::of_stroke(&stroke));
+                if !bulk_rebuild {
+                    self.rtree.remove(&SpatialEntry::of_stroke(&stroke));
+                }
                 self.changes.push(DocChange::Removed(id));
                 removed.push(stroke);
             }
+        }
+        if bulk_rebuild && !removed.is_empty() {
+            self.rtree = RTree::bulk_load(
+                self.strokes
+                    .values()
+                    .map(SpatialEntry::of_stroke)
+                    .collect(),
+            );
         }
         removed
     }
@@ -1122,17 +1206,28 @@ impl Document {
         // Re-insert in id order so GPU append order == original z-order.
         strokes.sort_unstable_by_key(|s| s.id);
         let ids: Vec<u64> = strokes.iter().map(|s| s.id).collect();
-        let bulk = self.rtree.size() == 0 && strokes.len() > 1024;
-        if bulk {
+        let bulk_from_empty = self.rtree.size() == 0 && strokes.len() > 1024;
+        let bulk_rebuild = !bulk_from_empty
+            && (strokes.len() >= RTREE_BULK_REBUILD_THRESHOLD
+                || (self.rtree.size() > 256 && strokes.len().saturating_mul(4) >= self.rtree.size()));
+        if bulk_from_empty {
             self.rtree = RTree::bulk_load(strokes.iter().map(SpatialEntry::of_stroke).collect());
         }
         for stroke in strokes {
-            if !bulk {
+            if !bulk_from_empty && !bulk_rebuild {
                 self.rtree.insert(SpatialEntry::of_stroke(&stroke));
             }
             self.changes.push(DocChange::Added(stroke.id));
             self.next_id = self.next_id.max(stroke.id + 1);
             self.strokes.insert(stroke.id, stroke);
+        }
+        if bulk_rebuild {
+            self.rtree = RTree::bulk_load(
+                self.strokes
+                    .values()
+                    .map(SpatialEntry::of_stroke)
+                    .collect(),
+            );
         }
         ids
     }
@@ -1239,6 +1334,13 @@ impl Document {
                 .sum::<usize>();
 
         stroke_structs + stroke_points + image_structs + image_assets + rtree_bytes + group_bytes
+    }
+
+    /// Estimates CPU RAM retained by the undo and redo history stacks.
+    #[allow(dead_code)]
+    pub fn estimated_history_ram_bytes(&self) -> usize {
+        let redo_bytes: usize = self.redo_stack.iter().map(Op::estimated_ram_bytes).sum();
+        self.undo_ram_bytes.saturating_add(redo_bytes)
     }
 }
 
