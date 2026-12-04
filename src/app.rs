@@ -83,7 +83,10 @@ struct HoverSelectKey {
     cam_x: u64,
     cam_y: u64,
     cam_zoom: u64,
+    viewport_x: u64,
+    viewport_y: u64,
     scale_factor: u64,
+    doc_instance_id: u64,
     doc_rev: u64,
     tool: ActiveTool,
     drag_action: DragAction,
@@ -98,8 +101,9 @@ struct HoverSelectCache {
 
 #[derive(Default)]
 struct SelectionGroupCache {
+    doc_instance_id: u64,
     doc_rev: u64,
-    ids_hash: u64,
+    chunks_hash: u64,
     ids_len: usize,
     chunk_count: usize,
     valid: bool,
@@ -107,11 +111,19 @@ struct SelectionGroupCache {
     chunk_is_single_group: Vec<bool>,
 }
 
-fn hash_u64_slice(ids: &[u64]) -> u64 {
+fn hash_selection_chunks(sel: &Selection) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &id in ids {
-        h ^= id;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, sel.chunks.len() as u64);
+    for chunk in &sel.chunks {
+        mix(&mut h, chunk.ids.len() as u64);
+        for &id in chunk.ids.iter() {
+            mix(&mut h, id);
+        }
+        mix(&mut h, 0xffff_ffff_ffff_ffff);
     }
     h
 }
@@ -1005,7 +1017,10 @@ impl EtchApp {
             cam_x: self.camera.center.x.to_bits(),
             cam_y: self.camera.center.y.to_bits(),
             cam_zoom: self.camera.zoom.to_bits(),
+            viewport_x: self.camera.viewport.x.to_bits(),
+            viewport_y: self.camera.viewport.y.to_bits(),
             scale_factor: self.scale_factor.to_bits(),
+            doc_instance_id: self.doc.instance_id(),
             doc_rev: self.doc.revision(),
             tool: self.tool,
             drag_action: self.drag_action,
@@ -1042,16 +1057,18 @@ impl EtchApp {
     }
 
     fn cached_selection_group_summary(&self) -> (crate::document::SelectionGroupInfo, Vec<bool>) {
+        let doc_instance_id = self.doc.instance_id();
         let doc_rev = self.doc.revision();
         let ids_len = self.selection.ids.len();
-        let ids_hash = hash_u64_slice(&self.selection.ids);
+        let chunks_hash = hash_selection_chunks(&self.selection);
         let chunk_count = self.selection.chunks.len();
         {
             let cache = self.selection_group_cache.borrow();
             if cache.valid
+                && cache.doc_instance_id == doc_instance_id
                 && cache.doc_rev == doc_rev
                 && cache.ids_len == ids_len
-                && cache.ids_hash == ids_hash
+                && cache.chunks_hash == chunks_hash
                 && cache.chunk_count == chunk_count
             {
                 return (cache.info, cache.chunk_is_single_group.clone());
@@ -1065,9 +1082,10 @@ impl EtchApp {
             .map(|c| self.doc.selection_group_info(&c.ids).is_single_group)
             .collect();
         let mut cache = self.selection_group_cache.borrow_mut();
+        cache.doc_instance_id = doc_instance_id;
         cache.doc_rev = doc_rev;
         cache.ids_len = ids_len;
-        cache.ids_hash = ids_hash;
+        cache.chunks_hash = chunks_hash;
         cache.chunk_count = chunk_count;
         cache.valid = true;
         cache.info = info;
@@ -1656,10 +1674,13 @@ impl EtchApp {
                     && let Some(builder) = &mut self.builder
                 {
                     builder.set_straight(shift);
-                    builder.push_with_pressure(
+                    builder.push_with_pressure_dt(
                         self.camera.screen_to_world(pos),
                         self.last_pen_pressure,
+                        self.last_pen_dt_secs.take(),
                     );
+                } else {
+                    self.last_pen_dt_secs = None;
                 }
                 if cancelled {
                     self.builder = None;
@@ -5067,10 +5088,16 @@ impl ApplicationHandler<AppEvent> for EtchApp {
             || self.startup.stress_images > 0;
 
         if self.startup.demo_gallery {
-            let root = self.startup.library_root.clone().unwrap_or_else(|| {
-                std::env::temp_dir().join(format!("etch_demo_gallery_{}", std::process::id()))
-            });
-            populate_demo_gallery(&root);
+            // Never wipe an existing user library root; always populate a fresh subdirectory.
+            let base = self
+                .startup
+                .library_root
+                .clone()
+                .unwrap_or_else(std::env::temp_dir);
+            let root = base.join(format!("etch_demo_gallery_{}", std::process::id()));
+            if let Err(err) = populate_demo_gallery(&root) {
+                eprintln!("[etch] demo gallery skipped: {err}");
+            }
             self.library_root = root.clone();
             self.gallery = GalleryState::new(root.clone());
             self.gallery.selected_folder = Some(root.join("Gate CSE"));
@@ -5361,8 +5388,14 @@ impl ApplicationHandler<AppEvent> for EtchApp {
                 self.space_held = false;
                 self.space_panned = false;
                 self.zoom_key_held = false;
+                if let Some(prev) = self
+                    .revert_tool_after_drag
+                    .take()
+                    .or_else(|| self.temp_tool.take().map(|t| t.prev_tool))
+                {
+                    self.select_tool(prev);
+                }
                 self.temp_tool = None;
-                self.revert_tool_after_drag = None;
                 self.ui.wheel_popup = None;
                 self.drag_action = DragAction::None;
                 self.update_cursor_icon();
@@ -7082,14 +7115,20 @@ fn configure_egui_theme(ctx: &egui::Context) {
 
 /// Populates a realistic local folder library (`Gate CSE/`, `nptel/`, `Algorithms/`) with real
 /// `.etch` files and rendered thumbnails for `--demo-gallery` verification screenshots.
-fn populate_demo_gallery(root: &Path) {
-    let _ = std::fs::remove_dir_all(root);
+/// Refuses to overwrite or delete an existing directory.
+fn populate_demo_gallery(root: &Path) -> Result<(), String> {
+    if root.exists() {
+        return Err(format!(
+            "Demo gallery directory already exists: {}",
+            root.display()
+        ));
+    }
     let gate = root.join("Gate CSE");
     let nptel = root.join("nptel");
     let algo = root.join("Algorithms");
-    let _ = std::fs::create_dir_all(&gate);
-    let _ = std::fs::create_dir_all(&nptel);
-    let _ = std::fs::create_dir_all(&algo);
+    std::fs::create_dir_all(&gate).map_err(|e| format!("create demo dir: {e}"))?;
+    std::fs::create_dir_all(&nptel).map_err(|e| format!("create demo dir: {e}"))?;
+    std::fs::create_dir_all(&algo).map_err(|e| format!("create demo dir: {e}"))?;
 
     let now = unix_now_secs();
     let cam = Camera::new(1440, 900);
@@ -7235,4 +7274,5 @@ fn populate_demo_gallery(root: &Path) {
         let snap = EtchSnapshot::capture(&doc, &cam, CanvasBg::AhmniSlate, true, now - 86_400 * 7);
         let _ = save_etch_atomic(&algo.join("Dynamic Programming.etch"), &snap);
     }
+    Ok(())
 }

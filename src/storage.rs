@@ -154,6 +154,7 @@ pub struct EtchSnapshot {
     pub images: Vec<CanvasImage>,
     pub element_groups: BTreeMap<u64, Vec<u64>>,
     pub meta: EtchMetadata,
+    pub doc_instance_id: u64,
     pub doc_revision: u64,
 }
 
@@ -184,6 +185,7 @@ impl EtchSnapshot {
             images,
             element_groups,
             meta,
+            doc_instance_id: doc.instance_id(),
             doc_revision: doc.revision(),
         }
     }
@@ -1303,6 +1305,7 @@ fn read_etch_summary_raw(read_from: &Path, logical_path: &Path) -> Result<EtchSu
             images: loaded.doc.images().cloned().collect(),
             element_groups: loaded.doc.all_element_groups().clone(),
             meta: loaded.meta,
+            doc_instance_id: loaded.doc.instance_id(),
             doc_revision: loaded.doc.revision(),
         };
         if let Ok(fresh_thumb) = render_thumbnail_png(&snap, THUMB_WIDTH, THUMB_HEIGHT) {
@@ -2048,6 +2051,7 @@ pub struct AutoSaveWorker {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ThumbCacheKey {
+    doc_instance_id: u64,
     doc_revision: u64,
     canvas_bg: CanvasBg,
     grid_enabled: bool,
@@ -2095,6 +2099,7 @@ impl AutoSaveWorker {
                     };
 
                     let key = ThumbCacheKey {
+                        doc_instance_id: snapshot.doc_instance_id,
                         doc_revision: snapshot.doc_revision,
                         canvas_bg: snapshot.meta.canvas_bg,
                         grid_enabled: snapshot.meta.grid_enabled,
@@ -2358,9 +2363,20 @@ pub fn list_canvases(folder: &Path, sort: SortMode) -> Vec<EtchSummary> {
     items
 }
 
+fn validate_visible_folder_name(name: &str) -> Result<(), String> {
+    if name.starts_with('.') {
+        return Err("Folder names cannot start with '.'".to_owned());
+    }
+    if name.eq_ignore_ascii_case("Exports") {
+        return Err("\"Exports\" is reserved for exported PNGs".to_owned());
+    }
+    Ok(())
+}
+
 pub fn create_folder(root: &Path, raw_name: &str) -> Result<PathBuf, String> {
     ensure_library_root(root)?;
     let name = sanitize_name(raw_name);
+    validate_visible_folder_name(&name)?;
     let path = root.join(&name);
     if path.exists() {
         return Err(format!("Folder \"{name}\" already exists"));
@@ -2371,6 +2387,7 @@ pub fn create_folder(root: &Path, raw_name: &str) -> Result<PathBuf, String> {
 
 pub fn rename_folder(old_path: &Path, new_raw_name: &str) -> Result<PathBuf, String> {
     let name = sanitize_name(new_raw_name);
+    validate_visible_folder_name(&name)?;
     let new_path = old_path.with_file_name(&name);
     if new_path == old_path {
         return Ok(new_path);
@@ -2415,6 +2432,7 @@ pub fn create_new_canvas(folder: &Path, base_name: &str, bg: CanvasBg) -> Result
         images: Vec::new(),
         element_groups: BTreeMap::new(),
         meta,
+        doc_instance_id: 0,
         doc_revision: 0,
     };
     save_etch_atomic(&path, &snap)?;

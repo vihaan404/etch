@@ -184,7 +184,10 @@ mod imp {
                     y: sy.floor() as i32,
                 };
                 if unsafe { ScreenToClient(hwnd, &mut pt) } != 0 {
-                    return Some((pt.x as f64 + sx.fract(), pt.y as f64 + sy.fract()));
+                    return Some((
+                        pt.x as f64 + (sx - sx.floor()),
+                        pt.y as f64 + (sy - sy.floor()),
+                    ));
                 }
             }
         }

@@ -1,6 +1,9 @@
 //! Canvas document: stroke storage, `rstar` R-tree spatial index, and command-pattern undo/redo.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DOC_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 use glam::DVec2;
 use rstar::{AABB, RTree, RTreeObject};
@@ -191,6 +194,7 @@ pub struct Document {
     group_members: BTreeMap<u64, Vec<u64>>,
     next_id: u64,
     next_group_id: u64,
+    instance_id: u64,
     revision: u64,
     changes: Vec<DocChange>,
     undo_stack: VecDeque<Op>,
@@ -203,7 +207,23 @@ impl Document {
         Self {
             next_id: 1,
             next_group_id: 1,
+            instance_id: NEXT_DOC_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             ..Default::default()
+        }
+    }
+
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    #[inline]
+    fn note_existing_id(&mut self, id: u64) {
+        if id < u64::MAX - 1 {
+            if self.next_id <= id {
+                self.next_id = id + 1;
+            }
+        } else if self.next_id >= u64::MAX - 1 || self.next_id == 0 {
+            self.next_id = 1;
         }
     }
 
@@ -284,7 +304,7 @@ impl Document {
             doc.rtree = RTree::bulk_load(strokes.iter().map(SpatialEntry::of_stroke).collect());
         }
         for s in strokes {
-            doc.next_id = doc.next_id.max(s.id.saturating_add(1));
+            doc.note_existing_id(s.id);
             doc.changes.push(DocChange::Added(s.id));
             doc.strokes.insert(s.id, s);
         }
@@ -294,7 +314,7 @@ impl Document {
                 RTree::bulk_load(images.iter().map(SpatialEntry::of_image).collect());
         }
         for img in images {
-            doc.next_id = doc.next_id.max(img.id.saturating_add(1));
+            doc.note_existing_id(img.id);
             doc.changes.push(DocChange::ImageAdded(img.id));
             doc.images.insert(img.id, img);
         }
@@ -406,10 +426,26 @@ impl Document {
         self.revision
     }
 
+    /// Allocates a fresh, valid, unoccupied element ID in `1..u64::MAX`, safely wrapping
+    /// past `u64::MAX - 1` if a loaded file used high element IDs.
     pub fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+        let mut candidate = self.next_id;
+        if candidate == 0 || candidate == u64::MAX {
+            candidate = 1;
+        }
+        while self.strokes.contains_key(&candidate) || self.images.contains_key(&candidate) {
+            candidate = if candidate < u64::MAX - 1 {
+                candidate + 1
+            } else {
+                1
+            };
+        }
+        self.next_id = if candidate < u64::MAX - 1 {
+            candidate + 1
+        } else {
+            1
+        };
+        candidate
     }
 
     /// Allocates a fresh, valid, unoccupied group ID in `1..u64::MAX`, safely wrapping
@@ -1218,7 +1254,7 @@ impl Document {
                 self.rtree.insert(SpatialEntry::of_stroke(&stroke));
             }
             self.changes.push(DocChange::Added(stroke.id));
-            self.next_id = self.next_id.max(stroke.id + 1);
+            self.note_existing_id(stroke.id);
             self.strokes.insert(stroke.id, stroke);
         }
         if bulk_rebuild {
@@ -1250,7 +1286,7 @@ impl Document {
         for img in images {
             self.image_rtree.insert(SpatialEntry::of_image(&img));
             self.changes.push(DocChange::ImageAdded(img.id));
-            self.next_id = self.next_id.max(img.id + 1);
+            self.note_existing_id(img.id);
             self.images.insert(img.id, img);
         }
         ids
@@ -1259,8 +1295,10 @@ impl Document {
     /// Generates `count` handwriting-like strokes around `center` (one undoable step).
     /// Used for the 50k+ stroke stress test (F9) and the `--stress` CLI flag.
     pub fn generate_stress(&mut self, center: DVec2, count: usize) {
-        let strokes = generate_stress_strokes(self.next_id, center, count);
-        self.next_id += count as u64;
+        let mut strokes = generate_stress_strokes(1, center, count);
+        for s in &mut strokes {
+            s.id = self.alloc_id();
+        }
         self.commit_add(strokes);
     }
 

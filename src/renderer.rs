@@ -919,6 +919,8 @@ impl Renderer {
                         self.hl_ranges_scratch.push(r);
                     }
                 }
+                let hidden_stroke_count =
+                    self.pen_ranges_scratch.len() + self.hl_ranges_scratch.len();
                 subtract_ranges(
                     &self.cached_pen_ranges,
                     &mut self.pen_ranges_scratch,
@@ -931,7 +933,7 @@ impl Renderer {
                 );
                 visible_strokes = self
                     .cached_visible_strokes
-                    .saturating_sub(scene.hidden_ids.len())
+                    .saturating_sub(hidden_stroke_count)
                     + scene.preview_strokes.len();
             }
         }

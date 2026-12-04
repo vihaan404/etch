@@ -63,12 +63,20 @@ enum GalleryModal {
 const MAX_THUMBS_PER_FRAME: usize = 4;
 const MAX_FOLDER_THUMBS_PER_FRAME: usize = 4;
 const MAX_RESIDENT_THUMBS: usize = 96;
+const MAX_RESIDENT_FOLDER_THUMBS: usize = 48;
+/// Reject malformed/oversized thumbnail PNGs before decoding or uploading to GPU.
+const MAX_THUMB_DIM: u32 = 2048;
 
 struct CachedThumb {
     modified_secs: u64,
     thumb_len: usize,
     last_used_frame: u64,
-    handle: TextureHandle,
+    handle: Option<TextureHandle>,
+}
+
+struct CachedFolderThumb {
+    last_used_frame: u64,
+    handle: Option<TextureHandle>,
 }
 
 struct AsyncScanResult {
@@ -87,7 +95,7 @@ pub struct GalleryState {
     pub search_query: String,
     modal: Option<GalleryModal>,
     thumbs: HashMap<PathBuf, CachedThumb>,
-    folder_thumbs: HashMap<PathBuf, TextureHandle>,
+    folder_thumbs: HashMap<PathBuf, CachedFolderThumb>,
     frame_seq: u64,
     scan_generation: u64,
     scan_rx: Option<Receiver<AsyncScanResult>>,
@@ -174,6 +182,8 @@ impl GalleryState {
                     self.folders = res.folders;
                     self.selected_folder = res.selected;
                     self.canvases = res.canvases;
+                    // Re-apply current sort mode in case the user toggled Sort while scan was in flight.
+                    crate::storage::sort_canvases(&mut self.canvases, self.sort_mode);
                     self.folder_thumbs.clear();
                     return true;
                 }
@@ -192,25 +202,67 @@ impl GalleryState {
     }
 
     fn evict_stale_thumbs(&mut self) {
-        if self.thumbs.len() <= MAX_RESIDENT_THUMBS {
-            return;
-        }
         let current = self.frame_seq;
-        let mut evictable: Vec<(u64, PathBuf)> = self
-            .thumbs
-            .iter()
-            .filter(|(_, c)| c.last_used_frame < current)
-            .map(|(p, c)| (c.last_used_frame, p.clone()))
-            .collect();
-        if evictable.is_empty() {
-            return;
+        if self.thumbs.len() > MAX_RESIDENT_THUMBS {
+            let mut evictable: Vec<(u64, PathBuf)> = self
+                .thumbs
+                .iter()
+                .filter(|(_, c)| c.last_used_frame < current)
+                .map(|(p, c)| (c.last_used_frame, p.clone()))
+                .collect();
+            if !evictable.is_empty() {
+                evictable.sort_unstable_by_key(|(f, _)| *f);
+                let to_drop = self.thumbs.len().saturating_sub(MAX_RESIDENT_THUMBS);
+                for (_, path) in evictable.into_iter().take(to_drop) {
+                    self.thumbs.remove(&path);
+                }
+            }
         }
-        evictable.sort_unstable_by_key(|(f, _)| *f);
-        let to_drop = self.thumbs.len().saturating_sub(MAX_RESIDENT_THUMBS);
-        for (_, path) in evictable.into_iter().take(to_drop) {
-            self.thumbs.remove(&path);
+        if self.folder_thumbs.len() > MAX_RESIDENT_FOLDER_THUMBS {
+            let mut evictable: Vec<(u64, PathBuf)> = self
+                .folder_thumbs
+                .iter()
+                .filter(|(_, c)| c.last_used_frame < current)
+                .map(|(p, c)| (c.last_used_frame, p.clone()))
+                .collect();
+            if !evictable.is_empty() {
+                evictable.sort_unstable_by_key(|(f, _)| *f);
+                let to_drop = self
+                    .folder_thumbs
+                    .len()
+                    .saturating_sub(MAX_RESIDENT_FOLDER_THUMBS);
+                for (_, path) in evictable.into_iter().take(to_drop) {
+                    self.folder_thumbs.remove(&path);
+                }
+            }
         }
     }
+}
+
+/// Checks PNG IHDR dimensions before full decode so malformed/oversized thumbnails can never
+/// trigger OOM allocations or exceed GPU texture limits.
+fn decode_thumbnail_png(bytes: &[u8]) -> Option<ColorImage> {
+    let reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .ok()?;
+    let info = reader.info();
+    if info.width == 0
+        || info.height == 0
+        || info.width > MAX_THUMB_DIM
+        || info.height > MAX_THUMB_DIM
+    {
+        return None;
+    }
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || w > MAX_THUMB_DIM || h > MAX_THUMB_DIM {
+        return None;
+    }
+    Some(ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        &rgba,
+    ))
 }
 
 fn get_or_upload_thumb_budgeted(
@@ -226,7 +278,7 @@ fn get_or_upload_thumb_budgeted(
         && cached.thumb_len == summary.thumb_png.len()
     {
         cached.last_used_frame = frame_seq;
-        return Some(cached.handle.clone());
+        return cached.handle.clone();
     }
     if summary.thumb_png.is_empty() {
         return None;
@@ -236,16 +288,14 @@ fn get_or_upload_thumb_budgeted(
         return None;
     }
     *decode_budget -= 1;
-    let img = image::load_from_memory_with_format(&summary.thumb_png, image::ImageFormat::Png)
-        .ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let color_image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-    let handle = ctx.load_texture(
-        format!("etch_thumb_{}", summary.path.display()),
-        color_image,
-        TextureOptions::LINEAR,
-    );
+    let handle = decode_thumbnail_png(&summary.thumb_png).map(|color_image| {
+        ctx.load_texture(
+            format!("etch_thumb_{}", summary.path.display()),
+            color_image,
+            TextureOptions::LINEAR,
+        )
+    });
+    // Cache both successes and decode failures (`None`) so corrupted previews never spin repaints.
     thumbs.insert(
         summary.path.clone(),
         CachedThumb {
@@ -255,18 +305,20 @@ fn get_or_upload_thumb_budgeted(
             handle: handle.clone(),
         },
     );
-    Some(handle)
+    handle
 }
 
 fn get_or_upload_folder_thumb_budgeted(
-    folder_thumbs: &mut HashMap<PathBuf, TextureHandle>,
+    folder_thumbs: &mut HashMap<PathBuf, CachedFolderThumb>,
     ctx: &egui::Context,
     folder: &FolderEntry,
+    frame_seq: u64,
     decode_budget: &mut usize,
     needs_more_frames: &mut bool,
 ) -> Option<TextureHandle> {
-    if let Some(h) = folder_thumbs.get(&folder.path) {
-        return Some(h.clone());
+    if let Some(cached) = folder_thumbs.get_mut(&folder.path) {
+        cached.last_used_frame = frame_seq;
+        return cached.handle.clone();
     }
     let bytes = folder.preview_thumb_png.as_deref()?;
     if *decode_budget == 0 {
@@ -274,17 +326,21 @@ fn get_or_upload_folder_thumb_budgeted(
         return None;
     }
     *decode_budget -= 1;
-    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let color_image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-    let handle = ctx.load_texture(
-        format!("etch_fthumb_{}", folder.path.display()),
-        color_image,
-        TextureOptions::LINEAR,
+    let handle = decode_thumbnail_png(bytes).map(|color_image| {
+        ctx.load_texture(
+            format!("etch_fthumb_{}", folder.path.display()),
+            color_image,
+            TextureOptions::LINEAR,
+        )
+    });
+    folder_thumbs.insert(
+        folder.path.clone(),
+        CachedFolderThumb {
+            last_used_frame: frame_seq,
+            handle: handle.clone(),
+        },
     );
-    folder_thumbs.insert(folder.path.clone(), handle.clone());
-    Some(handle)
+    handle
 }
 
 pub fn show_gallery(
@@ -299,20 +355,6 @@ pub fn show_gallery(
     let mut action: Option<GalleryAction> = None;
     let mut needs_more_frames = false;
     let mut folder_budget = MAX_FOLDER_THUMBS_PER_FRAME;
-
-    let folder_textures: Vec<Option<TextureHandle>> = state
-        .folders
-        .iter()
-        .map(|folder| {
-            get_or_upload_folder_thumb_budgeted(
-                &mut state.folder_thumbs,
-                &ctx,
-                folder,
-                &mut folder_budget,
-                &mut needs_more_frames,
-            )
-        })
-        .collect();
 
     // ── Left Sidebar: Real Local Folders ─────────────────────────────────────
     egui::Panel::left("etch_gallery_sidebar")
@@ -364,7 +406,7 @@ pub fn show_gallery(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
 
-                    for (idx, folder) in state.folders.iter().enumerate() {
+                    for folder in &state.folders {
                         let is_selected = state
                             .selected_folder
                             .as_ref()
@@ -374,6 +416,18 @@ pub fn show_gallery(
                             Vec2::new(ui.available_width(), row_h),
                             Sense::click(),
                         );
+                        let folder_tex = if ui.is_rect_visible(row_rect) {
+                            get_or_upload_folder_thumb_budgeted(
+                                &mut state.folder_thumbs,
+                                &ctx,
+                                folder,
+                                frame_seq,
+                                &mut folder_budget,
+                                &mut needs_more_frames,
+                            )
+                        } else {
+                            None
+                        };
                         let painter = ui.painter();
 
                         let bg = if is_selected {
@@ -398,7 +452,7 @@ pub fn show_gallery(
                             Vec2::new(36.0, 24.0),
                         );
                         painter.rect_filled(thumb_rect, 4.0, Color32::from_rgb(8, 10, 14));
-                        if let Some(tex) = &folder_textures[idx] {
+                        if let Some(tex) = &folder_tex {
                             painter.image(
                                 tex.id(),
                                 thumb_rect,
@@ -661,69 +715,73 @@ pub fn show_gallery(
                 let total_rows = card_rows + 1; // +1 bottom breathing-room row for `+ New Drawing` pill
                 let mut thumb_budget = MAX_THUMBS_PER_FRAME;
 
-                egui::ScrollArea::vertical()
-                    .id_salt("etch_gallery_grid_scroll")
-                    .auto_shrink([false, false])
-                    .show_rows(ui, card_h, total_rows, |ui, row_range| {
-                        ui.spacing_mut().item_spacing.y = row_gap;
-                        for row_idx in row_range.clone() {
-                            if row_idx >= card_rows {
-                                ui.allocate_space(Vec2::new(1.0, card_h.min(64.0)));
-                                continue;
+                // Set `item_spacing.y` on a scoped parent BEFORE `show_rows` so egui's virtual
+                // scroll stride matches the actual rendered row spacing without jumping.
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = row_gap;
+                    egui::ScrollArea::vertical()
+                        .id_salt("etch_gallery_grid_scroll")
+                        .auto_shrink([false, false])
+                        .show_rows(ui, card_h, total_rows, |ui, row_range| {
+                            for row_idx in row_range.clone() {
+                                if row_idx >= card_rows {
+                                    ui.allocate_space(Vec2::new(1.0, card_h));
+                                    continue;
+                                }
+                                let start = row_idx * cols;
+                                let end = (start + cols).min(visible_indices.len());
+                                let row_chunk = &visible_indices[start..end];
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
+                                    for &idx in row_chunk {
+                                        let summary = &state.canvases[idx];
+                                        let tex = get_or_upload_thumb_budgeted(
+                                            &mut state.thumbs,
+                                            &ctx,
+                                            summary,
+                                            frame_seq,
+                                            &mut thumb_budget,
+                                            &mut needs_more_frames,
+                                        );
+                                        let is_open = active_canvas_path
+                                            .is_some_and(|p| p == summary.path.as_path());
+                                        if let Some(card_act) = draw_canvas_card(
+                                            ui,
+                                            summary,
+                                            tex.as_ref(),
+                                            card_w,
+                                            thumb_h,
+                                            is_open,
+                                            &state.folders,
+                                            &mut state.modal,
+                                        ) {
+                                            action = Some(card_act);
+                                        }
+                                    }
+                                });
                             }
-                            let start = row_idx * cols;
-                            let end = (start + cols).min(visible_indices.len());
-                            let row_chunk = &visible_indices[start..end];
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
-                                for &idx in row_chunk {
+                            // Prefetch 1 row below viewport if decode budget remains.
+                            if thumb_budget > 0 && row_range.end < card_rows {
+                                let start = row_range.end * cols;
+                                let end = (start + cols).min(visible_indices.len());
+                                for &idx in &visible_indices[start..end] {
+                                    if thumb_budget == 0 {
+                                        break;
+                                    }
                                     let summary = &state.canvases[idx];
-                                    let tex = get_or_upload_thumb_budgeted(
+                                    let mut dummy = false;
+                                    let _ = get_or_upload_thumb_budgeted(
                                         &mut state.thumbs,
                                         &ctx,
                                         summary,
                                         frame_seq,
                                         &mut thumb_budget,
-                                        &mut needs_more_frames,
+                                        &mut dummy,
                                     );
-                                    let is_open = active_canvas_path
-                                        .is_some_and(|p| p == summary.path.as_path());
-                                    if let Some(card_act) = draw_canvas_card(
-                                        ui,
-                                        summary,
-                                        tex.as_ref(),
-                                        card_w,
-                                        thumb_h,
-                                        is_open,
-                                        &state.folders,
-                                        &mut state.modal,
-                                    ) {
-                                        action = Some(card_act);
-                                    }
                                 }
-                            });
-                        }
-                        // Prefetch 1 row below viewport if decode budget remains.
-                        if thumb_budget > 0 && row_range.end < card_rows {
-                            let start = row_range.end * cols;
-                            let end = (start + cols).min(visible_indices.len());
-                            for &idx in &visible_indices[start..end] {
-                                if thumb_budget == 0 {
-                                    break;
-                                }
-                                let summary = &state.canvases[idx];
-                                let mut dummy = false;
-                                let _ = get_or_upload_thumb_budgeted(
-                                    &mut state.thumbs,
-                                    &ctx,
-                                    summary,
-                                    frame_seq,
-                                    &mut thumb_budget,
-                                    &mut dummy,
-                                );
                             }
-                        }
-                    });
+                        });
+                });
                 state.evict_stale_thumbs();
             }
             if needs_more_frames {

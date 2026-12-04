@@ -310,19 +310,32 @@ impl InkBuffer {
         if self.ranges.contains_key(&stroke.id) {
             return;
         }
-        let start = self.cpu.len();
+        let mut start = self.cpu.len();
         encode_stroke(stroke, origin, &mut self.cpu);
-        let count = self.cpu.len() - start;
+        let mut count = self.cpu.len() - start;
         if count == 0 {
             return;
         }
         if self.cpu.len() > self.max_points {
             self.cpu.truncate(start);
-            if !self.warned_full {
-                eprintln!("[etch] {} is full ({} points); stroke skipped", self.label, self.max_points);
-                self.warned_full = true;
+            // Reclaim dead points immediately before giving up so deleted strokes never starve inserts.
+            if self.dead_points > 0 {
+                self.compact_now();
+                start = self.cpu.len();
+                encode_stroke(stroke, origin, &mut self.cpu);
+                count = self.cpu.len() - start;
             }
-            return;
+            if count == 0 || self.cpu.len() > self.max_points {
+                self.cpu.truncate(start);
+                if !self.warned_full {
+                    eprintln!(
+                        "[etch] {} is full ({} points); stroke skipped",
+                        self.label, self.max_points
+                    );
+                    self.warned_full = true;
+                }
+                return;
+            }
         }
         self.ranges.insert(stroke.id, (start as u32, count as u32));
         self.mark_dirty(start..self.cpu.len());
@@ -370,6 +383,13 @@ impl InkBuffer {
 
     fn compact_if_needed(&mut self) {
         if self.dead_points < 65_536 || self.dead_points * 2 < self.cpu.len() {
+            return;
+        }
+        self.compact_now();
+    }
+
+    fn compact_now(&mut self) {
+        if self.dead_points == 0 {
             return;
         }
         let mut order: Vec<(u64, u32, u32)> =

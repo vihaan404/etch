@@ -108,7 +108,7 @@ Backed by `rstar` R-tree spatial indexing, GPU vertex-shader capsule frustum cul
 | `Z`+Drag / `Alt`+Drag / `+` / `-` | Cursor-anchored zoom (`15%–500%`) |
 | `F` / `0` | Zoom-to-fit whole canvas / Reset to 100% at origin |
 | `Q` / `W` | Cursor-popped Radial Wheel / Toggle pinned Radial Wheel |
-| `C` / `Tab` | Toggle OKLCH Color Wheel / Collapse or expand dock |
+| `C` / `\` | Toggle OKLCH Color Wheel / Collapse or expand dock |
 | `G` / `F11` / `F3` | Toggle dot grid / Fullscreen / Dev Telemetry HUD |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
 | `Ctrl+V` / `Ctrl+D` | Paste screenshot at cursor / Duplicate selection |

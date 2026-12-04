@@ -176,11 +176,21 @@ pub fn load_from_path(path: &Path) -> Result<ImageData, String> {
     {
         let png_bytes =
             std::fs::read(path).map_err(|e| format!("Failed to read image: {e}"))?;
+        if let Ok(dyn_img) =
+            image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+        {
+            let rgba = dyn_img.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            return ImageData::new_with_png(width, height, rgba.into_raw(), png_bytes)
+                .ok_or_else(|| "Invalid image dimensions".to_owned());
+        }
+        // Fallback for mislabeled non-PNG files with a `.png` extension: decode via autodetect
+        // and let `ImageData` encode real PNG bytes on save instead of caching invalid PNG bytes.
         let dyn_img = image::load_from_memory(&png_bytes)
-            .map_err(|e| format!("Failed to decode PNG: {e}"))?;
+            .map_err(|e| format!("Failed to decode image: {e}"))?;
         let rgba = dyn_img.to_rgba8();
         let (width, height) = rgba.dimensions();
-        return ImageData::new_with_png(width, height, rgba.into_raw(), png_bytes)
+        return ImageData::new(width, height, rgba.into_raw())
             .ok_or_else(|| "Invalid image dimensions".to_owned());
     }
 

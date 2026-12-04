@@ -10,7 +10,7 @@ use glam::DVec2;
 use crate::camera::Camera;
 use crate::document::Document;
 use crate::images::CanvasImage;
-use crate::ink::{Aabb, Stroke, StrokePoint, point_segment_distance};
+use crate::ink::{Aabb, InkKind, Stroke, StrokePoint, point_segment_distance};
 
 /// Minimum scale factor when resizing/stretching so strokes never collapse to zero or invert.
 const MIN_SCALE: f64 = 0.05;
@@ -1072,6 +1072,8 @@ impl TransformSession {
                 let dst = &mut self.preview[i];
                 dst.width = width;
                 let mut bounds = Aabb::EMPTY;
+                let mut max_mult = 1.0f64;
+                let is_pen = orig.kind == InkKind::Pen;
                 if let Some(dst_pts) = Arc::get_mut(&mut dst.points)
                     && dst_pts.len() == orig.points.len()
                 {
@@ -1080,11 +1082,14 @@ impl TransformSession {
                         dst_pt.pos = pos;
                         dst_pt.pressure = src_pt.pressure;
                         bounds.include(pos);
+                        if is_pen {
+                            max_mult = max_mult.max((src_pt.pressure as f64).clamp(0.45, 1.40));
+                        }
                     }
                     dst.bounds = if bounds.is_empty() {
                         Aabb::EMPTY
                     } else {
-                        bounds.expand(radius)
+                        bounds.expand(radius * max_mult)
                     };
                 } else {
                     let points: Vec<StrokePoint> = orig
@@ -1093,6 +1098,9 @@ impl TransformSession {
                         .map(|pt| {
                             let pos = mat.apply(pt.pos);
                             bounds.include(pos);
+                            if is_pen {
+                                max_mult = max_mult.max((pt.pressure as f64).clamp(0.45, 1.40));
+                            }
                             StrokePoint {
                                 pos,
                                 pressure: pt.pressure,
@@ -1103,7 +1111,7 @@ impl TransformSession {
                     dst.bounds = if bounds.is_empty() {
                         Aabb::EMPTY
                     } else {
-                        bounds.expand(radius)
+                        bounds.expand(radius * max_mult)
                     };
                 }
             } else {
@@ -1819,13 +1827,20 @@ pub fn select_by_box_mode(doc: &Document, rect: Aabb, mode: LassoHitMode) -> Vec
     candidates
 }
 
-/// Picks the topmost (highest id) stroke within `hit_radius` of `world_pt`, or if no stroke
-/// was hit, the topmost pasted image containing `world_pt`.
+/// Picks the topmost stroke within `hit_radius` of `world_pt` (preferring Pen over Highlighter
+/// to match the renderer's layer stacking, then descending ID), or if no stroke was hit, the
+/// topmost pasted image containing `world_pt`.
 pub fn select_at_point(doc: &Document, world_pt: DVec2, hit_radius: f64) -> Option<u64> {
     let query = Aabb::from_corners(world_pt, world_pt).expand(hit_radius);
     let mut candidates = Vec::new();
     doc.query_visible(query, &mut candidates);
-    candidates.sort_unstable_by(|a, b| b.cmp(a)); // topmost first
+    candidates.sort_unstable_by(|a, b| {
+        let rank = |id: u64| match doc.stroke(id).map(|s| s.kind) {
+            Some(InkKind::Pen) => 1u8,
+            _ => 0u8,
+        };
+        rank(*b).cmp(&rank(*a)).then_with(|| b.cmp(a))
+    });
     if let Some(id) = candidates.into_iter().find(|&id| {
         doc.stroke(id)
             .is_some_and(|s| stroke_near_point(s, world_pt, hit_radius))

@@ -306,10 +306,13 @@ impl TwoFingerTracker {
         } else {
             None
         };
-        match (two, single) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let tap = if self.tap_session.is_some() {
+            self.last_any_contact_time
+                .map(|t| t + Self::GESTURE_GAP_LIMIT)
+        } else {
+            None
+        };
+        [two, single, tap].into_iter().flatten().min()
     }
 
     fn compute_release_velocity(&self, now: Instant, scale_factor: f64) -> DVec2 {
@@ -1234,12 +1237,13 @@ mod imp {
 
         let size_usize = size as usize;
         let mut stack_buf = StackRawBuf([0u8; 256]);
-        let mut heap_buf: Vec<u8>;
+        let mut heap_buf: Vec<u64>;
         let buf: &mut [u8] = if size_usize <= stack_buf.0.len() {
             &mut stack_buf.0[..size_usize]
         } else {
-            heap_buf = vec![0u8; size_usize];
-            &mut heap_buf[..]
+            heap_buf = vec![0u64; size_usize.div_ceil(8)];
+            // SAFETY: `heap_buf` is 8-byte aligned and `size_usize <= heap_buf.len() * 8`.
+            unsafe { std::slice::from_raw_parts_mut(heap_buf.as_mut_ptr() as *mut u8, size_usize) }
         };
         let read = unsafe {
             GetRawInputData(
@@ -1250,25 +1254,40 @@ mod imp {
                 header_size,
             )
         };
-        if read == u32::MAX || (read as usize) < size_of::<RAWINPUTHEADER>() {
+        let read_len = (read as usize).min(buf.len());
+        if read == u32::MAX || read_len < size_of::<RAWINPUTHEADER>() {
             return false;
         }
 
-        let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
-        if raw.header.dwType != RIM_TYPEHID {
+        // Read `RAWINPUTHEADER` and `RAWHID` fixed fields directly without forming `&RAWINPUT`
+        // (whose union may exceed the returned variable-length HID record size).
+        let header = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const RAWINPUTHEADER) };
+        if header.dwType != RIM_TYPEHID {
             return false;
         }
 
-        let hid = unsafe { &raw.data.hid };
-        let count = hid.dwCount as usize;
-        let report_size = hid.dwSizeHid as usize;
+        let hid_offset = std::mem::offset_of!(RAWINPUT, data);
+        let data_offset = hid_offset + 8; // `dwSizeHid: u32` + `dwCount: u32` precede `bRawData`.
+        if read_len < data_offset {
+            return false;
+        }
+        let report_size =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().add(hid_offset) as *const u32) }
+                as usize;
+        let count =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().add(hid_offset + 4) as *const u32) }
+                as usize;
         if count == 0 || report_size == 0 {
             return false;
         }
 
-        let data_offset =
-            (hid.bRawData.as_ptr() as usize).saturating_sub(buf.as_ptr() as usize);
-        if data_offset + count * report_size > buf.len() {
+        let Some(payload_end) = count
+            .checked_mul(report_size)
+            .and_then(|bytes| data_offset.checked_add(bytes))
+        else {
+            return false;
+        };
+        if payload_end > read_len {
             return false;
         }
 
@@ -1283,7 +1302,7 @@ mod imp {
         for i in 0..count {
             let start = data_offset + i * report_size;
             let report = &buf[start..start + report_size];
-            if decoder.decode_report(raw.header.hDevice, report) {
+            if decoder.decode_report(header.hDevice, report) {
                 decoded_any = true;
             }
         }
